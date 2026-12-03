@@ -15,10 +15,18 @@
   "topics": [
     "aikit",
     "aikit-integrated",
+    "aegeanworks",
+    "rust",
+    "ai",
+    "llm",
+    "rocm",
+    "machine-learning",
     "source-available",
     "aegean-license",
     "commercial-license"
   ],
+  "topics_reviewed_at": "2026-12-03",
+  "topics_source": "manual",
   "ui_checked_at": "2026-12-03",
   "ui_evidence": [],
   "ui_kind": "library",

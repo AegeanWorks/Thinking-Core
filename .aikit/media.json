@@ -1,0 +1,46 @@
+{
+  "assets": {
+    "logo": {
+      "commit": "",
+      "generated_at": "2026-12-03T21:30:56",
+      "path": "assets/logo.svg",
+      "review": {
+        "method": "structural",
+        "notes": "Clean 512x512 AegeanWorks network motif SVG with TC monogram and accessible title/desc",
+        "reviewed_at": "2026-12-03T22:59:50",
+        "reviewer": "agent:antigravity",
+        "score": 92,
+        "status": "approved"
+      },
+      "status": "approved"
+    },
+    "social_preview": {
+      "commit": "",
+      "generated_at": "2026-12-03T21:30:56",
+      "path": "assets/social-preview.svg",
+      "review": {
+        "method": "structural",
+        "notes": "Clean 1280x640 editorial SVG with Thinking Core title, Rust+ROCm subtitle, and AegeanWorks branding",
+        "reviewed_at": "2026-12-03T22:59:51",
+        "reviewer": "agent:antigravity",
+        "score": 90,
+        "status": "approved"
+      },
+      "status": "approved"
+    }
+  },
+  "has_ui": false,
+  "layout": "editorial",
+  "motif": "network",
+  "name": "thinking-core",
+  "palette": [
+    "#070c12",
+    "#141230",
+    "#6698f5",
+    "#df8ef5"
+  ],
+  "repo": "Thinking-Core",
+  "schema": 1,
+  "screenshots": [],
+  "ui_kind": "library"
+}
