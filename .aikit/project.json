@@ -1,0 +1,27 @@
+{
+  "created": "2026-12-03",
+  "gate_outputs": [],
+  "gates": {},
+  "has_ui": false,
+  "map_coverage": "skip",
+  "mechanics_required": false,
+  "name": "thinking-core",
+  "python_min": null,
+  "review_required": false,
+  "schema": 1,
+  "scratch_paths": [],
+  "test_budget_ms": null,
+  "test_command": null,
+  "topics": [
+    "aikit",
+    "aikit-integrated",
+    "source-available",
+    "aegean-license",
+    "commercial-license"
+  ],
+  "ui_checked_at": "2026-12-03",
+  "ui_evidence": [],
+  "ui_kind": "library",
+  "ui_required": false,
+  "ui_source": "detected"
+}

@@ -1,0 +1,30 @@
+{
+  "bench": {
+    "baseline": ".aikit/bench-baseline.json",
+    "delta": ".aikit/bench-delta.json"
+  },
+  "commands": {
+    "inventory": "python inventory.py",
+    "scripted": "python demo.py --scripted"
+  },
+  "evidence": {
+    "file": ".aikit/evidence.json",
+    "schema": 1
+  },
+  "has_ui": false,
+  "hooks": {
+    "clickmap": ".aikit/clickmap.log",
+    "layout_map": ".aikit/layout-map.json"
+  },
+  "kind": "headless",
+  "schema": 1,
+  "screenshots": {
+    "after": "",
+    "before": "",
+    "dir": "assets/screenshots"
+  },
+  "seed": {
+    "flag": "--seed",
+    "replay_log": ".aikit/replay.log"
+  }
+}

@@ -1,0 +1,13 @@
+# AIKit transient state
+.aikit/*.lock
+.aikit/*.bak
+.aikit/*.tmp_*
+.aikit/*.corrupt_*
+.aikit/*.log
+.aikit/cache/
+.aikit/reforge.json
+.aikit/reforge/
+.aikit/reforge.reviews/
+__pycache__/
+*.py[cod]
+node_modules/
