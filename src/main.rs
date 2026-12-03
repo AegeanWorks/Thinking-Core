@@ -2,14 +2,14 @@ use std::env;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use thinking_core::backend::{CpuBackend, TensorBackend};
 use thinking_core::engine::live_session::{LiveCoreSession, LiveInvariantGuard};
 use thinking_core::eval::gates::Tier1KlGate;
 use thinking_core::model::parts::ThinkingCoreModel;
 use thinking_core::model::tokenizer::format_smollm3_chat;
-use thinking_core::shell::daemon::{send_command, LocalDaemon};
+use thinking_core::shell::daemon::{send_command, send_command_with_timeout, LocalDaemon};
 use thinking_core::shell::model_loader::{inspect_model_dir, load_tokenizer_from_dir};
 use thinking_core::types::ModelConfig;
 
@@ -50,7 +50,8 @@ fn print_help() {
     println!();
     println!("COMMANDS:");
     println!("  doctor [--json]                 Verify backend, GPU VRAM, default model, and daemon");
-    println!("  up [port]                       Start hot-resident 127.0.0.1 IPC daemon (default 7878)");
+    println!("  up [--model <dir>] [--max-seq N] [port]  Start hot-resident 127.0.0.1 IPC daemon (default 7878)");
+    println!("  ask <prompt> [opts]             Query running hot daemon (--port 7878 --max-tokens N --think --json)");
     println!("  status [port] [--json]          Show local or live daemon status");
     println!("  grow <label> [port]             Spawn a zero-initialized expert slot on a running daemon");
     println!("  rollback [port]                 Roll back daemon to last Tier 1.5/2 verified WaveChain node");
@@ -194,13 +195,50 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         "up" => {
-            let port = match parse_port(args.get(1), 7878) {
-                Ok(p) => p,
-                Err(e) => {
-                    eprintln!("Error: {e}\nWhy: daemon port must be a valid u16.\nFix: run 'thinking-core up 7878'.");
+            let mut port: u16 = 7878;
+            let mut model_dir: Option<String> = None;
+            let mut max_seq: usize = 2048;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--model" => {
+                        let Some(dir) = args.get(i + 1) else {
+                            eprintln!("Error: '--model' requires a directory path.\nWhy: missing path.\nFix: pass '--model ~/.thinking-core/models/SmolLM3-3B'.");
+                            return ExitCode::from(2);
+                        };
+                        model_dir = Some(dir.clone());
+                        i += 1;
+                    }
+                    "--max-seq" => {
+                        let Some(n) = args.get(i + 1).and_then(|s| s.parse::<usize>().ok()) else {
+                            eprintln!("Error: '--max-seq' requires an integer.\nWhy: invalid sequence length.\nFix: pass e.g. '--max-seq 2048' (64..=131072).");
+                            return ExitCode::from(2);
+                        };
+                        if !(64..=131_072).contains(&n) {
+                            eprintln!("Error: '--max-seq' must be in 64..=131072 (got {n}).\nWhy: sequence length out of supported KV cache bounds.\nFix: pass e.g. '--max-seq 2048'.");
+                            return ExitCode::from(2);
+                        }
+                        max_seq = n;
+                        i += 1;
+                    }
+                    other => match parse_port(Some(&other.to_string()), 7878) {
+                        Ok(p) => port = p,
+                        Err(e) => {
+                            eprintln!("Error: {e}\nWhy: daemon port must be a valid u16.\nFix: run 'thinking-core up [--model <dir>] [--max-seq N] 7878'.");
+                            return ExitCode::from(2);
+                        }
+                    },
+                }
+                i += 1;
+            }
+            #[cfg(not(feature = "rocm"))]
+            {
+                let _ = max_seq;
+                if model_dir.is_some() {
+                    eprintln!("Error: '--model' requires a ROCm-enabled build.\nWhy: this binary was built without '--features rocm'.\nFix: build and run in WSL2 Ubuntu 24.04 with 'cargo build --release --features rocm'.");
                     return ExitCode::from(2);
                 }
-            };
+            }
             let daemon = match LocalDaemon::bind_localhost(port) {
                 Ok(d) => d,
                 Err(e) => {
@@ -219,12 +257,184 @@ fn main() -> ExitCode {
                 }
             };
             let mut session = LiveCoreSession::new(model, gate, LiveInvariantGuard::default_v10(), 64);
+
+            #[cfg(feature = "rocm")]
+            if let Some(dir_str) = model_dir {
+                use thinking_core::backend_rocm::{GpuWorkspace, RocmBackend};
+                use thinking_core::shell::model_loader::load_gpu_resident_bf16;
+
+                let dir = Path::new(&dir_str);
+                let tok = match load_tokenizer_from_dir(dir) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        eprintln!("Error: {e}");
+                        return ExitCode::from(1);
+                    }
+                };
+                let gpu = match RocmBackend::new() {
+                    Ok(g) => g,
+                    Err(e) => {
+                        eprintln!("Error: {e}");
+                        return ExitCode::from(1);
+                    }
+                };
+                let mut gpu_model = match load_gpu_resident_bf16(dir, 16, 1, None) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        eprintln!("Error: {e}");
+                        return ExitCode::from(1);
+                    }
+                };
+                let mut caches = match gpu_model.new_gpu_kv_caches(max_seq) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        eprintln!("Error: {e}");
+                        return ExitCode::from(1);
+                    }
+                };
+                let mut ws = match GpuWorkspace::allocate(&gpu_model.config, max_seq.min(512)) {
+                    Ok(w) => w,
+                    Err(e) => {
+                        eprintln!("Error: {e}");
+                        return ExitCode::from(1);
+                    }
+                };
+                let mut decode_graph = gpu_model.capture_decode_graph(&gpu, &mut caches, &ws).ok();
+                println!(
+                    "listening on {} (hot-gpu={} graph={})",
+                    daemon.local_addr(),
+                    gpu_model.config.id,
+                    decode_graph.is_some()
+                );
+                let res = daemon.serve_with_generate_hook(&mut session, |max_tokens, think, prompt| {
+                    let formatted = format_smollm3_chat(None, prompt, think);
+                    let prompt_ids = tok.encode(&formatted);
+                    if prompt_ids.is_empty() {
+                        return Err("empty_prompt".to_string());
+                    }
+                    let t_pre = Instant::now();
+                    let mut next_id =
+                        gpu_model.forward_step_gpu_argmax(&gpu, &prompt_ids, 0, &mut caches, &mut ws)?;
+                    let prefill_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
+                    // Re-capture HIP Graph if prefill grew `ws` (prevents dangling VRAM pointers!).
+                    let needs_recapture = match &decode_graph {
+                        Some(g) => !g.matches_buffers(&ws, &caches),
+                        None => false,
+                    };
+                    if needs_recapture {
+                        decode_graph = gpu_model.capture_decode_graph(&gpu, &mut caches, &ws).ok();
+                    }
+                    let mut pos = prompt_ids.len();
+                    let eos = gpu_model.config.eos_token_id;
+                    let mut generated = Vec::with_capacity(max_tokens);
+                    let t_dec = Instant::now();
+                    for step in 0..max_tokens {
+                        if next_id == eos {
+                            break;
+                        }
+                        generated.push(next_id);
+                        if step + 1 < max_tokens {
+                            next_id = match &decode_graph {
+                                Some(g) if !gpu_model.has_any_nonzero_experts() => {
+                                    gpu_model.forward_decode_graphed(next_id, pos, &mut caches, &ws, g)?
+                                }
+                                _ => gpu_model.forward_step_gpu_argmax(
+                                    &gpu,
+                                    &[next_id],
+                                    pos,
+                                    &mut caches,
+                                    &mut ws,
+                                )?,
+                            };
+                            pos += 1;
+                        }
+                    }
+                    let dec_s = t_dec.elapsed().as_secs_f64().max(1e-6);
+                    let tok_s = generated.len() as f64 / dec_s;
+                    let text = tok.decode(&generated, true);
+                    Ok(format!(
+                        "{{\"text\":\"{}\",\"tokens\":{},\"prefill_ms\":{:.1},\"tok_per_sec\":{:.2}}}",
+                        json_escape(&text),
+                        generated.len(),
+                        prefill_ms,
+                        tok_s
+                    ))
+                });
+                if let Err(e) = res {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(1);
+                }
+                return ExitCode::SUCCESS;
+            }
+            let _ = model_dir;
+
             println!("listening on {}", daemon.local_addr());
             if let Err(e) = daemon.serve_until_shutdown(&mut session) {
                 eprintln!("Error: {e}");
                 return ExitCode::from(1);
             }
             ExitCode::SUCCESS
+        }
+        "ask" => {
+            let mut prompt_parts: Vec<&str> = Vec::new();
+            let mut port: u16 = 7878;
+            let mut max_tokens: usize = 64;
+            let mut think = false;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--json" => {}
+                    "--think" => think = true,
+                    "--port" => {
+                        let Some(p) = args.get(i + 1).and_then(|s| s.parse::<u16>().ok()) else {
+                            eprintln!("Error: '--port' requires a valid u16.\nWhy: invalid port.\nFix: pass e.g. '--port 7878'.");
+                            return ExitCode::from(2);
+                        };
+                        port = p;
+                        i += 1;
+                    }
+                    "--max-tokens" => {
+                        let Some(n) = args.get(i + 1).and_then(|s| s.parse::<usize>().ok()) else {
+                            eprintln!("Error: '--max-tokens' requires an integer.\nWhy: invalid token count.\nFix: pass e.g. '--max-tokens 64'.");
+                            return ExitCode::from(2);
+                        };
+                        max_tokens = n.clamp(1, 512);
+                        i += 1;
+                    }
+                    other if other.starts_with("--") => {
+                        eprintln!("Error: unknown flag '{other}' for 'ask'.\nWhy: unrecognized option.\nFix: valid flags are --port, --max-tokens, --think, --json.");
+                        return ExitCode::from(2);
+                    }
+                    other => prompt_parts.push(other),
+                }
+                i += 1;
+            }
+            let prompt = prompt_parts.join(" ");
+            if prompt.trim().is_empty() {
+                eprintln!("Error: missing prompt.\nWhy: 'ask' requires a prompt.\nFix: run 'thinking-core ask \"What is 2+2?\" --json'.");
+                return ExitCode::from(2);
+            }
+            let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+            let wire = format!("GENERATE {} {} {}", max_tokens, usize::from(think), prompt.replace('\n', " "));
+            match send_command_with_timeout(addr, &wire, Duration::from_secs(60)) {
+                Ok(resp) => {
+                    if let Some(err) = resp.strip_prefix("ERR ") {
+                        let msg = err.trim();
+                        if json_mode {
+                            println!("{{\"error\":\"{}\"}}", json_escape(msg));
+                        } else {
+                            eprintln!("Error: {msg}");
+                        }
+                        return ExitCode::from(1);
+                    }
+                    println!("{resp}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("Error: {e}\nWhy: hot daemon is not reachable on 127.0.0.1:{port}.\nFix: start it with 'thinking-core up --model ~/.thinking-core/models/SmolLM3-3B {port}'.");
+                    ExitCode::from(1)
+                }
+            }
         }
         "status" => {
             let port_arg = args.iter().skip(1).find(|a| *a != "--json");
@@ -486,6 +696,11 @@ fn main() -> ExitCode {
                 };
 
                 let greedy = sampler.temperature <= 0.0;
+                let decode_graph = if greedy && !model.has_any_nonzero_experts() {
+                    model.capture_decode_graph(&gpu, &mut caches, &ws).ok()
+                } else {
+                    None
+                };
                 let t_prefill = Instant::now();
                 let mut next_id = if greedy {
                     match model.forward_step_gpu_argmax(&gpu, &prompt_ids, 0, &mut caches, &mut ws)
@@ -524,18 +739,33 @@ fn main() -> ExitCode {
                     generated.push(next_id);
                     if step + 1 < max_tokens {
                         next_id = if greedy {
-                            match model.forward_step_gpu_argmax(
-                                &gpu,
-                                &[next_id],
-                                pos,
-                                &mut caches,
-                                &mut ws,
-                            ) {
-                                Ok(id) => id,
-                                Err(e) => {
-                                    eprintln!("Error: {e}");
-                                    return ExitCode::from(1);
-                                }
+                            match &decode_graph {
+                                Some(g) => match model.forward_decode_graphed(
+                                    next_id,
+                                    pos,
+                                    &mut caches,
+                                    &ws,
+                                    g,
+                                ) {
+                                    Ok(id) => id,
+                                    Err(e) => {
+                                        eprintln!("Error: {e}");
+                                        return ExitCode::from(1);
+                                    }
+                                },
+                                None => match model.forward_step_gpu_argmax(
+                                    &gpu,
+                                    &[next_id],
+                                    pos,
+                                    &mut caches,
+                                    &mut ws,
+                                ) {
+                                    Ok(id) => id,
+                                    Err(e) => {
+                                        eprintln!("Error: {e}");
+                                        return ExitCode::from(1);
+                                    }
+                                },
                             }
                         } else {
                             match model.forward_last_logits_gpu(
@@ -566,21 +796,23 @@ fn main() -> ExitCode {
                 let text = tok.decode(&generated, true);
                 if json_mode {
                     println!(
-                        "{{\"model\":\"{}\",\"text\":\"{}\",\"tokens\":{},\"prefill_ms\":{:.1},\"tok_per_sec\":{:.2},\"vram_gib\":{:.2}}}",
+                        "{{\"model\":\"{}\",\"text\":\"{}\",\"tokens\":{},\"prefill_ms\":{:.1},\"tok_per_sec\":{:.2},\"vram_gib\":{:.2},\"hip_graph\":{}}}",
                         json_escape(&model.config.id),
                         json_escape(&text),
                         generated.len(),
                         prefill_ms,
                         tok_s,
                         vram_gb,
+                        decode_graph.is_some(),
                     );
                 } else {
                     println!("{text}");
                     eprintln!(
-                        "[rocm] prefill={:.1}ms | generated={} tokens | {:.2} tok/s",
+                        "[rocm] prefill={:.1}ms | generated={} tokens | {:.2} tok/s | hip_graph={}",
                         prefill_ms,
                         generated.len(),
-                        tok_s
+                        tok_s,
+                        decode_graph.is_some()
                     );
                 }
                 ExitCode::SUCCESS

@@ -125,3 +125,95 @@ fn cli_doctor_config_status_json_and_error_contracts() {
         assert!(stderr.contains("Why:") && stderr.contains("Fix:"), "Missing Why/Fix for {bad_args:?}: {stderr}");
     }
 }
+
+#[test]
+fn cli_ask_error_contract_and_up_flag_validation() {
+    use thinking_core::backend::CpuBackend;
+    use thinking_core::engine::live_session::{LiveCoreSession, LiveInvariantGuard};
+    use thinking_core::eval::gates::Tier1KlGate;
+    use thinking_core::model::parts::ThinkingCoreModel;
+    use thinking_core::shell::daemon::{send_command, LocalDaemon};
+    use thinking_core::types::ModelConfig;
+
+    let bin = env!("CARGO_BIN_EXE_thinking-core");
+
+    // 1. Invalid --max-seq on `up` must exit 2 with Why:/Fix:.
+    let bad_seq = Command::new(bin)
+        .args(["up", "--max-seq", "0"])
+        .output()
+        .expect("failed executing thinking-core up --max-seq 0");
+    assert_eq!(bad_seq.status.code(), Some(2), "expected exit 2 for --max-seq 0");
+    let bad_seq_err = String::from_utf8_lossy(&bad_seq.stderr);
+    assert!(
+        bad_seq_err.contains("Why:") && bad_seq_err.contains("Fix:"),
+        "missing Why/Fix for --max-seq 0: {bad_seq_err}"
+    );
+
+    // 2. Non-ROCm builds must fail fast on `up --model <dir>` (never silently start stub daemon).
+    #[cfg(not(feature = "rocm"))]
+    {
+        let no_rocm = Command::new(bin)
+            .args(["up", "--model", "nonexistent_dir", "0"])
+            .output()
+            .expect("failed executing thinking-core up --model");
+        assert_eq!(
+            no_rocm.status.code(),
+            Some(2),
+            "expected exit 2 for up --model on non-ROCm build"
+        );
+        let err = String::from_utf8_lossy(&no_rocm.stderr);
+        assert!(
+            err.contains("Why:") && err.contains("Fix:"),
+            "missing Why/Fix for non-ROCm up --model: {err}"
+        );
+    }
+
+    // 3. `ask` against a stub daemon returning `ERR ...` must exit 1 and emit valid JSON in --json mode.
+    let daemon = LocalDaemon::bind_localhost(0).expect("bind ephemeral localhost daemon");
+    let addr = daemon.local_addr();
+    let handle = std::thread::spawn(move || {
+        let b = CpuBackend;
+        let cfg = ModelConfig::micro_test();
+        let mut model = ThinkingCoreModel::new_seeded(cfg, 4, 2);
+        let gate = Tier1KlGate::build(&b, &mut model, &[], 0.05, 3).unwrap();
+        let mut session = LiveCoreSession::new(model, gate, LiveInvariantGuard::default_v10(), 8);
+        daemon.serve_until_shutdown(&mut session).unwrap();
+    });
+
+    let port_str = addr.port().to_string();
+    let ask_json = Command::new(bin)
+        .args(["ask", "hello", "--port", &port_str, "--json"])
+        .output()
+        .expect("failed executing thinking-core ask --json");
+    assert_eq!(
+        ask_json.status.code(),
+        Some(1),
+        "ask --json must exit 1 on daemon ERR, got {:?} stdout={}",
+        ask_json.status.code(),
+        String::from_utf8_lossy(&ask_json.stdout)
+    );
+    let json_out = String::from_utf8_lossy(&ask_json.stdout);
+    let trimmed = json_out.trim();
+    assert!(
+        trimmed.starts_with("{\"error\":\"") && trimmed.ends_with("\"}"),
+        "ask --json on daemon ERR must emit valid JSON error object, got: {trimmed}"
+    );
+
+    let ask_plain = Command::new(bin)
+        .args(["ask", "hello", "--port", &port_str])
+        .output()
+        .expect("failed executing thinking-core ask plain");
+    assert_eq!(
+        ask_plain.status.code(),
+        Some(1),
+        "plain ask must exit 1 on daemon ERR"
+    );
+    let plain_err = String::from_utf8_lossy(&ask_plain.stderr);
+    assert!(
+        plain_err.contains("Error:"),
+        "plain ask must report Error: on stderr, got: {plain_err}"
+    );
+
+    let _ = send_command(addr, "SHUTDOWN");
+    handle.join().unwrap();
+}

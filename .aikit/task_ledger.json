@@ -3,12 +3,12 @@
     "active_phase": 4,
     "continuations": [],
     "last_phase": "4",
-    "lease_until": 1796337384.02303,
+    "lease_until": 1796339617.18792,
     "owner": "antigravity",
     "started_by": "antigravity:1",
     "status": "in_progress",
     "task_id": "thinking-core-v1",
-    "updated_at": 1796330184.02303,
+    "updated_at": 1796332417.18792,
     "workspaces": [
       {
         "name": "thinking-core",
@@ -232,6 +232,24 @@
       "task_id": "thinking-core-v1",
       "timestamp": 1796330184.02303,
       "timestamp_str": "2026-12-03 23:36:24",
+      "workspaces": [
+        {
+          "name": "thinking-core",
+          "path": "projects/thinking-core"
+        }
+      ]
+    },
+    {
+      "agent": "antigravity",
+      "checklists": "passed",
+      "description": "[6/6] Wave 3: fused QKV/GateUp (15x prefill speedup 86.1ms), Static HIP Graph M=1 decode, and hot-resident GPU daemon (up --model & ask)",
+      "files_affected": [],
+      "phase": "4",
+      "phase_num": 4,
+      "status": "in_progress",
+      "task_id": "thinking-core-v1",
+      "timestamp": 1796332417.18792,
+      "timestamp_str": "2026-12-04 00:13:37",
       "workspaces": [
         {
           "name": "thinking-core",

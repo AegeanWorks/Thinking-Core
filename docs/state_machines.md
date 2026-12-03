@@ -167,7 +167,19 @@ Composed from `(arbiter.state(), wave_state, weight_version, active_slot, kv_epo
 ### Invariants
 1. **Non-Empty Search & Safe Paths:** Every hunk rejects empty `SEARCH` blocks and path traversal (`..`, absolute, drive prefixes).
 2. **Retry-Safe Idempotent `reset()`:** `reset()` removes entries from `originals` / `created_files` ONLY after each file's disk restore/delete succeeds, so retrying `reset()` after a transient I/O error never loses un-restored originals.
-3. **Daemon Fault Isolation:** Client EOF/timeout errors are isolated per connection; only explicit `SHUTDOWN` terminates `serve_until_shutdown`.
+3. **Daemon Fault Isolation & Arbiter Mutual Exclusion:** Client EOF/timeout errors are isolated per connection; `GENERATE` acquires a `UserTurn` on `session.arbiter` (rejecting if busy and unconditionally calling `finish_active()` even on error).
+
+---
+
+## 12. Implicit GPU Lifecycle FSM: `GpuDecodeGraph` & `GpuWorkspace` (`src/backend_rocm.rs`)
+
+### States
+- `Uncaptured` → `Capturing(stream)` → `Instantiated { ws_generation, caches_ptr, caches_len, first_k_ptr }` → `Invalidated (buffer tuple mismatch)` → `Recaptured` / `Dropped`.
+
+### Invariants
+1. **Zero Dangling GPU Pointers:** `GpuWorkspace` carries a monotonic `generation: u64` incremented on every reallocation (`ensure_rows`). `GpuDecodeGraph` records `(ws_generation, caches_ptr, caches_len, first_k_ptr)` at capture time; `forward_decode_graphed` refuses to launch (`Err`) if `ws` reallocates or `caches` moves/reallocates/changes length, preventing GPU use-after-free.
+2. **Clean Capture Unwind:** If any error occurs during `hipStreamBeginCapture`, `capture_decode_graph` MUST call `hipStreamEndCapture` (destroying any partial graph) and restore `rocblas_set_stream(handle, null)` before destroying `stream`.
+3. **Decode Cache Reset:** Calling `forward_decode_graphed` with `start_pos == 0` resets `cache.seq_len` to `1` instead of retaining stale length from a previous prompt.
 
 ---
 
@@ -194,3 +206,12 @@ Composed from `(arbiter.state(), wave_state, weight_version, active_slot, kv_epo
 | **P1** | **Issue 4** | **`rollback_quality_to_verified` allowed while `arbiter` busy & leaked stale `kl_gate.consecutive_conflicts` (`live_session.rs:219-230`):** Could mutate weights mid-GPU-job and carry quarantined conflict counts into the restored branch. | Reached on IPC `ROLLBACK` during active job or on first micro-wave after rollback. | **Fixed** (`m14_fsm_audit_wave2`) |
 | **P1** | **Issue 6** | **`ReusableSandbox::apply_patch` allows empty `SEARCH` & `reset()` drains state before disk write (`worktree.rs:68-111`):** Empty `SEARCH` matched empty files; `originals.drain()` discarded un-restored originals if `fs::write` failed and caller retried `reset()`. | Reached on empty-file patch or retried `reset()` after transient Windows file lock. | **Fixed** (`m14_fsm_audit_wave2`) |
 | **P1** | **Issue 7** | **`should_promote_milestone` silently promotes `NaN` Tier 2 reports (`holdout.rs:49-81`):** All `<` comparisons against `NaN` evaluate to `false`, returning `Ok(())` for corrupt `NaN` holdout metrics. | Reached when any holdout metric or `max_anchor_drop` is `NaN`/`Inf`. | **Fixed** (`m14_fsm_audit_wave2`) |
+
+### Wave 3 Audit (Issues 8–9 — Fixed in `m12_rocm_smoke` & `m14_fsm_audit_wave2`)
+
+| Priority | Issue | Bug & Evidence | Reachability (incl. Retries / Concurrency) | Status |
+| :--- | :--- | :--- | :--- | :--- |
+| **P0** | **Issue 8** | **Dangling GPU pointers in `GpuDecodeGraph` after `GpuWorkspace::ensure_rows` reallocation (`backend_rocm.rs:885, 1375`, `main.rs:287`):** `up --model` captured `decode_graph` against `ws` (`max_rows=512`), then a `>512`-token prompt caused `ws.ensure_rows()` to free old VRAM buffers via `Drop` and reallocate; the next `hipGraphLaunch` executed against freed GPU addresses. | Reached on the first prompt longer than `512` tokens sent to `thinking-core up --model`. | **Fixed** (`m12_rocm_smoke`: `rocm_gpu_expert_delta_kv_reset_and_hip_graph_parity`) |
+| **P0** | **Issue 8** | **`capture_decode_graph` destroys actively capturing HIP stream on error (`backend_rocm.rs:1309-1350`):** Early `?` return skipped `hipStreamEndCapture` before `hipStreamDestroy`. | Reached if any kernel/guard fails during `hipStreamBeginCapture`. | **Fixed** (`backend_rocm.rs`) |
+| **P1** | **Issue 9** | **`LocalDaemon` `GENERATE` bypasses `session.arbiter` mutual exclusion (`daemon.rs:116-127`):** Dispatched GPU generation without verifying `arbiter == Idle` or acquiring/releasing a `UserTurn`. | Reached if `GENERATE` arrives while `arbiter` holds a background micro-wave. | **Fixed** (`m14_fsm_audit_wave2`: `issue9a_daemon_generate_enforces_gpu_arbiter_mutual_exclusion`) |
+| **P1** | **Issue 9** | **`forward_decode_graphed` retains stale `cache.seq_len` if called at `start_pos == 0` (`backend_rocm.rs:1395`):** Used `.max(start_pos + 1)` without resetting on `start_pos == 0`. | Reached when reusing KV caches from `start_pos == 0` in graphed decode. | **Fixed** (`m12_rocm_smoke`) |

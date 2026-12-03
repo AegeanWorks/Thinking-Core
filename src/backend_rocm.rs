@@ -1,9 +1,11 @@
 //! Direct Rust FFI GPU backend for AMD ROCm 7.2+ (`libamdhip64` + `librocblas` + fused `gfx1200` HIP kernels).
 //!
 //! Enabled strictly via `--features rocm` (WSL2 Ubuntu 24.04 + `librocdxg` or
-//! native Linux ROCm). Zero Python, zero extra crate dependencies, RAII VRAM
-//! management, persistent VRAM BF16 weights (`rocblas_gemm_ex`), and 100% GPU-resident
-//! 36-layer decode (1 H2D upload + 1 4-byte D2H argmax per token!).
+//! native Linux ROCm). Features:
+//! - Persistent VRAM BF16 weights with fused `W_qkv` & `W_gate_up` projections (`rocblas_gemm_ex`).
+//! - Fused `gfx1200` HIP kernels (`RMSNorm->BF16`, `SplitQKV+RoPE+KVAppend`, `GQA-SDPA->BF16`, `SwiGLU->BF16`, `Argmax`).
+//! - Static HIP Graph `M=1` decode capture (`hipStreamBeginCapture` / `hipGraphLaunch`) collapsing
+//!   all 36 layers + LM head + argmax into ONE single GPU submission per token!
 
 use crate::backend::{CpuBackend, Tensor2D, TensorBackend};
 use crate::model::gated_experts::GatedExpertBank;
@@ -12,14 +14,21 @@ use crate::types::ModelConfig;
 use std::cell::RefCell;
 use std::ffi::{c_char, c_int, c_void, CStr};
 use std::ptr;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static WORKSPACE_GEN_SEQ: AtomicU64 = AtomicU64::new(1);
 
 type HipError = c_int;
 type RocblasStatus = c_int;
 type RocblasHandle = *mut c_void;
+type HipStream = *mut c_void;
+type HipGraph = *mut c_void;
+type HipGraphExec = *mut c_void;
 
 const HIP_SUCCESS: HipError = 0;
 const HIP_MEMCPY_HOST_TO_DEVICE: c_int = 1;
 const HIP_MEMCPY_DEVICE_TO_HOST: c_int = 2;
+const HIP_STREAM_CAPTURE_MODE_THREAD_LOCAL: c_int = 1;
 
 const ROCBLAS_STATUS_SUCCESS: RocblasStatus = 0;
 const ROCBLAS_OPERATION_NONE: c_int = 111;
@@ -38,8 +47,23 @@ extern "C" {
     fn hipDeviceSynchronize() -> HipError;
     fn hipGetErrorString(error: HipError) -> *const c_char;
 
+    fn hipStreamCreate(stream: *mut HipStream) -> HipError;
+    fn hipStreamDestroy(stream: HipStream) -> HipError;
+    fn hipStreamSynchronize(stream: HipStream) -> HipError;
+    fn hipStreamBeginCapture(stream: HipStream, mode: c_int) -> HipError;
+    fn hipStreamEndCapture(stream: HipStream, graph: *mut HipGraph) -> HipError;
+    fn hipGraphInstantiateWithFlags(
+        graph_exec: *mut HipGraphExec,
+        graph: HipGraph,
+        flags: u64,
+    ) -> HipError;
+    fn hipGraphDestroy(graph: HipGraph) -> HipError;
+    fn hipGraphLaunch(graph_exec: HipGraphExec, stream: HipStream) -> HipError;
+    fn hipGraphExecDestroy(graph_exec: HipGraphExec) -> HipError;
+
     fn rocblas_create_handle(handle: *mut RocblasHandle) -> RocblasStatus;
     fn rocblas_destroy_handle(handle: RocblasHandle) -> RocblasStatus;
+    fn rocblas_set_stream(handle: RocblasHandle, stream: HipStream) -> RocblasStatus;
     fn rocblas_sgemm(
         handle: RocblasHandle,
         trans_a: c_int,
@@ -83,7 +107,7 @@ extern "C" {
         flags: u32,
     ) -> RocblasStatus;
 
-    // Fused RDNA 4 (gfx1200) HIP kernels from `kernels/thinking_kernels.hip`.
+    // Fused stream-aware RDNA 4 (gfx1200) HIP kernels from `kernels/thinking_kernels.hip`.
     fn tc_rms_norm_f32_to_bf16(
         x: *const f32,
         w: *const f32,
@@ -91,23 +115,22 @@ extern "C" {
         rows: c_int,
         d: c_int,
         eps: f32,
+        stream: *mut c_void,
     ) -> HipError;
-    fn tc_rope_f32(
-        x: *mut f32,
-        rows: c_int,
-        num_heads: c_int,
-        head_dim: c_int,
-        start_pos: c_int,
-        theta: f32,
-    ) -> HipError;
-    fn tc_kv_append_f32(
-        k_new: *const f32,
-        v_new: *const f32,
+    fn tc_split_qkv_rope_kv_append(
+        qkv: *const f32,
+        q_out: *mut f32,
         k_cache: *mut f32,
         v_cache: *mut f32,
-        new_rows: c_int,
-        kv_dim: c_int,
-        cache_offset: c_int,
+        rows: c_int,
+        num_q_heads: c_int,
+        num_kv_heads: c_int,
+        head_dim: c_int,
+        host_start_pos: c_int,
+        d_pos_len: *const i32,
+        use_rope: c_int,
+        theta: f32,
+        stream: *mut c_void,
     ) -> HipError;
     fn tc_gqa_sdpa_f32_to_bf16(
         q: *const f32,
@@ -115,15 +138,40 @@ extern "C" {
         v_cache: *const f32,
         out_bf16: *mut u16,
         q_rows: c_int,
-        kv_len: c_int,
-        start_pos: c_int,
+        host_kv_len: c_int,
+        host_start_pos: c_int,
+        d_pos_len: *const i32,
         num_q_heads: c_int,
         num_kv_heads: c_int,
         head_dim: c_int,
+        stream: *mut c_void,
     ) -> HipError;
-    fn tc_add_residual_f32(x: *mut f32, delta: *const f32, n: c_int) -> HipError;
-    fn tc_swiglu_bf16(gate: *const f32, up: *const f32, out_bf16: *mut u16, n: c_int) -> HipError;
-    fn tc_argmax_f32(logits: *const f32, n: c_int, out_idx: *mut u32) -> HipError;
+    fn tc_add_residual_f32(
+        x: *mut f32,
+        delta: *const f32,
+        n: c_int,
+        stream: *mut c_void,
+    ) -> HipError;
+    fn tc_swiglu_fused_bf16(
+        gate_up: *const f32,
+        out_bf16: *mut u16,
+        rows: c_int,
+        inter: c_int,
+        stream: *mut c_void,
+    ) -> HipError;
+    fn tc_swiglu_bf16(
+        gate: *const f32,
+        up: *const f32,
+        out_bf16: *mut u16,
+        n: c_int,
+        stream: *mut c_void,
+    ) -> HipError;
+    fn tc_argmax_f32(
+        logits: *const f32,
+        n: c_int,
+        out_idx: *mut u32,
+        stream: *mut c_void,
+    ) -> HipError;
 }
 
 fn check_hip(code: HipError, op: &str) -> Result<(), String> {
@@ -258,6 +306,30 @@ impl DeviceBuf {
                     )
                 },
                 "hipMemcpy(H2D f32)",
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn upload_i32_slice(&self, data: &[i32]) -> Result<(), String> {
+        let bytes = std::mem::size_of_val(data);
+        if bytes > self.bytes {
+            return Err(format!(
+                "DeviceBuf i32 upload overflow: requested {bytes} bytes, capacity {}",
+                self.bytes
+            ));
+        }
+        if bytes > 0 {
+            check_hip(
+                unsafe {
+                    hipMemcpy(
+                        self.ptr,
+                        data.as_ptr().cast::<c_void>(),
+                        bytes,
+                        HIP_MEMCPY_HOST_TO_DEVICE,
+                    )
+                },
+                "hipMemcpy(H2D i32)",
             )?;
         }
         Ok(())
@@ -398,13 +470,70 @@ impl GpuBf16Matrix {
         })
     }
 
+    /// Concatenates multiple row-major `[out_i, in_features]` BF16 weight slices vertically
+    /// into one contiguous GPU-resident BF16 matrix (`[sum(out_i), in_features]`).
+    pub fn from_concat_bf16_bytes(
+        parts: &[(&[u8], usize)],
+        in_features: usize,
+    ) -> Result<Self, String> {
+        let total_out: usize = parts.iter().map(|(_, o)| *o).sum();
+        let total_bytes: usize = parts.iter().map(|(b, _)| b.len()).sum();
+        let mut combined = Vec::with_capacity(total_bytes);
+        for &(raw, out_i) in parts {
+            let expected = out_i * in_features * 2;
+            if raw.len() != expected {
+                return Err(format!(
+                    "Concat BF16 slice mismatch: expected {expected} bytes for [{out_i}x{in_features}], got {}.",
+                    raw.len()
+                ));
+            }
+            combined.extend_from_slice(raw);
+        }
+        Self::from_bf16_bytes(&combined, total_out, in_features)
+    }
+
     pub fn vram_bytes(&self) -> usize {
         self.buf.bytes
     }
 }
 
+/// RAII captured static HIP Graph for 1-submission 36-layer `M=1` decode on RX 9060 XT.
+/// Tracks `(ws_generation, caches_ptr, caches_len, first_k_ptr)` so stale graphs after
+/// `GpuWorkspace` reallocation or KV cache replacement can NEVER launch against freed VRAM!
+pub struct GpuDecodeGraph {
+    stream: HipStream,
+    graph_exec: HipGraphExec,
+    ws_generation: u64,
+    caches_ptr: usize,
+    caches_len: usize,
+    first_k_ptr: usize,
+}
+
+impl GpuDecodeGraph {
+    pub fn matches_buffers(&self, ws: &GpuWorkspace, caches: &[GpuLayerKvCache]) -> bool {
+        let first_k = caches.first().map_or(0, |c| c.k_buf.ptr as usize);
+        self.ws_generation == ws.generation()
+            && self.caches_ptr == caches.as_ptr() as usize
+            && self.caches_len == caches.len()
+            && self.first_k_ptr == first_k
+    }
+}
+
+impl Drop for GpuDecodeGraph {
+    fn drop(&mut self) {
+        if !self.graph_exec.is_null() {
+            let _ = unsafe { hipGraphExecDestroy(self.graph_exec) };
+            self.graph_exec = ptr::null_mut();
+        }
+        if !self.stream.is_null() {
+            let _ = unsafe { hipStreamDestroy(self.stream) };
+            self.stream = ptr::null_mut();
+        }
+    }
+}
+
 /// Live AMD ROCm GPU backend executing `rocblas_sgemm`, `rocblas_gemm_ex` (BF16),
-/// and fused `gfx1200` HIP kernels on RX 9060 XT.
+/// fused `gfx1200` HIP kernels, and static HIP Graph `M=1` decode on RX 9060 XT.
 pub struct RocmBackend {
     handle: RocblasHandle,
     device_info: RocmDeviceInfo,
@@ -413,7 +542,6 @@ pub struct RocmBackend {
 }
 
 impl RocmBackend {
-    /// Initializes HIP device 0 and allocates a persistent `rocblas_handle`.
     pub fn new() -> Result<Self, String> {
         let device_info = rocm_device_info()?;
         let mut handle: RocblasHandle = ptr::null_mut();
@@ -446,8 +574,6 @@ impl RocmBackend {
         Ok(())
     }
 
-    /// Launches device-to-device BF16->F32 `rocblas_gemm_ex` with zero host transfers:
-    /// `d_out [m, w.out_features] = d_x_bf16 [m, w.in_features] * w^T`.
     fn gemm_bf16_dev(
         &self,
         d_x_bf16: *const c_void,
@@ -491,7 +617,6 @@ impl RocmBackend {
         )
     }
 
-    /// Host-callable BF16 linear projection (useful for parity tests and standalone layers).
     pub fn linear_bf16(&self, x: &Tensor2D, w: &GpuBf16Matrix) -> Result<Tensor2D, String> {
         if x.cols != w.in_features {
             return Err(format!(
@@ -524,7 +649,6 @@ impl RocmBackend {
         Tensor2D::new(m, n, out)
     }
 
-    /// Runs fused GPU `tc_rms_norm_f32_to_bf16` and returns decoded f32 (for kernel parity tests).
     pub fn kernel_rms_norm_bf16_parity(
         &self,
         x: &Tensor2D,
@@ -543,6 +667,7 @@ impl RocmBackend {
                     x.rows as c_int,
                     x.cols as c_int,
                     eps,
+                    ptr::null_mut(),
                 )
             },
             "tc_rms_norm_f32_to_bf16",
@@ -552,7 +677,6 @@ impl RocmBackend {
         Tensor2D::new(x.rows, x.cols, raw.into_iter().map(bf16_to_f32).collect())
     }
 
-    /// Runs fused GPU `tc_swiglu_bf16` and returns decoded f32 (for kernel parity tests).
     pub fn kernel_swiglu_bf16_parity(
         &self,
         gate: &Tensor2D,
@@ -568,6 +692,7 @@ impl RocmBackend {
                     d_u.ptr.cast::<f32>(),
                     d_out.ptr.cast::<u16>(),
                     gate.data.len() as c_int,
+                    ptr::null_mut(),
                 )
             },
             "tc_swiglu_bf16",
@@ -581,7 +706,6 @@ impl RocmBackend {
         )
     }
 
-    /// Runs fused GPU `tc_argmax_f32` (for kernel parity tests), rejecting any `NaN` logit.
     pub fn kernel_argmax_parity(&self, logits: &[f32]) -> Result<u32, String> {
         let d_l = DeviceBuf::from_f32_slice(logits)?;
         let d_idx = DeviceBuf::alloc_bytes(4)?;
@@ -591,6 +715,7 @@ impl RocmBackend {
                     d_l.ptr.cast::<f32>(),
                     logits.len() as c_int,
                     d_idx.ptr.cast::<u32>(),
+                    ptr::null_mut(),
                 )
             },
             "tc_argmax_f32",
@@ -666,27 +791,21 @@ impl TensorBackend for RocmBackend {
     fn add(&self, a: &Tensor2D, b: &Tensor2D) -> Result<Tensor2D, String> {
         CpuBackend.add(a, b)
     }
-
     fn scale(&self, a: &Tensor2D, factor: f32) -> Tensor2D {
         CpuBackend.scale(a, factor)
     }
-
     fn rms_norm(&self, x: &Tensor2D, weight: &[f32], eps: f32) -> Result<Tensor2D, String> {
         CpuBackend.rms_norm(x, weight, eps)
     }
-
     fn silu(&self, x: &Tensor2D) -> Tensor2D {
         CpuBackend.silu(x)
     }
-
     fn softmax_rows(&self, x: &Tensor2D) -> Tensor2D {
         CpuBackend.softmax_rows(x)
     }
-
     fn log_softmax_rows(&self, x: &Tensor2D) -> Tensor2D {
         CpuBackend.log_softmax_rows(x)
     }
-
     fn sdpa(
         &self,
         q: &Tensor2D,
@@ -696,7 +815,6 @@ impl TensorBackend for RocmBackend {
     ) -> Result<Tensor2D, String> {
         CpuBackend.sdpa(q, k, v, causal_offset)
     }
-
     fn split_kv_lse(
         &self,
         q: &Tensor2D,
@@ -738,7 +856,6 @@ impl GpuLayerKvCache {
         self.k_buf.vram_bytes() + self.v_buf.vram_bytes()
     }
 
-    /// Resets cached sequence length to 0 for reusing the allocation across prompts.
     pub fn reset(&mut self) {
         self.seq_len = 0;
     }
@@ -746,49 +863,56 @@ impl GpuLayerKvCache {
 
 /// Reusable GPU-resident activation scratchpad shared across all 36 layers (zero per-token allocs).
 pub struct GpuWorkspace {
+    generation: u64,
     max_rows: usize,
     d_x: DeviceBuf,
     d_h_bf16: DeviceBuf,
+    d_qkv: DeviceBuf,
     d_q: DeviceBuf,
-    d_k: DeviceBuf,
-    d_v: DeviceBuf,
     d_attn_bf16: DeviceBuf,
     d_o: DeviceBuf,
-    d_gate: DeviceBuf,
-    d_up: DeviceBuf,
+    d_gate_up: DeviceBuf,
     d_swiglu_bf16: DeviceBuf,
     d_mlp: DeviceBuf,
     d_expert_delta: DeviceBuf,
     d_last_h_bf16: DeviceBuf,
     d_logits: DeviceBuf,
     d_argmax: DeviceBuf,
+    /// 2-int GPU metadata `[start_pos, kv_len]` updated per decode step for static HIP Graphs.
+    d_pos_len: DeviceBuf,
 }
 
 impl GpuWorkspace {
     pub fn allocate(cfg: &ModelConfig, max_rows: usize) -> Result<Self, String> {
+        let generation = WORKSPACE_GEN_SEQ.fetch_add(1, Ordering::Relaxed);
         let rows = max_rows.max(1);
         let d = cfg.hidden_size;
         let q_dim = cfg.num_attention_heads * cfg.head_dim;
         let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
         let inter = cfg.intermediate_size;
         Ok(Self {
+            generation,
             max_rows: rows,
             d_x: DeviceBuf::alloc_bytes(rows * d * 4)?,
             d_h_bf16: DeviceBuf::alloc_bytes(rows * d * 2)?,
+            d_qkv: DeviceBuf::alloc_bytes(rows * (q_dim + 2 * kv_dim) * 4)?,
             d_q: DeviceBuf::alloc_bytes(rows * q_dim * 4)?,
-            d_k: DeviceBuf::alloc_bytes(rows * kv_dim * 4)?,
-            d_v: DeviceBuf::alloc_bytes(rows * kv_dim * 4)?,
             d_attn_bf16: DeviceBuf::alloc_bytes(rows * q_dim * 2)?,
             d_o: DeviceBuf::alloc_bytes(rows * d * 4)?,
-            d_gate: DeviceBuf::alloc_bytes(rows * inter * 4)?,
-            d_up: DeviceBuf::alloc_bytes(rows * inter * 4)?,
+            d_gate_up: DeviceBuf::alloc_bytes(rows * (2 * inter) * 4)?,
             d_swiglu_bf16: DeviceBuf::alloc_bytes(rows * inter * 2)?,
             d_mlp: DeviceBuf::alloc_bytes(rows * d * 4)?,
             d_expert_delta: DeviceBuf::alloc_bytes(rows * d.max(q_dim) * 4)?,
             d_last_h_bf16: DeviceBuf::alloc_bytes(d * 2)?,
             d_logits: DeviceBuf::alloc_bytes(cfg.vocab_size * 4)?,
             d_argmax: DeviceBuf::alloc_bytes(4)?,
+            d_pos_len: DeviceBuf::alloc_bytes(8)?,
         })
+    }
+
+    /// Monotonic allocation generation ID; changes whenever `ensure_rows` reallocates VRAM buffers.
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     pub fn ensure_rows(&mut self, cfg: &ModelConfig, rows: usize) -> Result<(), String> {
@@ -800,7 +924,7 @@ impl GpuWorkspace {
     }
 }
 
-/// One GPU-resident BF16 transformer block (all 7 linear projections + 2 RMSNorm weights live in VRAM).
+/// One GPU-resident BF16 transformer block with fused `w_qkv` and `w_gate_up` (4 GEMMs/layer!).
 pub struct GpuTransformerBlock {
     pub layer_idx: usize,
     pub num_q_heads: usize,
@@ -811,38 +935,46 @@ pub struct GpuTransformerBlock {
     pub use_rope: bool,
     pub norm1_gpu: DeviceBuf,
     pub norm2_gpu: DeviceBuf,
-    pub w_q: GpuBf16Matrix,
-    pub w_k: GpuBf16Matrix,
-    pub w_v: GpuBf16Matrix,
+    /// Fused `[W_q; W_k; W_v]` of shape `[q_dim + 2 * kv_dim, hidden_size]`.
+    pub w_qkv: GpuBf16Matrix,
     pub w_o: GpuBf16Matrix,
-    pub w_gate: GpuBf16Matrix,
-    pub w_up: GpuBf16Matrix,
+    /// Fused `[W_gate; W_up]` of shape `[2 * intermediate_size, hidden_size]`.
+    pub w_gate_up: GpuBf16Matrix,
     pub w_down: GpuBf16Matrix,
     pub q_experts: GatedExpertBank,
     pub o_experts: GatedExpertBank,
     pub mlp_experts: GatedExpertBank,
 }
 
+struct ExpertDeltaDims {
+    rows: usize,
+    in_dim: usize,
+    out_dim: usize,
+}
+
 fn apply_gpu_expert_delta(
     bank: &mut GatedExpertBank,
     d_in_bf16: &DeviceBuf,
-    rows: usize,
-    in_dim: usize,
+    dims: ExpertDeltaDims,
     d_target_f32: &DeviceBuf,
-    out_dim: usize,
     d_delta: &DeviceBuf,
+    stream: *mut c_void,
 ) -> Result<(), String> {
     if !bank.has_nonzero_output() {
         return Ok(());
     }
-    let mut raw_in = vec![0u16; rows * in_dim];
+    let mut raw_in = vec![0u16; dims.rows * dims.in_dim];
     d_in_bf16.copy_to_u16_slice(&mut raw_in)?;
-    let x_f32 = Tensor2D::new(rows, in_dim, raw_in.into_iter().map(bf16_to_f32).collect())?;
+    let x_f32 = Tensor2D::new(
+        dims.rows,
+        dims.in_dim,
+        raw_in.into_iter().map(bf16_to_f32).collect(),
+    )?;
     let (delta, _) = bank.forward(&CpuBackend, &x_f32)?;
-    if delta.rows != rows || delta.cols != out_dim {
+    if delta.rows != dims.rows || delta.cols != dims.out_dim {
         return Err(format!(
-            "GPU expert delta shape mismatch: got [{}x{}], expected [{rows}x{out_dim}].",
-            delta.rows, delta.cols
+            "GPU expert delta shape mismatch: got [{}x{}], expected [{}x{}].",
+            delta.rows, delta.cols, dims.rows, dims.out_dim
         ));
     }
     d_delta.upload_f32_slice(&delta.data)?;
@@ -851,7 +983,8 @@ fn apply_gpu_expert_delta(
             tc_add_residual_f32(
                 d_target_f32.ptr.cast::<f32>(),
                 d_delta.ptr.cast::<f32>(),
-                (rows * out_dim) as c_int,
+                (dims.rows * dims.out_dim) as c_int,
+                stream,
             )
         },
         "tc_add_residual_f32(expert_delta)",
@@ -859,8 +992,13 @@ fn apply_gpu_expert_delta(
 }
 
 impl GpuTransformerBlock {
-    /// Executes the entire transformer block inside GPU VRAM (zero host transfers in Wave 0;
-    /// applies active `q_experts` / `o_experts` / `mlp_experts` deltas when non-zero).
+    pub fn has_nonzero_experts(&self) -> bool {
+        self.q_experts.has_nonzero_output()
+            || self.o_experts.has_nonzero_output()
+            || self.mlp_experts.has_nonzero_output()
+    }
+
+    /// Executes the entire transformer block inside GPU VRAM on the default stream (4 fused GEMMs + 4 fused kernels).
     pub fn forward_in_place_gpu(
         &mut self,
         gpu: &RocmBackend,
@@ -869,10 +1007,21 @@ impl GpuTransformerBlock {
         cache: &mut GpuLayerKvCache,
         ws: &GpuWorkspace,
     ) -> Result<(), String> {
-        let d = self.w_q.in_features;
+        self.forward_in_place_on_stream(gpu, (rows, start_pos), cache, ws, ptr::null_mut(), false)
+    }
+
+    fn forward_in_place_on_stream(
+        &mut self,
+        gpu: &RocmBackend,
+        (rows, start_pos): (usize, usize),
+        cache: &mut GpuLayerKvCache,
+        ws: &GpuWorkspace,
+        stream: *mut c_void,
+        use_dev_pos: bool,
+    ) -> Result<(), String> {
+        let d = self.w_qkv.in_features;
         let q_dim = self.num_q_heads * self.head_dim;
-        let kv_dim = self.num_kv_heads * self.head_dim;
-        let inter = self.w_gate.out_features;
+        let inter = self.w_down.in_features;
 
         if self.head_dim > 256 {
             return Err(format!(
@@ -880,15 +1029,22 @@ impl GpuTransformerBlock {
                 self.head_dim
             ));
         }
-        if start_pos == 0 {
-            cache.reset();
+        if !use_dev_pos {
+            if start_pos == 0 {
+                cache.reset();
+            }
+            if start_pos + rows > cache.max_seq {
+                return Err(format!(
+                    "GPU KV cache overflow at layer {}: {} + {} > max_seq {}",
+                    self.layer_idx, start_pos, rows, cache.max_seq
+                ));
+            }
         }
-        if start_pos + rows > cache.max_seq {
-            return Err(format!(
-                "GPU KV cache overflow at layer {}: {} + {} > max_seq {}",
-                self.layer_idx, start_pos, rows, cache.max_seq
-            ));
-        }
+        let d_pos_ptr = if use_dev_pos {
+            ws.d_pos_len.ptr.cast::<i32>() as *const i32
+        } else {
+            ptr::null()
+        };
 
         // 1. Fused RMSNorm(d_x) -> d_h_bf16
         check_hip(
@@ -900,73 +1056,52 @@ impl GpuTransformerBlock {
                     rows as c_int,
                     d as c_int,
                     self.rms_norm_eps,
+                    stream,
                 )
             },
             "tc_rms_norm_f32_to_bf16(norm1)",
         )?;
 
-        // 2. Q (+ q_experts), K, V projections via hardware BF16 rocblas_gemm_ex
-        gpu.gemm_bf16_dev(ws.d_h_bf16.ptr as *const c_void, &self.w_q, ws.d_q.ptr, rows)?;
-        apply_gpu_expert_delta(
-            &mut self.q_experts,
-            &ws.d_h_bf16,
+        // 2. Single fused QKV GEMM -> Split + RoPE(Q,K) + KV Cache Append in ONE kernel!
+        gpu.gemm_bf16_dev(
+            ws.d_h_bf16.ptr as *const c_void,
+            &self.w_qkv,
+            ws.d_qkv.ptr,
             rows,
-            d,
-            &ws.d_q,
-            q_dim,
-            &ws.d_expert_delta,
         )?;
-        gpu.gemm_bf16_dev(ws.d_h_bf16.ptr as *const c_void, &self.w_k, ws.d_k.ptr, rows)?;
-        gpu.gemm_bf16_dev(ws.d_h_bf16.ptr as *const c_void, &self.w_v, ws.d_v.ptr, rows)?;
-
-        // 3. In-place RoPE (skipped on NoPE layers)
-        if self.use_rope {
-            check_hip(
-                unsafe {
-                    tc_rope_f32(
-                        ws.d_q.ptr.cast::<f32>(),
-                        rows as c_int,
-                        self.num_q_heads as c_int,
-                        self.head_dim as c_int,
-                        start_pos as c_int,
-                        self.rope_theta,
-                    )
-                },
-                "tc_rope_f32(q)",
-            )?;
-            check_hip(
-                unsafe {
-                    tc_rope_f32(
-                        ws.d_k.ptr.cast::<f32>(),
-                        rows as c_int,
-                        self.num_kv_heads as c_int,
-                        self.head_dim as c_int,
-                        start_pos as c_int,
-                        self.rope_theta,
-                    )
-                },
-                "tc_rope_f32(k)",
-            )?;
-        }
-
-        // 4. Zero-copy GPU KV cache append
         check_hip(
             unsafe {
-                tc_kv_append_f32(
-                    ws.d_k.ptr.cast::<f32>(),
-                    ws.d_v.ptr.cast::<f32>(),
+                tc_split_qkv_rope_kv_append(
+                    ws.d_qkv.ptr.cast::<f32>(),
+                    ws.d_q.ptr.cast::<f32>(),
                     cache.k_buf.ptr.cast::<f32>(),
                     cache.v_buf.ptr.cast::<f32>(),
                     rows as c_int,
-                    kv_dim as c_int,
+                    self.num_q_heads as c_int,
+                    self.num_kv_heads as c_int,
+                    self.head_dim as c_int,
                     start_pos as c_int,
+                    d_pos_ptr,
+                    i32::from(self.use_rope),
+                    self.rope_theta,
+                    stream,
                 )
             },
-            "tc_kv_append_f32",
+            "tc_split_qkv_rope_kv_append",
         )?;
-        cache.seq_len = cache.seq_len.max(start_pos + rows);
+        if !use_dev_pos {
+            apply_gpu_expert_delta(
+                &mut self.q_experts,
+                &ws.d_h_bf16,
+                ExpertDeltaDims { rows, in_dim: d, out_dim: q_dim },
+                &ws.d_q,
+                &ws.d_expert_delta,
+                stream,
+            )?;
+            cache.seq_len = cache.seq_len.max(start_pos + rows);
+        }
 
-        // 5. Fused Causal GQA Online-Softmax SDPA -> d_attn_bf16
+        // 3. Fused Causal GQA Online-Softmax SDPA -> d_attn_bf16
         check_hip(
             unsafe {
                 tc_gqa_sdpa_f32_to_bf16(
@@ -977,42 +1112,46 @@ impl GpuTransformerBlock {
                     rows as c_int,
                     cache.seq_len as c_int,
                     start_pos as c_int,
+                    d_pos_ptr,
                     self.num_q_heads as c_int,
                     self.num_kv_heads as c_int,
                     self.head_dim as c_int,
+                    stream,
                 )
             },
             "tc_gqa_sdpa_f32_to_bf16",
         )?;
 
-        // 6. Output projection (+ o_experts) + in-place residual add
+        // 4. Output projection (+ o_experts) + in-place residual add
         gpu.gemm_bf16_dev(
             ws.d_attn_bf16.ptr as *const c_void,
             &self.w_o,
             ws.d_o.ptr,
             rows,
         )?;
-        apply_gpu_expert_delta(
-            &mut self.o_experts,
-            &ws.d_attn_bf16,
-            rows,
-            q_dim,
-            &ws.d_o,
-            d,
-            &ws.d_expert_delta,
-        )?;
+        if !use_dev_pos {
+            apply_gpu_expert_delta(
+                &mut self.o_experts,
+                &ws.d_attn_bf16,
+                ExpertDeltaDims { rows, in_dim: q_dim, out_dim: d },
+                &ws.d_o,
+                &ws.d_expert_delta,
+                stream,
+            )?;
+        }
         check_hip(
             unsafe {
                 tc_add_residual_f32(
                     ws.d_x.ptr.cast::<f32>(),
                     ws.d_o.ptr.cast::<f32>(),
                     (rows * d) as c_int,
+                    stream,
                 )
             },
             "tc_add_residual_f32(attn)",
         )?;
 
-        // 7. Fused RMSNorm(d_x) -> d_h_bf16 -> SwiGLU MLP (+ mlp_experts) -> residual add
+        // 5. Fused RMSNorm -> single fused Gate+Up GEMM -> fused SwiGLU -> Down GEMM -> residual add
         check_hip(
             unsafe {
                 tc_rms_norm_f32_to_bf16(
@@ -1022,32 +1161,28 @@ impl GpuTransformerBlock {
                     rows as c_int,
                     d as c_int,
                     self.rms_norm_eps,
+                    stream,
                 )
             },
             "tc_rms_norm_f32_to_bf16(norm2)",
         )?;
         gpu.gemm_bf16_dev(
             ws.d_h_bf16.ptr as *const c_void,
-            &self.w_gate,
-            ws.d_gate.ptr,
-            rows,
-        )?;
-        gpu.gemm_bf16_dev(
-            ws.d_h_bf16.ptr as *const c_void,
-            &self.w_up,
-            ws.d_up.ptr,
+            &self.w_gate_up,
+            ws.d_gate_up.ptr,
             rows,
         )?;
         check_hip(
             unsafe {
-                tc_swiglu_bf16(
-                    ws.d_gate.ptr.cast::<f32>(),
-                    ws.d_up.ptr.cast::<f32>(),
+                tc_swiglu_fused_bf16(
+                    ws.d_gate_up.ptr.cast::<f32>(),
                     ws.d_swiglu_bf16.ptr.cast::<u16>(),
-                    (rows * inter) as c_int,
+                    rows as c_int,
+                    inter as c_int,
+                    stream,
                 )
             },
-            "tc_swiglu_bf16",
+            "tc_swiglu_fused_bf16",
         )?;
         gpu.gemm_bf16_dev(
             ws.d_swiglu_bf16.ptr as *const c_void,
@@ -1055,21 +1190,23 @@ impl GpuTransformerBlock {
             ws.d_mlp.ptr,
             rows,
         )?;
-        apply_gpu_expert_delta(
-            &mut self.mlp_experts,
-            &ws.d_h_bf16,
-            rows,
-            d,
-            &ws.d_mlp,
-            d,
-            &ws.d_expert_delta,
-        )?;
+        if !use_dev_pos {
+            apply_gpu_expert_delta(
+                &mut self.mlp_experts,
+                &ws.d_h_bf16,
+                ExpertDeltaDims { rows, in_dim: d, out_dim: d },
+                &ws.d_mlp,
+                &ws.d_expert_delta,
+                stream,
+            )?;
+        }
         check_hip(
             unsafe {
                 tc_add_residual_f32(
                     ws.d_x.ptr.cast::<f32>(),
                     ws.d_mlp.ptr.cast::<f32>(),
                     (rows * d) as c_int,
+                    stream,
                 )
             },
             "tc_add_residual_f32(mlp)",
@@ -1078,12 +1215,9 @@ impl GpuTransformerBlock {
     }
 
     pub fn vram_bytes(&self) -> usize {
-        self.w_q.vram_bytes()
-            + self.w_k.vram_bytes()
-            + self.w_v.vram_bytes()
+        self.w_qkv.vram_bytes()
             + self.w_o.vram_bytes()
-            + self.w_gate.vram_bytes()
-            + self.w_up.vram_bytes()
+            + self.w_gate_up.vram_bytes()
             + self.w_down.vram_bytes()
             + self.norm1_gpu.vram_bytes()
             + self.norm2_gpu.vram_bytes()
@@ -1095,9 +1229,7 @@ pub struct GpuResidentModel {
     pub config: ModelConfig,
     pub blocks: Vec<GpuTransformerBlock>,
     pub final_norm_gpu: DeviceBuf,
-    /// Compact host-side BF16 embedding table `[vocab_size * hidden_size]` (~525 MB) for O(1) lookup.
     pub embed_tokens_bf16_host: Vec<u16>,
-    /// GPU-resident BF16 LM head `[vocab_size, hidden_size]` (tied with `embed_tokens` for SmolLM3-3B).
     pub lm_head_gpu: GpuBf16Matrix,
 }
 
@@ -1105,6 +1237,10 @@ impl GpuResidentModel {
     pub fn total_vram_bytes(&self) -> usize {
         let blocks_bytes: usize = self.blocks.iter().map(|b| b.vram_bytes()).sum();
         blocks_bytes + self.lm_head_gpu.vram_bytes() + self.final_norm_gpu.vram_bytes()
+    }
+
+    pub fn has_any_nonzero_experts(&self) -> bool {
+        self.blocks.iter().any(|b| b.has_nonzero_experts())
     }
 
     pub fn new_gpu_kv_caches(&self, max_seq: usize) -> Result<Vec<GpuLayerKvCache>, String> {
@@ -1152,16 +1288,13 @@ impl GpuResidentModel {
         let rows = token_ids.len();
         ws.ensure_rows(&self.config, rows)?;
 
-        // Single H2D upload of token embeddings [rows, hidden_size]
         let emb = self.embed_token_ids(token_ids)?;
         ws.d_x.upload_f32_slice(&emb)?;
 
-        // All 36 layers execute in VRAM (zero host transfers in Wave 0)!
         for (block, cache) in self.blocks.iter_mut().zip(caches.iter_mut()) {
             block.forward_in_place_gpu(gpu, rows, start_pos, cache, ws)?;
         }
 
-        // Final RMSNorm on last token row only -> d_last_h_bf16 -> LM head -> d_logits
         let d = self.config.hidden_size;
         let last_row_ptr = unsafe { ws.d_x.ptr.cast::<f32>().add((rows - 1) * d) };
         check_hip(
@@ -1173,6 +1306,7 @@ impl GpuResidentModel {
                     1,
                     d as c_int,
                     self.config.rms_norm_eps,
+                    ptr::null_mut(),
                 )
             },
             "tc_rms_norm_f32_to_bf16(final)",
@@ -1185,7 +1319,167 @@ impl GpuResidentModel {
         )
     }
 
-    /// Ultra-fast 100% GPU-resident step returning the greedy next token ID via 4-byte D2H argmax!
+    /// Captures a static 1-submission HIP Graph for all 36 layers + LM head + argmax (`M=1` decode).
+    /// Always unwinds `hipStreamEndCapture` and restores `rocblas_set_stream(null)` on any error.
+    pub fn capture_decode_graph(
+        &mut self,
+        gpu: &RocmBackend,
+        caches: &mut [GpuLayerKvCache],
+        ws: &GpuWorkspace,
+    ) -> Result<GpuDecodeGraph, String> {
+        if caches.len() != self.blocks.len() {
+            return Err("GPU KV cache count mismatch during HIP Graph capture.".to_string());
+        }
+        let ws_generation = ws.generation();
+        let caches_ptr = caches.as_ptr() as usize;
+        let caches_len = caches.len();
+        let first_k_ptr = caches.first().map_or(0, |c| c.k_buf.ptr as usize);
+
+        let mut stream: HipStream = ptr::null_mut();
+        check_hip(unsafe { hipStreamCreate(&mut stream) }, "hipStreamCreate")?;
+        check_rocblas(
+            unsafe { rocblas_set_stream(gpu.handle, stream) },
+            "rocblas_set_stream(capture)",
+        )?;
+
+        let mut capturing = false;
+        let capture_res = (|| -> Result<HipGraphExec, String> {
+            check_hip(
+                unsafe { hipStreamBeginCapture(stream, HIP_STREAM_CAPTURE_MODE_THREAD_LOCAL) },
+                "hipStreamBeginCapture",
+            )?;
+            capturing = true;
+            for (block, cache) in self.blocks.iter_mut().zip(caches.iter_mut()) {
+                block.forward_in_place_on_stream(gpu, (1, 0), cache, ws, stream, true)?;
+            }
+            let d = self.config.hidden_size;
+            check_hip(
+                unsafe {
+                    tc_rms_norm_f32_to_bf16(
+                        ws.d_x.ptr.cast::<f32>(),
+                        self.final_norm_gpu.ptr.cast::<f32>(),
+                        ws.d_last_h_bf16.ptr.cast::<u16>(),
+                        1,
+                        d as c_int,
+                        self.config.rms_norm_eps,
+                        stream,
+                    )
+                },
+                "tc_rms_norm_f32_to_bf16(graph_final)",
+            )?;
+            gpu.gemm_bf16_dev(
+                ws.d_last_h_bf16.ptr as *const c_void,
+                &self.lm_head_gpu,
+                ws.d_logits.ptr,
+                1,
+            )?;
+            check_hip(
+                unsafe {
+                    tc_argmax_f32(
+                        ws.d_logits.ptr.cast::<f32>(),
+                        self.config.vocab_size as c_int,
+                        ws.d_argmax.ptr.cast::<u32>(),
+                        stream,
+                    )
+                },
+                "tc_argmax_f32(graph)",
+            )?;
+            let mut graph: HipGraph = ptr::null_mut();
+            capturing = false;
+            check_hip(
+                unsafe { hipStreamEndCapture(stream, &mut graph) },
+                "hipStreamEndCapture",
+            )?;
+            let mut graph_exec: HipGraphExec = ptr::null_mut();
+            let inst = unsafe { hipGraphInstantiateWithFlags(&mut graph_exec, graph, 0) };
+            let _ = unsafe { hipGraphDestroy(graph) };
+            check_hip(inst, "hipGraphInstantiateWithFlags")?;
+            Ok(graph_exec)
+        })();
+
+        // Unwind any aborted capture cleanly before destroying stream (prevents poisoned HIP state).
+        if capturing {
+            let mut partial_graph: HipGraph = ptr::null_mut();
+            if unsafe { hipStreamEndCapture(stream, &mut partial_graph) } == HIP_SUCCESS
+                && !partial_graph.is_null()
+            {
+                let _ = unsafe { hipGraphDestroy(partial_graph) };
+            }
+        }
+        // Always restore rocBLAS handle to default stream 0.
+        let _ = unsafe { rocblas_set_stream(gpu.handle, ptr::null_mut()) };
+
+        match capture_res {
+            Ok(graph_exec) => Ok(GpuDecodeGraph {
+                stream,
+                graph_exec,
+                ws_generation,
+                caches_ptr,
+                caches_len,
+                first_k_ptr,
+            }),
+            Err(e) => {
+                let _ = unsafe { hipStreamDestroy(stream) };
+                Err(e)
+            }
+        }
+    }
+
+    /// Executes one `M=1` decode step via a captured static HIP Graph (ONE WDDM submission!).
+    /// Refuses to launch if `ws` was reallocated or `caches` moved since capture (zero UAF).
+    pub fn forward_decode_graphed(
+        &self,
+        token_id: u32,
+        start_pos: usize,
+        caches: &mut [GpuLayerKvCache],
+        ws: &GpuWorkspace,
+        graph: &GpuDecodeGraph,
+    ) -> Result<u32, String> {
+        if !graph.matches_buffers(ws, caches) {
+            return Err(
+                "GpuDecodeGraph invalidated by workspace/cache reallocation; re-capture before launch."
+                    .to_string(),
+            );
+        }
+        if let Some(c0) = caches.first() {
+            if start_pos + 1 > c0.max_seq {
+                return Err(format!(
+                    "GPU KV cache overflow during graphed decode: {} >= {}",
+                    start_pos + 1,
+                    c0.max_seq
+                ));
+            }
+        }
+        if start_pos == 0 {
+            for cache in caches.iter_mut() {
+                cache.reset();
+            }
+        }
+        let emb = self.embed_token_ids(&[token_id])?;
+        ws.d_x.upload_f32_slice(&emb)?;
+        let pos_len = [start_pos as i32, (start_pos + 1) as i32];
+        ws.d_pos_len.upload_i32_slice(&pos_len)?;
+
+        check_hip(
+            unsafe { hipGraphLaunch(graph.graph_exec, graph.stream) },
+            "hipGraphLaunch",
+        )?;
+        check_hip(
+            unsafe { hipStreamSynchronize(graph.stream) },
+            "hipStreamSynchronize(graph)",
+        )?;
+
+        for cache in caches.iter_mut() {
+            cache.seq_len = cache.seq_len.max(start_pos + 1);
+        }
+        let idx = ws.d_argmax.copy_to_u32_scalar()?;
+        if idx == u32::MAX {
+            return Err("NaN logit detected on GPU graphed argmax.".to_string());
+        }
+        Ok(idx)
+    }
+
+    /// Eager 100% GPU-resident step returning the greedy next token ID via 4-byte D2H argmax.
     pub fn forward_step_gpu_argmax(
         &mut self,
         gpu: &RocmBackend,
@@ -1201,6 +1495,7 @@ impl GpuResidentModel {
                     ws.d_logits.ptr.cast::<f32>(),
                     self.config.vocab_size as c_int,
                     ws.d_argmax.ptr.cast::<u32>(),
+                    ptr::null_mut(),
                 )
             },
             "tc_argmax_f32",

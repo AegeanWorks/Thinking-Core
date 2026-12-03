@@ -298,7 +298,7 @@ pub fn load_gpu_resident_bf16(
     }
     let index = ShardIndex::open(dir)?;
 
-    let load_bf16_mat = |name: &str| -> Result<GpuBf16Matrix, String> {
+    let load_bf16_raw = |name: &str| -> Result<(Vec<u8>, usize, usize), String> {
         let (info, raw) = index.read_tensor_raw(name)?;
         if info.dtype != SafetensorsDType::BF16 || info.shape.len() != 2 {
             return Err(format!(
@@ -306,7 +306,11 @@ pub fn load_gpu_resident_bf16(
                 info.dtype, info.shape
             ));
         }
-        GpuBf16Matrix::from_bf16_bytes(&raw, info.shape[0], info.shape[1])
+        Ok((raw, info.shape[0], info.shape[1]))
+    };
+    let load_bf16_mat = |name: &str| -> Result<GpuBf16Matrix, String> {
+        let (raw, rows, cols) = load_bf16_raw(name)?;
+        GpuBf16Matrix::from_bf16_bytes(&raw, rows, cols)
     };
 
     let (emb_info, emb_raw) = index.read_tensor_raw("model.embed_tokens.weight")?;
@@ -337,6 +341,17 @@ pub fn load_gpu_resident_bf16(
         let norm2_gpu = DeviceBuf::from_f32_slice(
             &index.read_tensor_1d_f32(&format!("{p}.post_attention_layernorm.weight"))?,
         )?;
+        let (rq, oq, _) = load_bf16_raw(&format!("{p}.self_attn.q_proj.weight"))?;
+        let (rk, ok, _) = load_bf16_raw(&format!("{p}.self_attn.k_proj.weight"))?;
+        let (rv, ov, _) = load_bf16_raw(&format!("{p}.self_attn.v_proj.weight"))?;
+        let w_qkv = GpuBf16Matrix::from_concat_bf16_bytes(&[(&rq, oq), (&rk, ok), (&rv, ov)], d)?;
+        drop((rq, rk, rv));
+
+        let (rg, og, _) = load_bf16_raw(&format!("{p}.mlp.gate_proj.weight"))?;
+        let (ru, ou, _) = load_bf16_raw(&format!("{p}.mlp.up_proj.weight"))?;
+        let w_gate_up = GpuBf16Matrix::from_concat_bf16_bytes(&[(&rg, og), (&ru, ou)], d)?;
+        drop((rg, ru));
+
         blocks.push(GpuTransformerBlock {
             layer_idx,
             num_q_heads: cfg.num_attention_heads,
@@ -347,12 +362,9 @@ pub fn load_gpu_resident_bf16(
             use_rope: cfg.uses_rope(layer_idx),
             norm1_gpu,
             norm2_gpu,
-            w_q: load_bf16_mat(&format!("{p}.self_attn.q_proj.weight"))?,
-            w_k: load_bf16_mat(&format!("{p}.self_attn.k_proj.weight"))?,
-            w_v: load_bf16_mat(&format!("{p}.self_attn.v_proj.weight"))?,
+            w_qkv,
             w_o: load_bf16_mat(&format!("{p}.self_attn.o_proj.weight"))?,
-            w_gate: load_bf16_mat(&format!("{p}.mlp.gate_proj.weight"))?,
-            w_up: load_bf16_mat(&format!("{p}.mlp.up_proj.weight"))?,
+            w_gate_up,
             w_down: load_bf16_mat(&format!("{p}.mlp.down_proj.weight"))?,
             q_experts: GatedExpertBank::new(d, q_dim, expert_rank, 2, initial_slots),
             o_experts: GatedExpertBank::new(q_dim, d, expert_rank, 2, initial_slots),

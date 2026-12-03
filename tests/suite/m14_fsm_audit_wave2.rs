@@ -264,3 +264,34 @@ fn issue7a_holdout_promotion_rejects_nan_metrics_and_invalid_drop() {
     assert!(should_promote_milestone(&base, &base, -0.01).is_err());
     assert!(should_promote_milestone(&base, &base, 0.02).is_ok());
 }
+
+#[test]
+fn issue9a_daemon_generate_enforces_gpu_arbiter_mutual_exclusion() {
+    use thinking_core::shell::daemon::{send_command, LocalDaemon};
+
+    let daemon = LocalDaemon::bind_localhost(0).unwrap();
+    let addr = daemon.local_addr();
+    let handle = std::thread::spawn(move || {
+        let mut session = make_session();
+        // Occupy GPU arbiter with an active background micro-wave.
+        session.arbiter.submit(GpuJob {
+            id: "bg-active".into(),
+            priority: JobPriority::BackgroundMicroWave,
+        });
+        let _ = session.arbiter.start_next();
+
+        daemon
+            .serve_with_generate_hook(&mut session, |_, _, _| Ok("should-not-run".to_string()))
+            .unwrap();
+        // Arbiter must remain intact until explicitly finished.
+        assert_ne!(session.arbiter.state(), &ArbiterState::Idle);
+    });
+
+    let resp = send_command(addr, "GENERATE 16 0 hello").unwrap();
+    assert!(
+        resp.contains("ERR gpu_arbiter_busy"),
+        "expected ERR gpu_arbiter_busy, got: {resp}"
+    );
+    let _ = send_command(addr, "SHUTDOWN").unwrap();
+    handle.join().unwrap();
+}
