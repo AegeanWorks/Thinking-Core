@@ -1,69 +1,19 @@
 //! On-the-run live self-improvement coordinator (`LiveCoreSession`).
 //!
-//! Wires `WaveFSM`, `GpuArbiter`, full top-half transactional snapshots,
-//! `Tier1KlGate`, `PrioritizedReplayBuffer`, and `ThinkingCoreModel` into a
-//! pure, zero-I/O runtime enforcing BOTH **zero speed loss** and **zero function loss**.
+//! Wires `WaveFSM`, `GpuArbiter`, `TopHalfSnapshot`, `WaveChain`, `Tier1KlGate`,
+//! `PrioritizedReplayBuffer`, and `ThinkingCoreModel` into a pure, zero-I/O
+//! runtime enforcing **zero speed loss**, **zero function loss**, and
+//! **multi-step quality rollback with poison-batch quarantine**.
 
 use crate::backend::TensorBackend;
 use crate::data::replay_buffer::PrioritizedReplayBuffer;
 use crate::engine::arbiter::{GpuArbiter, GpuJob, JobPriority};
-use crate::engine::snapshot::{OptimizerState, TransactionalSnapshot};
+use crate::engine::snapshot::{OptimizerState, TopHalfSnapshot};
+use crate::engine::wave_chain::{ChainRollbackReport, VerificationTier, WaveChain};
 use crate::engine::wave_fsm::{transition, ShellEffect, WaveEvent, WaveState};
 use crate::eval::gates::Tier1KlGate;
 use crate::model::parts::ThinkingCoreModel;
 use crate::types::{GateVerdict, PreferencePair};
-
-/// Atomic snapshot across ALL top-half (`split_layer..N`) gated expert banks
-/// (`q_experts`, `o_experts`, `mlp_experts`) plus optimizer state — prevents
-/// partial-rollback corruption when a micro-wave updates multiple top-half layers.
-#[derive(Debug, Clone)]
-struct TopHalfSnapshot {
-    split_layer: usize,
-    q_snaps: Vec<TransactionalSnapshot>,
-    o_snaps: Vec<TransactionalSnapshot>,
-    mlp_snaps: Vec<TransactionalSnapshot>,
-    optimizer: OptimizerState,
-}
-
-impl TopHalfSnapshot {
-    fn capture(model: &ThinkingCoreModel, optimizer: &OptimizerState) -> Self {
-        let empty_opt = OptimizerState::zeros(0);
-        let mut q_snaps = Vec::new();
-        let mut o_snaps = Vec::new();
-        let mut mlp_snaps = Vec::new();
-        for block in model.blocks.iter().skip(model.split_layer) {
-            q_snaps.push(TransactionalSnapshot::capture(&block.q_experts, &empty_opt));
-            o_snaps.push(TransactionalSnapshot::capture(&block.o_experts, &empty_opt));
-            mlp_snaps.push(TransactionalSnapshot::capture(&block.mlp_experts, &empty_opt));
-        }
-        Self {
-            split_layer: model.split_layer,
-            q_snaps,
-            o_snaps,
-            mlp_snaps,
-            optimizer: optimizer.clone(),
-        }
-    }
-
-    fn restore_into(&self, model: &mut ThinkingCoreModel, optimizer: &mut OptimizerState) {
-        let mut scratch_opt = OptimizerState::zeros(0);
-        for (i, block) in model.blocks.iter_mut().skip(self.split_layer).enumerate() {
-            self.q_snaps[i].restore_into(&mut block.q_experts, &mut scratch_opt);
-            self.o_snaps[i].restore_into(&mut block.o_experts, &mut scratch_opt);
-            self.mlp_snaps[i].restore_into(&mut block.mlp_experts, &mut scratch_opt);
-        }
-        *optimizer = self.optimizer.clone();
-    }
-
-    fn apply_alpha_dampening(&self, model: &mut ThinkingCoreModel, alpha: f32) -> Result<(), String> {
-        for (i, block) in model.blocks.iter_mut().skip(self.split_layer).enumerate() {
-            self.q_snaps[i].apply_alpha_dampening(&mut block.q_experts, alpha)?;
-            self.o_snaps[i].apply_alpha_dampening(&mut block.o_experts, alpha)?;
-            self.mlp_snaps[i].apply_alpha_dampening(&mut block.mlp_experts, alpha)?;
-        }
-        Ok(())
-    }
-}
 
 /// Hard runtime guard ensuring live updates cause neither speed loss nor function loss.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -138,7 +88,7 @@ pub enum LiveUpdateOutcome {
 }
 
 /// Pure, zero-I/O on-the-run improvable session holding active model weights,
-/// arbiter, wave FSM, replay buffer, and Tier 1 KL gate.
+/// arbiter, wave FSM, replay buffer, Tier 1 KL gate, and hash-linked `WaveChain`.
 #[derive(Debug)]
 pub struct LiveCoreSession {
     pub model: ThinkingCoreModel,
@@ -148,8 +98,8 @@ pub struct LiveCoreSession {
     pub kl_gate: Tier1KlGate,
     pub guard: LiveInvariantGuard,
     pub optimizer: OptimizerState,
+    pub chain: WaveChain,
     pub active_slot: usize,
-    /// Increments on every committed weight improvement.
     pub weight_version: u64,
     /// Increments ONLY if trunk `k_proj`/`v_proj` mutates (stays constant across
     /// all rapid micro-waves, proving 64K-128K Radix prefix KV stays 100% valid!).
@@ -169,6 +119,9 @@ impl LiveCoreSession {
             .and_then(|b| b.mlp_experts.experts.first())
             .map(|e| e.b.data.len())
             .unwrap_or(1);
+        let optimizer = OptimizerState::zeros(param_count);
+        let genesis = TopHalfSnapshot::capture(&model, &optimizer);
+        let chain = WaveChain::new(genesis, 0, 0, 32);
         Self {
             model,
             arbiter: GpuArbiter::new(),
@@ -179,7 +132,8 @@ impl LiveCoreSession {
             replay: PrioritizedReplayBuffer::new(replay_capacity),
             kl_gate,
             guard,
-            optimizer: OptimizerState::zeros(param_count),
+            optimizer,
+            chain,
             active_slot: 0,
             weight_version: 0,
             kv_epoch: 0,
@@ -204,6 +158,28 @@ impl LiveCoreSession {
         });
     }
 
+    /// Marks the current wave head as verified at `Tier15Canary` or `Tier2Milestone`.
+    pub fn mark_current_wave_verified(&mut self, tier: VerificationTier) -> Result<(), String> {
+        self.chain.mark_head_verified(tier)
+    }
+
+    /// Rolls back the live model, router, active slot, and optimizer atomically to
+    /// the last ancestor verified at `>= min_tier`, quarantining the failed branch
+    /// AND removing its poisoned `source_task_ids` from `PrioritizedReplayBuffer`.
+    pub fn rollback_quality_to_verified(
+        &mut self,
+        min_tier: VerificationTier,
+    ) -> Result<ChainRollbackReport, String> {
+        let (restored_node, report) = self.chain.rollback_to_last_verified(min_tier)?;
+        restored_node
+            .snapshot
+            .restore_into(&mut self.model, &mut self.optimizer);
+        self.active_slot = restored_node.active_slot;
+        self.weight_version = restored_node.version;
+        self.replay.quarantine_tasks(&report.poisoned_task_ids);
+        Ok(report)
+    }
+
     /// Executes one live, guarded background micro-wave over top-half layers (`split_layer..N`).
     pub fn run_live_micro_wave<B, F>(
         &mut self,
@@ -225,6 +201,7 @@ impl LiveCoreSession {
             let _ = self.arbiter.finish_active();
             return Ok(LiveUpdateOutcome::DeferredForUser);
         }
+        let source_task_id = job.id.strip_prefix("mw-").unwrap_or(&job.id).to_string();
 
         // Advance explicit WaveFSM: Idle -> RollingOut -> Verified.
         let (s1, _) = transition(self.wave_state, WaveEvent::StartTask)?;
@@ -269,7 +246,15 @@ impl LiveCoreSession {
 
             match effect {
                 ShellEffect::CommitWeights { .. } => {
-                    self.weight_version += 1;
+                    let committed_snap = TopHalfSnapshot::capture(&self.model, &self.optimizer);
+                    let ver = self.chain.commit_node(
+                        committed_snap,
+                        self.kv_epoch,
+                        self.active_slot,
+                        VerificationTier::Tier1Kl,
+                        vec![source_task_id],
+                    );
+                    self.weight_version = ver;
                     let _ = self.arbiter.finish_active();
                     return Ok(LiveUpdateOutcome::Committed {
                         weight_version: self.weight_version,
@@ -317,7 +302,15 @@ impl LiveCoreSession {
                         }),
                     )?;
                     self.wave_state = s_idle;
-                    self.weight_version += 1;
+                    let grown_snap = TopHalfSnapshot::capture(&self.model, &self.optimizer);
+                    let ver = self.chain.commit_node(
+                        grown_snap,
+                        self.kv_epoch,
+                        self.active_slot,
+                        VerificationTier::Tier1Kl,
+                        vec![source_task_id],
+                    );
+                    self.weight_version = ver;
                     let _ = self.arbiter.finish_active();
                     return Ok(LiveUpdateOutcome::AutoGrownAndCommitted {
                         new_slot,

@@ -50,6 +50,14 @@ impl PrioritizedReplayBuffer {
         false
     }
 
+    /// Removes quarantined/poisoned task IDs so rolled-back bad batches are never
+    /// immediately replayed in an infinite regression loop.
+    pub fn quarantine_tasks(&mut self, task_ids: &[String]) -> usize {
+        let before = self.items.len();
+        self.items.retain(|p| !task_ids.iter().any(|id| id == &p.task_id));
+        before - self.items.len()
+    }
+
     /// Samples up to `batch_size` pairs prioritized by descending surprise.
     pub fn sample_prioritized(&self, batch_size: usize) -> Vec<PreferencePair> {
         let mut ranked: Vec<&PreferencePair> = self.items.iter().collect();

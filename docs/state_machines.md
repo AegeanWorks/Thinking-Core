@@ -132,3 +132,17 @@ Composes `WaveFSM`, `GpuArbiter`, `TransactionalSnapshot`, `Tier1KlGate`, and `L
 - **Zero Function Loss Invariants:**
   1. Finite-weight check + `Tier1KlGate` (`kl_drift <= kl_budget`) gate every live commit.
   2. Continuous `α·Δθ` dampening (`1.0 → 0.5 → 0.25`) salvages marginal updates; repeated conflict triggers zero-init `AutoGrow` (`0.0000%` disturbance); any violation atomically restores both weights and `OptimizerState`.
+
+---
+
+## 8. Hash-Linked Quality Rollback Chain: `WaveChain` (`src/engine/wave_chain.rs`)
+
+### States & Node Lifecycle
+- Each committed node is immutable with `NodeStatus::Active` or `NodeStatus::Quarantined` and `VerificationTier` (`Tier1Kl < Tier15Canary < Tier2Milestone`).
+- Rolling back from head `v_bad` to the last ancestor verified at `>= min_tier` (`v_good`) marks `v_good..=v_bad` (excluding `v_good`) as `Quarantined` and branches the next commit from `parent = v_good` (non-destructive).
+
+### Invariants
+1. **Exact Shape & Optimizer Restoration:** Each node stores a full `TopHalfSnapshot`, so rolling back across an `AutoGrow` event restores exact `router_weight` columns, `slot_count`, `active_slot`, and `OptimizerState`.
+2. **Anchor-Pinned Eviction:** `evict_unpinned_if_full()` never evicts the current `head_version` or the latest active `Tier15Canary` / `Tier2Milestone` anchors.
+3. **Poison-Batch Quarantine Feedback:** Rolling back returns all `source_task_ids` from quarantined nodes, and `LiveCoreSession::rollback_quality_to_verified` removes them from `PrioritizedReplayBuffer` to prevent infinite regression loops.
+4. **Structural Hash Integrity:** Every node's FNV-1a `content_hash` binds `(parent_hash, version, kv_epoch, active_slot, slot_count, router, expert weights)` and is checked by `verify_chain_integrity()`.
