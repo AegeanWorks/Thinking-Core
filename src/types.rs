@@ -13,6 +13,10 @@ pub struct ModelConfig {
     pub vocab_size: usize,
     pub rope_theta: f32,
     pub no_rope_layer_interval: usize,
+    pub rms_norm_eps: f32,
+    pub tie_word_embeddings: bool,
+    pub bos_token_id: u32,
+    pub eos_token_id: u32,
     pub max_context_tokens: usize,
     pub native_think_mode: bool,
 }
@@ -31,6 +35,10 @@ impl ModelConfig {
             vocab_size: 128256,
             rope_theta: 5_000_000.0,
             no_rope_layer_interval: 4,
+            rms_norm_eps: 1e-6,
+            tie_word_embeddings: true,
+            bos_token_id: 128000,
+            eos_token_id: 128012,
             max_context_tokens: 131072,
             native_think_mode: true,
         }
@@ -49,6 +57,10 @@ impl ModelConfig {
             vocab_size: 151936,
             rope_theta: 1_000_000.0,
             no_rope_layer_interval: 0,
+            rms_norm_eps: 1e-6,
+            tie_word_embeddings: true,
+            bos_token_id: 151643,
+            eos_token_id: 151645,
             max_context_tokens: 32768,
             native_think_mode: true,
         }
@@ -67,6 +79,10 @@ impl ModelConfig {
             vocab_size: 64,
             rope_theta: 10_000.0,
             no_rope_layer_interval: 4,
+            rms_norm_eps: 1e-6,
+            tie_word_embeddings: false,
+            bos_token_id: 1,
+            eos_token_id: 2,
             max_context_tokens: 256,
             native_think_mode: true,
         }

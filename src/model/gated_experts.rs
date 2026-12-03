@@ -84,6 +84,14 @@ impl GatedExpertBank {
         id
     }
 
+    /// Returns `true` iff at least one unmasked expert has a non-zero output projection `b`.
+    /// Wave 0 zero-initialized banks return `false`, enabling zero-overhead skipping on GPU.
+    pub fn has_nonzero_output(&self) -> bool {
+        self.experts.iter().enumerate().any(|(idx, exp)| {
+            self.masked_slot != Some(idx) && exp.b.data.iter().any(|&v| v != 0.0)
+        })
+    }
+
     /// Freezes all existing experts during a newly spawned expert's warmup phase.
     pub fn freeze_existing_for_warmup(&mut self, active_slot: usize) -> Result<(), String> {
         if active_slot >= self.experts.len() {

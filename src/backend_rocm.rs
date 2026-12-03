@@ -1,10 +1,15 @@
-//! Direct Rust FFI GPU backend for AMD ROCm 7.2+ (`libamdhip64` + `librocblas`).
+//! Direct Rust FFI GPU backend for AMD ROCm 7.2+ (`libamdhip64` + `librocblas` + fused `gfx1200` HIP kernels).
 //!
 //! Enabled strictly via `--features rocm` (WSL2 Ubuntu 24.04 + `librocdxg` or
 //! native Linux ROCm). Zero Python, zero extra crate dependencies, RAII VRAM
-//! management, and exact row-major `rocblas_sgemm` execution on RX 9060 XT (`gfx1200`).
+//! management, persistent VRAM BF16 weights (`rocblas_gemm_ex`), and 100% GPU-resident
+//! 36-layer decode (1 H2D upload + 1 4-byte D2H argmax per token!).
 
 use crate::backend::{CpuBackend, Tensor2D, TensorBackend};
+use crate::model::gated_experts::GatedExpertBank;
+use crate::model::loader::{bf16_to_f32, f32_to_bf16};
+use crate::types::ModelConfig;
+use std::cell::RefCell;
 use std::ffi::{c_char, c_int, c_void, CStr};
 use std::ptr;
 
@@ -18,6 +23,10 @@ const HIP_MEMCPY_DEVICE_TO_HOST: c_int = 2;
 
 const ROCBLAS_STATUS_SUCCESS: RocblasStatus = 0;
 const ROCBLAS_OPERATION_NONE: c_int = 111;
+const ROCBLAS_OPERATION_TRANSPOSE: c_int = 112;
+const ROCBLAS_DATATYPE_F32_R: c_int = 151;
+const ROCBLAS_DATATYPE_BF16_R: c_int = 168;
+const ROCBLAS_GEMM_ALGO_STANDARD: c_int = 0;
 
 extern "C" {
     fn hipGetDeviceCount(count: *mut c_int) -> HipError;
@@ -47,6 +56,74 @@ extern "C" {
         c: *mut f32,
         ldc: c_int,
     ) -> RocblasStatus;
+    fn rocblas_gemm_ex(
+        handle: RocblasHandle,
+        trans_a: c_int,
+        trans_b: c_int,
+        m: c_int,
+        n: c_int,
+        k: c_int,
+        alpha: *const c_void,
+        a: *const c_void,
+        a_type: c_int,
+        lda: c_int,
+        b: *const c_void,
+        b_type: c_int,
+        ldb: c_int,
+        beta: *const c_void,
+        c: *const c_void,
+        c_type: c_int,
+        ldc: c_int,
+        d: *mut c_void,
+        d_type: c_int,
+        ldd: c_int,
+        compute_type: c_int,
+        algo: c_int,
+        solution_index: i32,
+        flags: u32,
+    ) -> RocblasStatus;
+
+    // Fused RDNA 4 (gfx1200) HIP kernels from `kernels/thinking_kernels.hip`.
+    fn tc_rms_norm_f32_to_bf16(
+        x: *const f32,
+        w: *const f32,
+        out_bf16: *mut u16,
+        rows: c_int,
+        d: c_int,
+        eps: f32,
+    ) -> HipError;
+    fn tc_rope_f32(
+        x: *mut f32,
+        rows: c_int,
+        num_heads: c_int,
+        head_dim: c_int,
+        start_pos: c_int,
+        theta: f32,
+    ) -> HipError;
+    fn tc_kv_append_f32(
+        k_new: *const f32,
+        v_new: *const f32,
+        k_cache: *mut f32,
+        v_cache: *mut f32,
+        new_rows: c_int,
+        kv_dim: c_int,
+        cache_offset: c_int,
+    ) -> HipError;
+    fn tc_gqa_sdpa_f32_to_bf16(
+        q: *const f32,
+        k_cache: *const f32,
+        v_cache: *const f32,
+        out_bf16: *mut u16,
+        q_rows: c_int,
+        kv_len: c_int,
+        start_pos: c_int,
+        num_q_heads: c_int,
+        num_kv_heads: c_int,
+        head_dim: c_int,
+    ) -> HipError;
+    fn tc_add_residual_f32(x: *mut f32, delta: *const f32, n: c_int) -> HipError;
+    fn tc_swiglu_bf16(gate: *const f32, up: *const f32, out_bf16: *mut u16, n: c_int) -> HipError;
+    fn tc_argmax_f32(logits: *const f32, n: c_int, out_idx: *mut u32) -> HipError;
 }
 
 fn check_hip(code: HipError, op: &str) -> Result<(), String> {
@@ -121,43 +198,100 @@ pub fn rocm_device_info() -> Result<RocmDeviceInfo, String> {
 }
 
 /// RAII wrapper for a device VRAM allocation (`hipMalloc` / `hipFree`).
-struct DeviceBuf {
+pub struct DeviceBuf {
     ptr: *mut c_void,
     bytes: usize,
 }
 
 impl DeviceBuf {
-    fn alloc_bytes(bytes: usize) -> Result<Self, String> {
+    pub fn alloc_bytes(bytes: usize) -> Result<Self, String> {
         let alloc_size = bytes.max(4);
         let mut ptr: *mut c_void = ptr::null_mut();
         check_hip(unsafe { hipMalloc(&mut ptr, alloc_size) }, "hipMalloc")?;
-        Ok(Self { ptr, bytes })
+        Ok(Self {
+            ptr,
+            bytes: alloc_size,
+        })
     }
 
-    fn from_f32_slice(data: &[f32]) -> Result<Self, String> {
-        let bytes = std::mem::size_of_val(data);
-        let buf = Self::alloc_bytes(bytes)?;
-        if bytes > 0 {
+    pub fn from_raw_bytes(data: &[u8]) -> Result<Self, String> {
+        let buf = Self::alloc_bytes(data.len())?;
+        if !data.is_empty() {
             check_hip(
                 unsafe {
                     hipMemcpy(
                         buf.ptr,
                         data.as_ptr().cast::<c_void>(),
-                        bytes,
+                        data.len(),
                         HIP_MEMCPY_HOST_TO_DEVICE,
                     )
                 },
-                "hipMemcpy(H2D)",
+                "hipMemcpy(H2D raw)",
             )?;
         }
         Ok(buf)
     }
 
-    fn copy_to_f32_slice(&self, out: &mut [f32]) -> Result<(), String> {
+    pub fn from_f32_slice(data: &[f32]) -> Result<Self, String> {
+        let bytes = std::mem::size_of_val(data);
+        let buf = Self::alloc_bytes(bytes)?;
+        buf.upload_f32_slice(data)?;
+        Ok(buf)
+    }
+
+    pub fn upload_f32_slice(&self, data: &[f32]) -> Result<(), String> {
+        let bytes = std::mem::size_of_val(data);
+        if bytes > self.bytes {
+            return Err(format!(
+                "DeviceBuf f32 upload overflow: requested {bytes} bytes, capacity {}",
+                self.bytes
+            ));
+        }
+        if bytes > 0 {
+            check_hip(
+                unsafe {
+                    hipMemcpy(
+                        self.ptr,
+                        data.as_ptr().cast::<c_void>(),
+                        bytes,
+                        HIP_MEMCPY_HOST_TO_DEVICE,
+                    )
+                },
+                "hipMemcpy(H2D f32)",
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn upload_u16_slice(&self, data: &[u16]) -> Result<(), String> {
+        let bytes = std::mem::size_of_val(data);
+        if bytes > self.bytes {
+            return Err(format!(
+                "DeviceBuf bf16 upload overflow: requested {bytes} bytes, capacity {}",
+                self.bytes
+            ));
+        }
+        if bytes > 0 {
+            check_hip(
+                unsafe {
+                    hipMemcpy(
+                        self.ptr,
+                        data.as_ptr().cast::<c_void>(),
+                        bytes,
+                        HIP_MEMCPY_HOST_TO_DEVICE,
+                    )
+                },
+                "hipMemcpy(H2D bf16)",
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn copy_to_f32_slice(&self, out: &mut [f32]) -> Result<(), String> {
         let bytes = std::mem::size_of_val(out);
         if bytes > self.bytes {
             return Err(format!(
-                "DeviceBuf copy overflow: requested {bytes} bytes, allocated {}",
+                "DeviceBuf f32 copy overflow: requested {bytes} bytes, capacity {}",
                 self.bytes
             ));
         }
@@ -171,10 +305,54 @@ impl DeviceBuf {
                         HIP_MEMCPY_DEVICE_TO_HOST,
                     )
                 },
-                "hipMemcpy(D2H)",
+                "hipMemcpy(D2H f32)",
             )?;
         }
         Ok(())
+    }
+
+    pub fn copy_to_u16_slice(&self, out: &mut [u16]) -> Result<(), String> {
+        let bytes = std::mem::size_of_val(out);
+        if bytes > self.bytes {
+            return Err(format!(
+                "DeviceBuf bf16 copy overflow: requested {bytes} bytes, capacity {}",
+                self.bytes
+            ));
+        }
+        if bytes > 0 {
+            check_hip(
+                unsafe {
+                    hipMemcpy(
+                        out.as_mut_ptr().cast::<c_void>(),
+                        self.ptr as *const c_void,
+                        bytes,
+                        HIP_MEMCPY_DEVICE_TO_HOST,
+                    )
+                },
+                "hipMemcpy(D2H bf16)",
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn copy_to_u32_scalar(&self) -> Result<u32, String> {
+        let mut val: u32 = 0;
+        check_hip(
+            unsafe {
+                hipMemcpy(
+                    (&mut val as *mut u32).cast::<c_void>(),
+                    self.ptr as *const c_void,
+                    std::mem::size_of::<u32>(),
+                    HIP_MEMCPY_DEVICE_TO_HOST,
+                )
+            },
+            "hipMemcpy(D2H u32)",
+        )?;
+        Ok(val)
+    }
+
+    pub fn vram_bytes(&self) -> usize {
+        self.bytes
     }
 }
 
@@ -187,10 +365,51 @@ impl Drop for DeviceBuf {
     }
 }
 
-/// Live AMD ROCm GPU backend executing `rocblas_sgemm` on RX 9060 XT (`gfx1200`).
+/// Persistent GPU-resident BF16 weight matrix stored in HuggingFace row-major
+/// `[out_features, in_features]` layout — zero transpose, uploaded once to VRAM.
+pub struct GpuBf16Matrix {
+    buf: DeviceBuf,
+    pub out_features: usize,
+    pub in_features: usize,
+}
+
+impl GpuBf16Matrix {
+    /// Uploads raw little-endian BF16 safetensors bytes directly into GPU VRAM.
+    pub fn from_bf16_bytes(
+        raw: &[u8],
+        out_features: usize,
+        in_features: usize,
+    ) -> Result<Self, String> {
+        let expected = out_features
+            .checked_mul(in_features)
+            .and_then(|n| n.checked_mul(2))
+            .ok_or_else(|| "GpuBf16Matrix size overflow.".to_string())?;
+        if raw.len() != expected {
+            return Err(format!(
+                "GpuBf16Matrix byte length mismatch: expected {expected} for [{out_features}x{in_features}] BF16, got {}.",
+                raw.len()
+            ));
+        }
+        let buf = DeviceBuf::from_raw_bytes(raw)?;
+        Ok(Self {
+            buf,
+            out_features,
+            in_features,
+        })
+    }
+
+    pub fn vram_bytes(&self) -> usize {
+        self.buf.bytes
+    }
+}
+
+/// Live AMD ROCm GPU backend executing `rocblas_sgemm`, `rocblas_gemm_ex` (BF16),
+/// and fused `gfx1200` HIP kernels on RX 9060 XT.
 pub struct RocmBackend {
     handle: RocblasHandle,
     device_info: RocmDeviceInfo,
+    scratch_in: RefCell<Option<DeviceBuf>>,
+    scratch_out: RefCell<Option<DeviceBuf>>,
 }
 
 impl RocmBackend {
@@ -205,12 +424,182 @@ impl RocmBackend {
         Ok(Self {
             handle,
             device_info,
+            scratch_in: RefCell::new(None),
+            scratch_out: RefCell::new(None),
         })
     }
 
-    /// Returns cached hardware info for the bound GPU.
     pub fn device_info(&self) -> &RocmDeviceInfo {
         &self.device_info
+    }
+
+    fn ensure_scratch(slot: &RefCell<Option<DeviceBuf>>, min_bytes: usize) -> Result<(), String> {
+        let mut guard = slot.borrow_mut();
+        let needs_alloc = match guard.as_ref() {
+            Some(buf) => buf.bytes < min_bytes,
+            None => true,
+        };
+        if needs_alloc {
+            let cap = min_bytes.next_power_of_two().max(4096);
+            *guard = Some(DeviceBuf::alloc_bytes(cap)?);
+        }
+        Ok(())
+    }
+
+    /// Launches device-to-device BF16->F32 `rocblas_gemm_ex` with zero host transfers:
+    /// `d_out [m, w.out_features] = d_x_bf16 [m, w.in_features] * w^T`.
+    fn gemm_bf16_dev(
+        &self,
+        d_x_bf16: *const c_void,
+        w: &GpuBf16Matrix,
+        d_out_f32: *mut c_void,
+        m: usize,
+    ) -> Result<(), String> {
+        let (k, n) = (w.in_features, w.out_features);
+        let alpha: f32 = 1.0;
+        let beta: f32 = 0.0;
+        check_rocblas(
+            unsafe {
+                rocblas_gemm_ex(
+                    self.handle,
+                    ROCBLAS_OPERATION_TRANSPOSE,
+                    ROCBLAS_OPERATION_NONE,
+                    n as c_int,
+                    m as c_int,
+                    k as c_int,
+                    (&alpha as *const f32).cast::<c_void>(),
+                    w.buf.ptr as *const c_void,
+                    ROCBLAS_DATATYPE_BF16_R,
+                    k as c_int,
+                    d_x_bf16,
+                    ROCBLAS_DATATYPE_BF16_R,
+                    k as c_int,
+                    (&beta as *const f32).cast::<c_void>(),
+                    d_out_f32 as *const c_void,
+                    ROCBLAS_DATATYPE_F32_R,
+                    n as c_int,
+                    d_out_f32,
+                    ROCBLAS_DATATYPE_F32_R,
+                    n as c_int,
+                    ROCBLAS_DATATYPE_F32_R,
+                    ROCBLAS_GEMM_ALGO_STANDARD,
+                    0,
+                    0,
+                )
+            },
+            "rocblas_gemm_ex(BF16->F32)",
+        )
+    }
+
+    /// Host-callable BF16 linear projection (useful for parity tests and standalone layers).
+    pub fn linear_bf16(&self, x: &Tensor2D, w: &GpuBf16Matrix) -> Result<Tensor2D, String> {
+        if x.cols != w.in_features {
+            return Err(format!(
+                "linear_bf16 shape mismatch: x=[{}x{}], w=[{}x{}]",
+                x.rows, x.cols, w.out_features, w.in_features
+            ));
+        }
+        let (m, k, n) = (x.rows, x.cols, w.out_features);
+        if m == 0 || k == 0 || n == 0 {
+            return Ok(Tensor2D::zeros(m, n));
+        }
+
+        let x_bf16: Vec<u16> = x.data.iter().map(|&v| f32_to_bf16(v)).collect();
+        let in_bytes = std::mem::size_of_val(x_bf16.as_slice());
+        let out_bytes = m * n * std::mem::size_of::<f32>();
+
+        Self::ensure_scratch(&self.scratch_in, in_bytes)?;
+        Self::ensure_scratch(&self.scratch_out, out_bytes)?;
+
+        let in_guard = self.scratch_in.borrow();
+        let out_guard = self.scratch_out.borrow();
+        let d_x = in_guard.as_ref().unwrap();
+        let d_y = out_guard.as_ref().unwrap();
+        d_x.upload_u16_slice(&x_bf16)?;
+
+        self.gemm_bf16_dev(d_x.ptr as *const c_void, w, d_y.ptr, m)?;
+
+        let mut out = vec![0.0f32; m * n];
+        d_y.copy_to_f32_slice(&mut out)?;
+        Tensor2D::new(m, n, out)
+    }
+
+    /// Runs fused GPU `tc_rms_norm_f32_to_bf16` and returns decoded f32 (for kernel parity tests).
+    pub fn kernel_rms_norm_bf16_parity(
+        &self,
+        x: &Tensor2D,
+        w: &[f32],
+        eps: f32,
+    ) -> Result<Tensor2D, String> {
+        let d_x = DeviceBuf::from_f32_slice(&x.data)?;
+        let d_w = DeviceBuf::from_f32_slice(w)?;
+        let d_out = DeviceBuf::alloc_bytes(x.data.len() * 2)?;
+        check_hip(
+            unsafe {
+                tc_rms_norm_f32_to_bf16(
+                    d_x.ptr.cast::<f32>(),
+                    d_w.ptr.cast::<f32>(),
+                    d_out.ptr.cast::<u16>(),
+                    x.rows as c_int,
+                    x.cols as c_int,
+                    eps,
+                )
+            },
+            "tc_rms_norm_f32_to_bf16",
+        )?;
+        let mut raw = vec![0u16; x.data.len()];
+        d_out.copy_to_u16_slice(&mut raw)?;
+        Tensor2D::new(x.rows, x.cols, raw.into_iter().map(bf16_to_f32).collect())
+    }
+
+    /// Runs fused GPU `tc_swiglu_bf16` and returns decoded f32 (for kernel parity tests).
+    pub fn kernel_swiglu_bf16_parity(
+        &self,
+        gate: &Tensor2D,
+        up: &Tensor2D,
+    ) -> Result<Tensor2D, String> {
+        let d_g = DeviceBuf::from_f32_slice(&gate.data)?;
+        let d_u = DeviceBuf::from_f32_slice(&up.data)?;
+        let d_out = DeviceBuf::alloc_bytes(gate.data.len() * 2)?;
+        check_hip(
+            unsafe {
+                tc_swiglu_bf16(
+                    d_g.ptr.cast::<f32>(),
+                    d_u.ptr.cast::<f32>(),
+                    d_out.ptr.cast::<u16>(),
+                    gate.data.len() as c_int,
+                )
+            },
+            "tc_swiglu_bf16",
+        )?;
+        let mut raw = vec![0u16; gate.data.len()];
+        d_out.copy_to_u16_slice(&mut raw)?;
+        Tensor2D::new(
+            gate.rows,
+            gate.cols,
+            raw.into_iter().map(bf16_to_f32).collect(),
+        )
+    }
+
+    /// Runs fused GPU `tc_argmax_f32` (for kernel parity tests), rejecting any `NaN` logit.
+    pub fn kernel_argmax_parity(&self, logits: &[f32]) -> Result<u32, String> {
+        let d_l = DeviceBuf::from_f32_slice(logits)?;
+        let d_idx = DeviceBuf::alloc_bytes(4)?;
+        check_hip(
+            unsafe {
+                tc_argmax_f32(
+                    d_l.ptr.cast::<f32>(),
+                    logits.len() as c_int,
+                    d_idx.ptr.cast::<u32>(),
+                )
+            },
+            "tc_argmax_f32",
+        )?;
+        let idx = d_idx.copy_to_u32_scalar()?;
+        if idx == u32::MAX {
+            return Err("NaN logit detected on GPU argmax.".to_string());
+        }
+        Ok(idx)
     }
 }
 
@@ -244,7 +633,6 @@ impl TensorBackend for RocmBackend {
         let d_b = DeviceBuf::from_f32_slice(&b.data)?;
         let d_c = DeviceBuf::alloc_bytes(m * n * std::mem::size_of::<f32>())?;
 
-        // Row-major C[m,n] = A[m,k] * B[k,n] is equivalent to column-major C^T[n,m] = B^T[n,k] * A^T[k,m].
         let alpha: f32 = 1.0;
         let beta: f32 = 0.0;
         check_rocblas(
@@ -319,5 +707,523 @@ impl TensorBackend for RocmBackend {
         causal_suffix: bool,
     ) -> Result<Tensor2D, String> {
         CpuBackend.split_kv_lse(q, k_pre, v_pre, k_suf, v_suf, causal_suffix)
+    }
+}
+
+/// Pre-allocated GPU-resident per-layer KV cache (`[max_seq, kv_dim]` f32 for K and V).
+pub struct GpuLayerKvCache {
+    k_buf: DeviceBuf,
+    v_buf: DeviceBuf,
+    pub max_seq: usize,
+    pub kv_dim: usize,
+    pub seq_len: usize,
+}
+
+impl GpuLayerKvCache {
+    pub fn allocate(max_seq: usize, kv_dim: usize) -> Result<Self, String> {
+        let bytes = max_seq
+            .checked_mul(kv_dim)
+            .and_then(|n| n.checked_mul(std::mem::size_of::<f32>()))
+            .ok_or_else(|| "GpuLayerKvCache size overflow.".to_string())?;
+        Ok(Self {
+            k_buf: DeviceBuf::alloc_bytes(bytes)?,
+            v_buf: DeviceBuf::alloc_bytes(bytes)?,
+            max_seq,
+            kv_dim,
+            seq_len: 0,
+        })
+    }
+
+    pub fn vram_bytes(&self) -> usize {
+        self.k_buf.vram_bytes() + self.v_buf.vram_bytes()
+    }
+
+    /// Resets cached sequence length to 0 for reusing the allocation across prompts.
+    pub fn reset(&mut self) {
+        self.seq_len = 0;
+    }
+}
+
+/// Reusable GPU-resident activation scratchpad shared across all 36 layers (zero per-token allocs).
+pub struct GpuWorkspace {
+    max_rows: usize,
+    d_x: DeviceBuf,
+    d_h_bf16: DeviceBuf,
+    d_q: DeviceBuf,
+    d_k: DeviceBuf,
+    d_v: DeviceBuf,
+    d_attn_bf16: DeviceBuf,
+    d_o: DeviceBuf,
+    d_gate: DeviceBuf,
+    d_up: DeviceBuf,
+    d_swiglu_bf16: DeviceBuf,
+    d_mlp: DeviceBuf,
+    d_expert_delta: DeviceBuf,
+    d_last_h_bf16: DeviceBuf,
+    d_logits: DeviceBuf,
+    d_argmax: DeviceBuf,
+}
+
+impl GpuWorkspace {
+    pub fn allocate(cfg: &ModelConfig, max_rows: usize) -> Result<Self, String> {
+        let rows = max_rows.max(1);
+        let d = cfg.hidden_size;
+        let q_dim = cfg.num_attention_heads * cfg.head_dim;
+        let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+        let inter = cfg.intermediate_size;
+        Ok(Self {
+            max_rows: rows,
+            d_x: DeviceBuf::alloc_bytes(rows * d * 4)?,
+            d_h_bf16: DeviceBuf::alloc_bytes(rows * d * 2)?,
+            d_q: DeviceBuf::alloc_bytes(rows * q_dim * 4)?,
+            d_k: DeviceBuf::alloc_bytes(rows * kv_dim * 4)?,
+            d_v: DeviceBuf::alloc_bytes(rows * kv_dim * 4)?,
+            d_attn_bf16: DeviceBuf::alloc_bytes(rows * q_dim * 2)?,
+            d_o: DeviceBuf::alloc_bytes(rows * d * 4)?,
+            d_gate: DeviceBuf::alloc_bytes(rows * inter * 4)?,
+            d_up: DeviceBuf::alloc_bytes(rows * inter * 4)?,
+            d_swiglu_bf16: DeviceBuf::alloc_bytes(rows * inter * 2)?,
+            d_mlp: DeviceBuf::alloc_bytes(rows * d * 4)?,
+            d_expert_delta: DeviceBuf::alloc_bytes(rows * d.max(q_dim) * 4)?,
+            d_last_h_bf16: DeviceBuf::alloc_bytes(d * 2)?,
+            d_logits: DeviceBuf::alloc_bytes(cfg.vocab_size * 4)?,
+            d_argmax: DeviceBuf::alloc_bytes(4)?,
+        })
+    }
+
+    pub fn ensure_rows(&mut self, cfg: &ModelConfig, rows: usize) -> Result<(), String> {
+        if rows <= self.max_rows {
+            return Ok(());
+        }
+        *self = Self::allocate(cfg, rows.next_power_of_two())?;
+        Ok(())
+    }
+}
+
+/// One GPU-resident BF16 transformer block (all 7 linear projections + 2 RMSNorm weights live in VRAM).
+pub struct GpuTransformerBlock {
+    pub layer_idx: usize,
+    pub num_q_heads: usize,
+    pub num_kv_heads: usize,
+    pub head_dim: usize,
+    pub rope_theta: f32,
+    pub rms_norm_eps: f32,
+    pub use_rope: bool,
+    pub norm1_gpu: DeviceBuf,
+    pub norm2_gpu: DeviceBuf,
+    pub w_q: GpuBf16Matrix,
+    pub w_k: GpuBf16Matrix,
+    pub w_v: GpuBf16Matrix,
+    pub w_o: GpuBf16Matrix,
+    pub w_gate: GpuBf16Matrix,
+    pub w_up: GpuBf16Matrix,
+    pub w_down: GpuBf16Matrix,
+    pub q_experts: GatedExpertBank,
+    pub o_experts: GatedExpertBank,
+    pub mlp_experts: GatedExpertBank,
+}
+
+fn apply_gpu_expert_delta(
+    bank: &mut GatedExpertBank,
+    d_in_bf16: &DeviceBuf,
+    rows: usize,
+    in_dim: usize,
+    d_target_f32: &DeviceBuf,
+    out_dim: usize,
+    d_delta: &DeviceBuf,
+) -> Result<(), String> {
+    if !bank.has_nonzero_output() {
+        return Ok(());
+    }
+    let mut raw_in = vec![0u16; rows * in_dim];
+    d_in_bf16.copy_to_u16_slice(&mut raw_in)?;
+    let x_f32 = Tensor2D::new(rows, in_dim, raw_in.into_iter().map(bf16_to_f32).collect())?;
+    let (delta, _) = bank.forward(&CpuBackend, &x_f32)?;
+    if delta.rows != rows || delta.cols != out_dim {
+        return Err(format!(
+            "GPU expert delta shape mismatch: got [{}x{}], expected [{rows}x{out_dim}].",
+            delta.rows, delta.cols
+        ));
+    }
+    d_delta.upload_f32_slice(&delta.data)?;
+    check_hip(
+        unsafe {
+            tc_add_residual_f32(
+                d_target_f32.ptr.cast::<f32>(),
+                d_delta.ptr.cast::<f32>(),
+                (rows * out_dim) as c_int,
+            )
+        },
+        "tc_add_residual_f32(expert_delta)",
+    )
+}
+
+impl GpuTransformerBlock {
+    /// Executes the entire transformer block inside GPU VRAM (zero host transfers in Wave 0;
+    /// applies active `q_experts` / `o_experts` / `mlp_experts` deltas when non-zero).
+    pub fn forward_in_place_gpu(
+        &mut self,
+        gpu: &RocmBackend,
+        rows: usize,
+        start_pos: usize,
+        cache: &mut GpuLayerKvCache,
+        ws: &GpuWorkspace,
+    ) -> Result<(), String> {
+        let d = self.w_q.in_features;
+        let q_dim = self.num_q_heads * self.head_dim;
+        let kv_dim = self.num_kv_heads * self.head_dim;
+        let inter = self.w_gate.out_features;
+
+        if self.head_dim > 256 {
+            return Err(format!(
+                "Unsupported head_dim={} > 256 for fused GPU GQA SDPA kernel.",
+                self.head_dim
+            ));
+        }
+        if start_pos == 0 {
+            cache.reset();
+        }
+        if start_pos + rows > cache.max_seq {
+            return Err(format!(
+                "GPU KV cache overflow at layer {}: {} + {} > max_seq {}",
+                self.layer_idx, start_pos, rows, cache.max_seq
+            ));
+        }
+
+        // 1. Fused RMSNorm(d_x) -> d_h_bf16
+        check_hip(
+            unsafe {
+                tc_rms_norm_f32_to_bf16(
+                    ws.d_x.ptr.cast::<f32>(),
+                    self.norm1_gpu.ptr.cast::<f32>(),
+                    ws.d_h_bf16.ptr.cast::<u16>(),
+                    rows as c_int,
+                    d as c_int,
+                    self.rms_norm_eps,
+                )
+            },
+            "tc_rms_norm_f32_to_bf16(norm1)",
+        )?;
+
+        // 2. Q (+ q_experts), K, V projections via hardware BF16 rocblas_gemm_ex
+        gpu.gemm_bf16_dev(ws.d_h_bf16.ptr as *const c_void, &self.w_q, ws.d_q.ptr, rows)?;
+        apply_gpu_expert_delta(
+            &mut self.q_experts,
+            &ws.d_h_bf16,
+            rows,
+            d,
+            &ws.d_q,
+            q_dim,
+            &ws.d_expert_delta,
+        )?;
+        gpu.gemm_bf16_dev(ws.d_h_bf16.ptr as *const c_void, &self.w_k, ws.d_k.ptr, rows)?;
+        gpu.gemm_bf16_dev(ws.d_h_bf16.ptr as *const c_void, &self.w_v, ws.d_v.ptr, rows)?;
+
+        // 3. In-place RoPE (skipped on NoPE layers)
+        if self.use_rope {
+            check_hip(
+                unsafe {
+                    tc_rope_f32(
+                        ws.d_q.ptr.cast::<f32>(),
+                        rows as c_int,
+                        self.num_q_heads as c_int,
+                        self.head_dim as c_int,
+                        start_pos as c_int,
+                        self.rope_theta,
+                    )
+                },
+                "tc_rope_f32(q)",
+            )?;
+            check_hip(
+                unsafe {
+                    tc_rope_f32(
+                        ws.d_k.ptr.cast::<f32>(),
+                        rows as c_int,
+                        self.num_kv_heads as c_int,
+                        self.head_dim as c_int,
+                        start_pos as c_int,
+                        self.rope_theta,
+                    )
+                },
+                "tc_rope_f32(k)",
+            )?;
+        }
+
+        // 4. Zero-copy GPU KV cache append
+        check_hip(
+            unsafe {
+                tc_kv_append_f32(
+                    ws.d_k.ptr.cast::<f32>(),
+                    ws.d_v.ptr.cast::<f32>(),
+                    cache.k_buf.ptr.cast::<f32>(),
+                    cache.v_buf.ptr.cast::<f32>(),
+                    rows as c_int,
+                    kv_dim as c_int,
+                    start_pos as c_int,
+                )
+            },
+            "tc_kv_append_f32",
+        )?;
+        cache.seq_len = cache.seq_len.max(start_pos + rows);
+
+        // 5. Fused Causal GQA Online-Softmax SDPA -> d_attn_bf16
+        check_hip(
+            unsafe {
+                tc_gqa_sdpa_f32_to_bf16(
+                    ws.d_q.ptr.cast::<f32>(),
+                    cache.k_buf.ptr.cast::<f32>(),
+                    cache.v_buf.ptr.cast::<f32>(),
+                    ws.d_attn_bf16.ptr.cast::<u16>(),
+                    rows as c_int,
+                    cache.seq_len as c_int,
+                    start_pos as c_int,
+                    self.num_q_heads as c_int,
+                    self.num_kv_heads as c_int,
+                    self.head_dim as c_int,
+                )
+            },
+            "tc_gqa_sdpa_f32_to_bf16",
+        )?;
+
+        // 6. Output projection (+ o_experts) + in-place residual add
+        gpu.gemm_bf16_dev(
+            ws.d_attn_bf16.ptr as *const c_void,
+            &self.w_o,
+            ws.d_o.ptr,
+            rows,
+        )?;
+        apply_gpu_expert_delta(
+            &mut self.o_experts,
+            &ws.d_attn_bf16,
+            rows,
+            q_dim,
+            &ws.d_o,
+            d,
+            &ws.d_expert_delta,
+        )?;
+        check_hip(
+            unsafe {
+                tc_add_residual_f32(
+                    ws.d_x.ptr.cast::<f32>(),
+                    ws.d_o.ptr.cast::<f32>(),
+                    (rows * d) as c_int,
+                )
+            },
+            "tc_add_residual_f32(attn)",
+        )?;
+
+        // 7. Fused RMSNorm(d_x) -> d_h_bf16 -> SwiGLU MLP (+ mlp_experts) -> residual add
+        check_hip(
+            unsafe {
+                tc_rms_norm_f32_to_bf16(
+                    ws.d_x.ptr.cast::<f32>(),
+                    self.norm2_gpu.ptr.cast::<f32>(),
+                    ws.d_h_bf16.ptr.cast::<u16>(),
+                    rows as c_int,
+                    d as c_int,
+                    self.rms_norm_eps,
+                )
+            },
+            "tc_rms_norm_f32_to_bf16(norm2)",
+        )?;
+        gpu.gemm_bf16_dev(
+            ws.d_h_bf16.ptr as *const c_void,
+            &self.w_gate,
+            ws.d_gate.ptr,
+            rows,
+        )?;
+        gpu.gemm_bf16_dev(
+            ws.d_h_bf16.ptr as *const c_void,
+            &self.w_up,
+            ws.d_up.ptr,
+            rows,
+        )?;
+        check_hip(
+            unsafe {
+                tc_swiglu_bf16(
+                    ws.d_gate.ptr.cast::<f32>(),
+                    ws.d_up.ptr.cast::<f32>(),
+                    ws.d_swiglu_bf16.ptr.cast::<u16>(),
+                    (rows * inter) as c_int,
+                )
+            },
+            "tc_swiglu_bf16",
+        )?;
+        gpu.gemm_bf16_dev(
+            ws.d_swiglu_bf16.ptr as *const c_void,
+            &self.w_down,
+            ws.d_mlp.ptr,
+            rows,
+        )?;
+        apply_gpu_expert_delta(
+            &mut self.mlp_experts,
+            &ws.d_h_bf16,
+            rows,
+            d,
+            &ws.d_mlp,
+            d,
+            &ws.d_expert_delta,
+        )?;
+        check_hip(
+            unsafe {
+                tc_add_residual_f32(
+                    ws.d_x.ptr.cast::<f32>(),
+                    ws.d_mlp.ptr.cast::<f32>(),
+                    (rows * d) as c_int,
+                )
+            },
+            "tc_add_residual_f32(mlp)",
+        )?;
+        Ok(())
+    }
+
+    pub fn vram_bytes(&self) -> usize {
+        self.w_q.vram_bytes()
+            + self.w_k.vram_bytes()
+            + self.w_v.vram_bytes()
+            + self.w_o.vram_bytes()
+            + self.w_gate.vram_bytes()
+            + self.w_up.vram_bytes()
+            + self.w_down.vram_bytes()
+            + self.norm1_gpu.vram_bytes()
+            + self.norm2_gpu.vram_bytes()
+    }
+}
+
+/// Full 36-layer GPU-resident BF16 `SmolLM3-3B` model (~5.73 GiB VRAM on RX 9060 XT 16 GB).
+pub struct GpuResidentModel {
+    pub config: ModelConfig,
+    pub blocks: Vec<GpuTransformerBlock>,
+    pub final_norm_gpu: DeviceBuf,
+    /// Compact host-side BF16 embedding table `[vocab_size * hidden_size]` (~525 MB) for O(1) lookup.
+    pub embed_tokens_bf16_host: Vec<u16>,
+    /// GPU-resident BF16 LM head `[vocab_size, hidden_size]` (tied with `embed_tokens` for SmolLM3-3B).
+    pub lm_head_gpu: GpuBf16Matrix,
+}
+
+impl GpuResidentModel {
+    pub fn total_vram_bytes(&self) -> usize {
+        let blocks_bytes: usize = self.blocks.iter().map(|b| b.vram_bytes()).sum();
+        blocks_bytes + self.lm_head_gpu.vram_bytes() + self.final_norm_gpu.vram_bytes()
+    }
+
+    pub fn new_gpu_kv_caches(&self, max_seq: usize) -> Result<Vec<GpuLayerKvCache>, String> {
+        let kv_dim = self.config.num_key_value_heads * self.config.head_dim;
+        (0..self.blocks.len())
+            .map(|_| GpuLayerKvCache::allocate(max_seq, kv_dim))
+            .collect()
+    }
+
+    pub fn embed_token_ids(&self, token_ids: &[u32]) -> Result<Vec<f32>, String> {
+        let d = self.config.hidden_size;
+        let vocab = self.config.vocab_size;
+        let mut data = Vec::with_capacity(token_ids.len() * d);
+        for &id in token_ids {
+            let idx = id as usize;
+            if idx >= vocab {
+                return Err(format!("Token id {id} out of range (vocab={vocab})."));
+            }
+            let start = idx * d;
+            for &bits in &self.embed_tokens_bf16_host[start..start + d] {
+                data.push(bf16_to_f32(bits));
+            }
+        }
+        Ok(data)
+    }
+
+    fn run_layers_and_lm_head_gpu(
+        &mut self,
+        gpu: &RocmBackend,
+        token_ids: &[u32],
+        start_pos: usize,
+        caches: &mut [GpuLayerKvCache],
+        ws: &mut GpuWorkspace,
+    ) -> Result<(), String> {
+        if token_ids.is_empty() {
+            return Err("Cannot run GPU forward on empty token_ids.".to_string());
+        }
+        if caches.len() != self.blocks.len() {
+            return Err(format!(
+                "GPU KV cache count mismatch: got {}, expected {}.",
+                caches.len(),
+                self.blocks.len()
+            ));
+        }
+        let rows = token_ids.len();
+        ws.ensure_rows(&self.config, rows)?;
+
+        // Single H2D upload of token embeddings [rows, hidden_size]
+        let emb = self.embed_token_ids(token_ids)?;
+        ws.d_x.upload_f32_slice(&emb)?;
+
+        // All 36 layers execute in VRAM (zero host transfers in Wave 0)!
+        for (block, cache) in self.blocks.iter_mut().zip(caches.iter_mut()) {
+            block.forward_in_place_gpu(gpu, rows, start_pos, cache, ws)?;
+        }
+
+        // Final RMSNorm on last token row only -> d_last_h_bf16 -> LM head -> d_logits
+        let d = self.config.hidden_size;
+        let last_row_ptr = unsafe { ws.d_x.ptr.cast::<f32>().add((rows - 1) * d) };
+        check_hip(
+            unsafe {
+                tc_rms_norm_f32_to_bf16(
+                    last_row_ptr,
+                    self.final_norm_gpu.ptr.cast::<f32>(),
+                    ws.d_last_h_bf16.ptr.cast::<u16>(),
+                    1,
+                    d as c_int,
+                    self.config.rms_norm_eps,
+                )
+            },
+            "tc_rms_norm_f32_to_bf16(final)",
+        )?;
+        gpu.gemm_bf16_dev(
+            ws.d_last_h_bf16.ptr as *const c_void,
+            &self.lm_head_gpu,
+            ws.d_logits.ptr,
+            1,
+        )
+    }
+
+    /// Ultra-fast 100% GPU-resident step returning the greedy next token ID via 4-byte D2H argmax!
+    pub fn forward_step_gpu_argmax(
+        &mut self,
+        gpu: &RocmBackend,
+        token_ids: &[u32],
+        start_pos: usize,
+        caches: &mut [GpuLayerKvCache],
+        ws: &mut GpuWorkspace,
+    ) -> Result<u32, String> {
+        self.run_layers_and_lm_head_gpu(gpu, token_ids, start_pos, caches, ws)?;
+        check_hip(
+            unsafe {
+                tc_argmax_f32(
+                    ws.d_logits.ptr.cast::<f32>(),
+                    self.config.vocab_size as c_int,
+                    ws.d_argmax.ptr.cast::<u32>(),
+                )
+            },
+            "tc_argmax_f32",
+        )?;
+        let idx = ws.d_argmax.copy_to_u32_scalar()?;
+        if idx == u32::MAX {
+            return Err("NaN logit detected on GPU argmax.".to_string());
+        }
+        Ok(idx)
+    }
+
+    /// 100% GPU-resident forward pass returning full final-token logits `[vocab_size]` for top-p / KL gates.
+    pub fn forward_last_logits_gpu(
+        &mut self,
+        gpu: &RocmBackend,
+        token_ids: &[u32],
+        start_pos: usize,
+        caches: &mut [GpuLayerKvCache],
+        ws: &mut GpuWorkspace,
+    ) -> Result<Vec<f32>, String> {
+        self.run_layers_and_lm_head_gpu(gpu, token_ids, start_pos, caches, ws)?;
+        let mut logits = vec![0.0f32; self.config.vocab_size];
+        ws.d_logits.copy_to_f32_slice(&mut logits)?;
+        Ok(logits)
     }
 }

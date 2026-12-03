@@ -11,3 +11,4 @@ mod m10_shell_daemon;
 mod m11_audit_fixes;
 #[cfg(feature = "rocm")]
 mod m12_rocm_smoke;
+mod m13_loader_tokenizer_sampler;

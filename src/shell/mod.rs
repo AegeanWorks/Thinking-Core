@@ -3,5 +3,6 @@
 pub mod actions;
 pub mod daemon;
 pub mod io;
+pub mod model_loader;
 pub mod store;
 pub mod worktree;

@@ -88,6 +88,7 @@ pub struct TransformerBlock {
     pub num_kv_heads: usize,
     pub head_dim: usize,
     pub rope_theta: f32,
+    pub rms_norm_eps: f32,
     pub use_rope: bool,
     pub norm1: Vec<f32>,
     pub norm2: Vec<f32>,
@@ -123,6 +124,7 @@ impl TransformerBlock {
             num_kv_heads: cfg.num_key_value_heads,
             head_dim: cfg.head_dim,
             rope_theta: cfg.rope_theta,
+            rms_norm_eps: cfg.rms_norm_eps,
             use_rope: cfg.uses_rope(layer_idx),
             norm1: vec![1.0; d],
             norm2: vec![1.0; d],
@@ -156,7 +158,7 @@ impl TransformerBlock {
         start_pos: usize,
         kv_cache: Option<&mut LayerKvCache>,
     ) -> Result<Tensor2D, String> {
-        let h = backend.rms_norm(x, &self.norm1, 1e-6)?;
+        let h = backend.rms_norm(x, &self.norm1, self.rms_norm_eps)?;
 
         let q_base = backend.matmul(&h, &self.w_q)?;
         let (q_delta, _) = self.q_experts.forward(backend, &h)?;
@@ -209,7 +211,7 @@ impl TransformerBlock {
         let o = backend.add(&o_base, &o_delta)?;
         let x1 = backend.add(x, &o)?;
 
-        let h2 = backend.rms_norm(&x1, &self.norm2, 1e-6)?;
+        let h2 = backend.rms_norm(&x1, &self.norm2, self.rms_norm_eps)?;
         let gate_proj = backend.silu(&backend.matmul(&h2, &self.w_gate)?);
         let up_proj = backend.matmul(&h2, &self.w_up)?;
         let mut swiglu = Tensor2D::zeros(gate_proj.rows, gate_proj.cols);
@@ -230,6 +232,9 @@ pub struct ThinkingCoreModel {
     pub split_layer: usize,
     pub blocks: Vec<TransformerBlock>,
     pub final_norm: Vec<f32>,
+    /// Optional token embedding table `[vocab_size, hidden_size]` (used for real token IDs
+    /// and tied-weight LM head projection when `lm_head` is empty).
+    pub embed_tokens: Option<Tensor2D>,
     pub lm_head: Tensor2D,
 }
 
@@ -246,8 +251,99 @@ impl ThinkingCoreModel {
             split_layer,
             blocks,
             final_norm,
+            embed_tokens: None,
             lm_head,
         }
+    }
+
+    /// Allocates empty per-layer KV caches sized to `num_key_value_heads * head_dim`.
+    pub fn new_kv_caches(&self) -> Vec<LayerKvCache> {
+        let kv_dim = self.config.num_key_value_heads * self.config.head_dim;
+        (0..self.blocks.len())
+            .map(|_| LayerKvCache::empty(kv_dim))
+            .collect()
+    }
+
+    /// Looks up rows from `embed_tokens` (`[vocab_size, hidden_size]`) for the given token IDs.
+    pub fn embed_token_ids(&self, token_ids: &[u32]) -> Result<Tensor2D, String> {
+        let table = self.embed_tokens.as_ref().ok_or_else(|| {
+            "embed_tokens table not loaded on ThinkingCoreModel.".to_string()
+        })?;
+        let d = table.cols;
+        let mut out = Vec::with_capacity(token_ids.len() * d);
+        for &id in token_ids {
+            let idx = id as usize;
+            if idx >= table.rows {
+                return Err(format!(
+                    "Token id {id} out of range for vocab size {}.",
+                    table.rows
+                ));
+            }
+            let start = idx * d;
+            out.extend_from_slice(&table.data[start..start + d]);
+        }
+        Tensor2D::new(token_ids.len(), d, out)
+    }
+
+    /// Projects final RMS-normed hidden states `[seq_len, hidden_size]` to logits `[seq_len, vocab_size]`.
+    /// Uses tied `embed_tokens` directly when `lm_head` is empty (avoiding a 1 GB weight copy).
+    pub fn project_logits<B: TensorBackend>(
+        &self,
+        backend: &B,
+        normed_hidden: &Tensor2D,
+    ) -> Result<Tensor2D, String> {
+        if self.lm_head.rows > 0 && self.lm_head.cols > 0 {
+            return backend.matmul(normed_hidden, &self.lm_head);
+        }
+        let table = self.embed_tokens.as_ref().ok_or_else(|| {
+            "Neither lm_head nor embed_tokens is populated for logits projection.".to_string()
+        })?;
+        let d = normed_hidden.cols;
+        if table.cols != d {
+            return Err(format!(
+                "Tied embed_tokens dim mismatch: hidden={d}, embed_cols={}",
+                table.cols
+            ));
+        }
+        // Compute normed_hidden [S, D] * embed_tokens^T [D, V] row-by-row without transposing V x D.
+        let v = table.rows;
+        let mut logits = vec![0.0f32; normed_hidden.rows * v];
+        for r in 0..normed_hidden.rows {
+            let h_row = &normed_hidden.data[r * d..(r + 1) * d];
+            let out_row = &mut logits[r * v..(r + 1) * v];
+            for (tok, slot) in out_row.iter_mut().enumerate() {
+                let e_row = &table.data[tok * d..(tok + 1) * d];
+                let mut acc = 0.0f32;
+                for c in 0..d {
+                    acc += h_row[c] * e_row[c];
+                }
+                *slot = acc;
+            }
+        }
+        Tensor2D::new(normed_hidden.rows, v, logits)
+    }
+
+    /// Runs a full forward pass using per-layer `LayerKvCache` for `O(1)` incremental decoding.
+    pub fn forward_with_kv_caches<B: TensorBackend>(
+        &mut self,
+        backend: &B,
+        hidden: &Tensor2D,
+        start_pos: usize,
+        caches: &mut [LayerKvCache],
+    ) -> Result<Tensor2D, String> {
+        if caches.len() != self.blocks.len() {
+            return Err(format!(
+                "KV cache count mismatch: got {}, expected {} layers.",
+                caches.len(),
+                self.blocks.len()
+            ));
+        }
+        let mut cur = hidden.clone();
+        for (block, cache) in self.blocks.iter_mut().zip(caches.iter_mut()) {
+            cur = block.forward_with_kv(backend, &cur, start_pos, Some(cache))?;
+        }
+        let normed = backend.rms_norm(&cur, &self.final_norm, self.config.rms_norm_eps)?;
+        self.project_logits(backend, &normed)
     }
 
     /// Runs bottom layers `0..split_layer` (frozen `no_grad()` in fast micro-waves).
@@ -276,7 +372,7 @@ impl ThinkingCoreModel {
         for block in self.blocks.iter_mut().skip(self.split_layer) {
             cur = block.forward(backend, &cur, start_pos)?;
         }
-        backend.rms_norm(&cur, &self.final_norm, 1e-6)
+        backend.rms_norm(&cur, &self.final_norm, self.config.rms_norm_eps)
     }
 
     /// Full modality-agnostic trunk pass returning final normed `[seq_len, hidden_size]`.
@@ -299,7 +395,7 @@ impl ThinkingCoreModel {
         start_pos: usize,
     ) -> Result<Tensor2D, String> {
         let normed = self.forward_top_half_hidden(backend, mid_hidden, start_pos)?;
-        backend.matmul(&normed, &self.lm_head)
+        self.project_logits(backend, &normed)
     }
 
     /// Full text forward pass equivalent to `forward_hidden` + `lm_head`.
@@ -310,7 +406,7 @@ impl ThinkingCoreModel {
         start_pos: usize,
     ) -> Result<Tensor2D, String> {
         let normed = self.forward_hidden(backend, hidden, start_pos)?;
-        backend.matmul(&normed, &self.lm_head)
+        self.project_logits(backend, &normed)
     }
 
     /// Spawns a zero-initialized expert slot across all top-half blocks (or all blocks).
