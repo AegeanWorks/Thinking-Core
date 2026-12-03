@@ -236,3 +236,18 @@ impl PromptLookupDrafter {
         (matched, valid_count)
     }
 }
+
+/// Computes the longest reusable KV prefix between `cached_prompt` and `next_prompt`,
+/// clamped to `next_prompt.len().saturating_sub(1)` so at least 1 suffix token is
+/// always evaluated to produce the next-token logits.
+pub fn reusable_prefix_len(cached_prompt: &[u32], next_prompt: &[u32]) -> usize {
+    if next_prompt.len() <= 1 || cached_prompt.is_empty() {
+        return 0;
+    }
+    let common = cached_prompt
+        .iter()
+        .zip(next_prompt.iter())
+        .take_while(|(a, b)| a == b)
+        .count();
+    common.min(next_prompt.len() - 1)
+}

@@ -165,7 +165,9 @@ impl LiveCoreSession {
 
     /// Manually spawns a zero-initialized expert slot on top-half layers (`split_layer..N`),
     /// enforcing GPU mutual exclusion, `max_hot_slots`, warmup freezing, and `WaveChain` commit.
-    pub fn grow_expert_slot(&mut self, label: &str) -> Result<usize, String> {
+    /// Pre-validates all `grow_expert_slot` preconditions without mutating state
+    /// (allows `LocalDaemon` to keep `session` and `GpuResidentModel` atomic on failure).
+    pub fn validate_grow_expert_slot(&self, label: &str) -> Result<(), String> {
         let trimmed = label.trim();
         if trimmed.is_empty() {
             return Err("Empty expert slot label.".to_string());
@@ -185,6 +187,12 @@ impl LiveCoreSession {
                 self.guard.max_hot_slots
             ));
         }
+        Ok(())
+    }
+
+    pub fn grow_expert_slot(&mut self, label: &str) -> Result<usize, String> {
+        self.validate_grow_expert_slot(label)?;
+        let trimmed = label.trim();
         let new_slot = self.model.spawn_expert_slot(trimmed, true);
         for block in self.model.blocks.iter_mut().skip(self.model.split_layer) {
             block.q_experts.freeze_existing_for_warmup(new_slot)?;

@@ -3,12 +3,12 @@
     "active_phase": 4,
     "continuations": [],
     "last_phase": "4",
-    "lease_until": 1796339617.18792,
+    "lease_until": 1796344045.713,
     "owner": "antigravity",
     "started_by": "antigravity:1",
     "status": "in_progress",
     "task_id": "thinking-core-v1",
-    "updated_at": 1796332417.18792,
+    "updated_at": 1796336845.713,
     "workspaces": [
       {
         "name": "thinking-core",
@@ -17,48 +17,6 @@
     ]
   },
   "checkpoints": [
-    {
-      "agent": "antigravity:1",
-      "description": "[1/6] M1-M6 bottom-up implementation: M1 bootstrap/types/backend, M2 model parts & gated experts, M3 Radix KV/PLD/verifiers, M4 learning engine & arbiter, M5 3-tier eval & CLI daemon, M6 WSL2 ROCm integration",
-      "files_affected": [],
-      "impact_assessment": {
-        "benefits": "Sub-second builds and tests on Windows+WSL2, zero-Python performance, infinite gated capacity, and verified wave-over-wave learning.",
-        "mitigation": "Trait-isolated TensorBackend with deterministic CPU unit tests, explicit zero-init/LSE/rollback invariant tests, and AIKit check after every milestone.",
-        "risks": "contract: TensorBackend parity between CPU mock and ROCm tch-rs; dependency: keep Cargo deps minimal and zero CUDA-only crates; concurrency: single-threaded GPU arbiter prevents train/eval races; state: transactional snapshots prevent optimizer poisoning.",
-        "why": "Build the v10 pure-weight recursive thinking core cleanly in bottom-up milestones that each pass aikit check independently."
-      },
-      "phase": "phase 2",
-      "phase_num": 2,
-      "plan_digest": "a172b83e247e039e9f9598c5a08b0a6cb3d63f45b721a7fe985ed65b1d16f92e",
-      "status": "in_progress",
-      "task_id": "thinking-core-v1",
-      "timestamp": 1796322674.3274,
-      "timestamp_str": "2026-12-03 21:31:14",
-      "workspaces": [
-        {
-          "name": "thinking-core",
-          "path": "projects/thinking-core"
-        }
-      ]
-    },
-    {
-      "agent": "antigravity:1",
-      "checklists": "passed",
-      "description": "[5/6] M1-M5 implemented and verified (5/5 AIKit gates green; M6 WSL2 ROCm GPU integration ready once WSL2 is installed)",
-      "files_affected": [],
-      "phase": "phase 4",
-      "phase_num": 4,
-      "status": "in_progress",
-      "task_id": "thinking-core-v1",
-      "timestamp": 1796323275.99207,
-      "timestamp_str": "2026-12-03 21:41:15",
-      "workspaces": [
-        {
-          "name": "thinking-core",
-          "path": "projects/thinking-core"
-        }
-      ]
-    },
     {
       "agent": "antigravity:1",
       "checklists": "passed",
@@ -250,6 +208,187 @@
       "task_id": "thinking-core-v1",
       "timestamp": 1796332417.18792,
       "timestamp_str": "2026-12-04 00:13:37",
+      "workspaces": [
+        {
+          "name": "thinking-core",
+          "path": "projects/thinking-core"
+        }
+      ]
+    },
+    {
+      "agent": "antigravity",
+      "description": "[1/5] Wave 4: pure-Rust Q4_0 group-32 quantizer, fused gfx1200 Q4 GEMV/GEMM HIP kernels, Static HIP Graph Q4 decode, and --quant q4 CLI",
+      "files_affected": [],
+      "impact_assessment": {
+        "benefits": "Cuts VRAM ~3.2x (~1.8 GiB) and unlocks 2-3x faster decode while keeping 100% pure Rust + zero external deps",
+        "mitigation": "Failing-first Functional Core parity tests, ROCm GPU vs CPU Q4 parity tests, and full AIKit 5/5 gates",
+        "risks": "Contract: CLI --quant flag validation; Dependency: none; Concurrency: GPU_TEST_LOCK + GpuArbiter; State: GpuDecodeGraph buffer-tuple invariant on Q4 model",
+        "why": "BF16 SmolLM3-3B is memory-bandwidth-bound at ~27 tok/s and 5.73 GiB VRAM on RX 9060 XT"
+      },
+      "phase": "2",
+      "phase_num": 2,
+      "plan_digest": "87c3257345a90350e27ff4c757746f7c192bb8c7f5698f5c02fa16f976fd7928",
+      "status": "in_progress",
+      "task_id": "thinking-core-v1",
+      "timestamp": 1796333801.06896,
+      "timestamp_str": "2026-12-04 00:36:41",
+      "workspaces": [
+        {
+          "name": "thinking-core",
+          "path": "projects/thinking-core"
+        }
+      ]
+    },
+    {
+      "agent": "antigravity",
+      "description": "[5/5] Wave 4 complete: pure-Rust Q4_0 quantizer + fused gfx1200 Q4 GEMV/GEMM kernel + Static HIP Graph Q4 decode (1.61 GiB VRAM, 68.36 tok/s live on RX 9060 XT)",
+      "files_affected": [],
+      "phase": "4",
+      "phase_num": 4,
+      "status": "in_progress",
+      "task_id": "thinking-core-v1",
+      "timestamp": 1796334327.04157,
+      "timestamp_str": "2026-12-04 00:45:27",
+      "workspaces": [
+        {
+          "name": "thinking-core",
+          "path": "projects/thinking-core"
+        }
+      ]
+    },
+    {
+      "agent": "antigravity",
+      "description": "[1/5] Wave 5: Wave32 shfl_down + uint4 Q4 kernel, multi-threaded Q4 loader, and live GPU top-half GROW hook in hot daemon",
+      "files_affected": [],
+      "impact_assessment": {
+        "benefits": "Cuts Q4 load ~5x, boosts RX 9060 XT Q4 decode tok/s, and connects daemon GROW to live 36-layer GPU expert banks",
+        "mitigation": "Keep serve_with_generate_hook wrapper, test Q4 GPU vs CPU parity, test zero-delta GPU slot spawn, and run full 5/5 AIKit gates",
+        "risks": "Contract: LocalDaemon backward compat; Dependency: none (std::thread::scope only); Concurrency: HIP uploads remain main-thread-only; State: atomic top-half slot spawn",
+        "why": "Q4 cold load is 26.2s single-threaded, Q4 kernel uses 5 syncthreads/row, and daemon GROW does not yet sync to live GpuResidentModel"
+      },
+      "phase": "2",
+      "phase_num": 2,
+      "plan_digest": "7a6066da38878a5493ab2411792d18ca1efea806298a415283027e0d1562f3d0",
+      "status": "in_progress",
+      "task_id": "thinking-core-v1",
+      "timestamp": 1796334524.63745,
+      "timestamp_str": "2026-12-04 00:48:44",
+      "workspaces": [
+        {
+          "name": "thinking-core",
+          "path": "projects/thinking-core"
+        }
+      ]
+    },
+    {
+      "agent": "antigravity",
+      "description": "[5/5] Wave 5 complete: Wave32 shfl_down+uint4 Q4 kernel (81.11 tok/s live on RX 9060 XT), parallel Q4 loader (16.91s), and live GPU GROW sync in hot daemon",
+      "files_affected": [],
+      "phase": "4",
+      "phase_num": 4,
+      "status": "in_progress",
+      "task_id": "thinking-core-v1",
+      "timestamp": 1796334786.70789,
+      "timestamp_str": "2026-12-04 00:53:06",
+      "workspaces": [
+        {
+          "name": "thinking-core",
+          "path": "projects/thinking-core"
+        }
+      ]
+    },
+    {
+      "agent": "antigravity",
+      "description": "[1/5] Wave 6: atomic checksummed Q4 disk cache (.thinking-core-q4-v1.tc) and 2-row-per-warp ILP Q4 HIP kernel",
+      "files_affected": [],
+      "impact_assessment": {
+        "benefits": "Cuts warm Q4 startup ~8-10x (~1.5-2s) with crash-safe atomic caching and boosts RX 9060 XT Q4 decode tok/s via 2-row activation reuse",
+        "mitigation": "FNV-1a checksum + config header verification, failing-first corruption tests, ROCm odd-row parity tests, and 5/5 AIKit gates",
+        "risks": "Contract: cache invalidation on config mismatch; Dependency: none; Concurrency: unique temp filename per PID/tid; State: corrupt/truncated cache safely falls back to BF16 re-quantize",
+        "why": "Q4 startup re-reads 5.8GB BF16 shards (16.9s) every run and Q4 kernel loads activations once per single output row"
+      },
+      "phase": "2",
+      "phase_num": 2,
+      "plan_digest": "8d8691ab7f26e64bef8bbc184e229e9a9d854e8ae35d8b4b6fb6d5a1597ba9d9",
+      "status": "in_progress",
+      "task_id": "thinking-core-v1",
+      "timestamp": 1796334998.83863,
+      "timestamp_str": "2026-12-04 00:56:38",
+      "workspaces": [
+        {
+          "name": "thinking-core",
+          "path": "projects/thinking-core"
+        }
+      ]
+    },
+    {
+      "agent": "antigravity",
+      "description": "[5/5] Wave 6 complete: atomic checksummed Q4 disk cache (2.87s load) + 2-row-per-warp ILP Q4 kernel (89.23 tok/s live on RX 9060 XT)",
+      "files_affected": [],
+      "phase": "4",
+      "phase_num": 4,
+      "status": "in_progress",
+      "task_id": "thinking-core-v1",
+      "timestamp": 1796335295.47068,
+      "timestamp_str": "2026-12-04 01:01:35",
+      "workspaces": [
+        {
+          "name": "thinking-core",
+          "path": "projects/thinking-core"
+        }
+      ]
+    },
+    {
+      "agent": "antigravity",
+      "description": "[1/5] Wave 7: O(1) GPU prefix KV reuse in hot daemon (up --model) and 4-row-per-warp ILP Q4 HIP kernel",
+      "files_affected": [],
+      "impact_assessment": {
+        "benefits": "Cuts multi-turn Q4 prefill ~4-6x via O(1) KV prefix reuse and boosts Q4 decode ILP on RX 9060 XT",
+        "mitigation": "Clear last_prompt_tokens before prefill and update only on success, verify exact GPU prefix-reuse token parity vs full prefill, and run 5/5 AIKit gates",
+        "risks": "Contract: JSON response adds reused_prefix field; Dependency: none; Concurrency: single-threaded daemon + GpuArbiter; State: stale last_prompt_tokens on prefill error",
+        "why": "Hot daemon re-prefills the identical ~46-token system/chat prefix on every ask (~300ms Q4 prefill) and Q4 decode can push closer to 100 tok/s with 4-row activation reuse"
+      },
+      "phase": "2",
+      "phase_num": 2,
+      "plan_digest": "b497197938204ffd0ab2839141afbe83d2e07caf0cbd27d1483c403dcfacf8be",
+      "status": "in_progress",
+      "task_id": "thinking-core-v1",
+      "timestamp": 1796335601.84502,
+      "timestamp_str": "2026-12-04 01:06:41",
+      "workspaces": [
+        {
+          "name": "thinking-core",
+          "path": "projects/thinking-core"
+        }
+      ]
+    },
+    {
+      "agent": "antigravity",
+      "description": "[5/5] Wave 7 complete: O(1) GPU prefix KV reuse in hot daemon (2.22x faster prefill, 37 tokens reused) and RDNA 4 ILP A/B tuning (2-row-per-warp 89.23 tok/s optimal)",
+      "files_affected": [],
+      "phase": "4",
+      "phase_num": 4,
+      "status": "in_progress",
+      "task_id": "thinking-core-v1",
+      "timestamp": 1796335797.25767,
+      "timestamp_str": "2026-12-04 01:09:57",
+      "workspaces": [
+        {
+          "name": "thinking-core",
+          "path": "projects/thinking-core"
+        }
+      ]
+    },
+    {
+      "agent": "antigravity",
+      "description": "[5/5] Wave 8 complete: Tensor-Core Q4 prefill (67.6ms), 93.48 tok/s Q4 decode, 2.77s v2 warm load, live ROLLBACK GPU sync, and Q4 v2 self-healing cache test",
+      "files_affected": [],
+      "phase": "4",
+      "phase_num": 4,
+      "status": "in_progress",
+      "task_id": "thinking-core-v1",
+      "timestamp": 1796336845.713,
+      "timestamp_str": "2026-12-04 01:27:25",
       "workspaces": [
         {
           "name": "thinking-core",

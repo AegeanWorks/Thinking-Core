@@ -86,7 +86,7 @@ Every inspection/generation command supports `--json` for deterministic single-l
 - `thinking-core config --json` — Wave 0 trunk dimensions and 64K/128K KV budgets.
 - `thinking-core status [port] --json` — local or live daemon state.
 - `thinking-core inspect-model <dir> --json` — shard count, tensor count, weight GiB, tokenizer status.
-- `thinking-core generate <dir> <prompt> [--max-tokens N] [--think] [--temp F] [--top-p F] [--seed U] --json` — generated text, token count, prefill ms, tok/s, `hip_graph` active flag.
-- `thinking-core up --model <dir> [--max-seq 2048] [port]` + `thinking-core ask <prompt> [--port 7878] [--max-tokens N] [--think] --json` — zero-reload hot-resident GPU daemon serving.
+- `thinking-core generate <dir> <prompt> [--quant bf16|q4] [--max-tokens N] [--think] [--temp F] [--top-p F] [--seed U] --json` — generated text, quant mode, token count, prefill ms, tok/s, `hip_graph` active flag.
+- `thinking-core up --model <dir> [--quant bf16|q4] [--max-seq 2048] [port]` + `thinking-core ask <prompt> [--port 7878] [--max-tokens N] [--think] --json` — zero-reload hot-resident GPU daemon serving.
 
 > **WSL2 ROCm Parsing Note:** AMD's `librocdxg.so` prints `Load/Unload librocdxg.so` diagnostic lines to stdout on WSL2. Always parse the stdout line starting with `{` when consuming `--json` output on WSL2.

@@ -295,3 +295,115 @@ fn issue9a_daemon_generate_enforces_gpu_arbiter_mutual_exclusion() {
     let _ = send_command(addr, "SHUTDOWN").unwrap();
     handle.join().unwrap();
 }
+
+#[test]
+fn wave5_daemon_event_hook_forwards_grow_with_slot_ceiling() {
+    use thinking_core::shell::daemon::{send_command, DaemonGpuEvent, LocalDaemon};
+
+    let daemon = LocalDaemon::bind_localhost(0).unwrap();
+    let addr = daemon.local_addr();
+    let handle = std::thread::spawn(move || {
+        let mut session = make_session();
+        let mut gpu_slots = 1usize;
+        daemon
+            .serve_with_event_hook(&mut session, |ev| match ev {
+                DaemonGpuEvent::Grow {
+                    label,
+                    max_hot_slots,
+                } => {
+                    assert_eq!(label, "rust-systems");
+                    assert!(gpu_slots < max_hot_slots);
+                    gpu_slots += 1;
+                    Ok(format!("gpu_slots={gpu_slots}"))
+                }
+                DaemonGpuEvent::Generate { .. } | DaemonGpuEvent::Rollback { .. } => Ok("ok".to_string()),
+            })
+            .unwrap();
+        assert_eq!(gpu_slots, 2);
+    });
+
+    let resp = send_command(addr, "GROW rust-systems").unwrap();
+    assert!(
+        resp.contains("OK spawned_slot=") && resp.contains("gpu_slots=2"),
+        "expected GPU slot sync in GROW reply, got: {resp}"
+    );
+    let _ = send_command(addr, "SHUTDOWN").unwrap();
+    handle.join().unwrap();
+}
+
+#[test]
+fn issue11a_daemon_grow_keeps_session_untouched_when_gpu_hook_fails() {
+    use thinking_core::shell::daemon::{send_command, DaemonGpuEvent, LocalDaemon};
+
+    let daemon = LocalDaemon::bind_localhost(0).unwrap();
+    let addr = daemon.local_addr();
+    let handle = std::thread::spawn(move || {
+        let mut session = make_session();
+        let initial_ver = session.weight_version;
+        let initial_chain = session.chain.len();
+        daemon
+            .serve_with_event_hook(&mut session, |ev| match ev {
+                DaemonGpuEvent::Grow { .. } => Err("simulated_gpu_oom".to_string()),
+                DaemonGpuEvent::Generate { .. } | DaemonGpuEvent::Rollback { .. } => Ok("ok".to_string()),
+            })
+            .unwrap();
+        // Session MUST NOT be mutated if GPU grow hook failed!
+        assert_eq!(session.weight_version, initial_ver);
+        assert_eq!(session.chain.len(), initial_chain);
+    });
+
+    let resp = send_command(addr, "GROW math").unwrap();
+    assert!(
+        resp.contains("ERR simulated_gpu_oom"),
+        "expected ERR simulated_gpu_oom, got: {resp}"
+    );
+    let _ = send_command(addr, "SHUTDOWN").unwrap();
+    handle.join().unwrap();
+}
+
+#[test]
+fn wave8_daemon_rollback_syncs_target_slots_to_gpu_hook() {
+    use thinking_core::shell::daemon::{send_command, DaemonGpuEvent, LocalDaemon};
+
+    let daemon = LocalDaemon::bind_localhost(0).unwrap();
+    let addr = daemon.local_addr();
+    let handle = std::thread::spawn(move || {
+        let mut session = make_session();
+        let initial_slots = session
+            .model
+            .blocks
+            .last()
+            .unwrap()
+            .mlp_experts
+            .experts
+            .len();
+        let mut gpu_slots = initial_slots;
+        daemon
+            .serve_with_event_hook(&mut session, |ev| match ev {
+                DaemonGpuEvent::Grow { .. } => {
+                    gpu_slots += 1;
+                    Ok(format!("gpu_slots={gpu_slots}"))
+                }
+                DaemonGpuEvent::Rollback { target_slots } => {
+                    gpu_slots = target_slots;
+                    Ok(format!("gpu_slots={gpu_slots}"))
+                }
+                DaemonGpuEvent::Generate { .. } => Ok("ok".to_string()),
+            })
+            .unwrap();
+        assert_eq!(
+            gpu_slots, initial_slots,
+            "ROLLBACK must trim GPU expert slots back to restored target"
+        );
+    });
+
+    let grow = send_command(addr, "GROW math").unwrap();
+    assert!(grow.contains("gpu_slots=3"), "grow reply: {grow}");
+    let rb = send_command(addr, "ROLLBACK").unwrap();
+    assert!(
+        rb.contains("OK restored=0") && rb.contains("gpu_slots=2"),
+        "expected ROLLBACK to sync gpu_slots=2, got: {rb}"
+    );
+    let _ = send_command(addr, "SHUTDOWN").unwrap();
+    handle.join().unwrap();
+}

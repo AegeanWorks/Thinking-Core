@@ -84,6 +84,32 @@ impl GatedExpertBank {
         id
     }
 
+    /// Shrinks the expert bank back to `target_len` slots (idempotent if `target_len >= len`),
+    /// trimming router columns/biases, clearing any out-of-range `masked_slot`, and unfreezing
+    /// remaining slots after a rollback past a `GROW` warmup.
+    pub fn truncate_slots(&mut self, target_len: usize) {
+        if target_len >= self.experts.len() {
+            return;
+        }
+        self.experts.truncate(target_len);
+        self.router_bias.truncate(target_len);
+        let mut new_w = Tensor2D::zeros(self.in_dim, target_len);
+        for r in 0..self.in_dim {
+            for c in 0..target_len {
+                new_w.set(r, c, self.router_weight.get(r, c));
+            }
+        }
+        self.router_weight = new_w;
+        if let Some(m) = self.masked_slot {
+            if m >= target_len {
+                self.masked_slot = None;
+            }
+        }
+        for exp in &mut self.experts {
+            exp.meta.frozen = false;
+        }
+    }
+
     /// Returns `true` iff at least one unmasked expert has a non-zero output projection `b`.
     /// Wave 0 zero-initialized banks return `false`, enabling zero-overhead skipping on GPU.
     pub fn has_nonzero_output(&self) -> bool {

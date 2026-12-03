@@ -14,3 +14,4 @@ mod m12_rocm_smoke;
 mod m13_loader_tokenizer_sampler;
 mod m14_fsm_audit_wave2;
 mod m15_agent_ergonomics;
+mod m16_q4_quant;

@@ -230,10 +230,10 @@ fn rocm_gpu_expert_delta_kv_reset_and_hip_graph_parity() {
             use_rope: cfg.uses_rope(layer_idx),
             norm1_gpu: DeviceBuf::from_f32_slice(&vec![1.0; d]).unwrap(),
             norm2_gpu: DeviceBuf::from_f32_slice(&vec![1.0; d]).unwrap(),
-            w_qkv,
-            w_o: GpuBf16Matrix::from_bf16_bytes(&make_bf16_raw(d, q_dim, 14 + layer_idx as u64), d, q_dim).unwrap(),
-            w_gate_up,
-            w_down: GpuBf16Matrix::from_bf16_bytes(&make_bf16_raw(d, inter, 17 + layer_idx as u64), d, inter).unwrap(),
+            w_qkv: w_qkv.into(),
+            w_o: GpuBf16Matrix::from_bf16_bytes(&make_bf16_raw(d, q_dim, 14 + layer_idx as u64), d, q_dim).unwrap().into(),
+            w_gate_up: w_gate_up.into(),
+            w_down: GpuBf16Matrix::from_bf16_bytes(&make_bf16_raw(d, inter, 17 + layer_idx as u64), d, inter).unwrap().into(),
             q_experts: GatedExpertBank::new(d, q_dim, 4, 2, 1),
             o_experts: GatedExpertBank::new(q_dim, d, 4, 2, 1),
             mlp_experts: GatedExpertBank::new(d, d, 4, 2, 1),
@@ -247,7 +247,7 @@ fn rocm_gpu_expert_delta_kv_reset_and_hip_graph_parity() {
         .iter()
         .map(|&c| u16::from_le_bytes(c))
         .collect();
-    let lm_head_gpu = GpuBf16Matrix::from_bf16_bytes(&emb_raw, cfg.vocab_size, d).unwrap();
+    let lm_head_gpu = GpuBf16Matrix::from_bf16_bytes(&emb_raw, cfg.vocab_size, d).unwrap().into();
     let mut model = GpuResidentModel {
         config: cfg.clone(),
         blocks: (0..cfg.num_hidden_layers).map(make_block).collect(),
@@ -309,4 +309,287 @@ fn rocm_gpu_expert_delta_kv_reset_and_hip_graph_parity() {
     let hits_before = model.blocks[0].mlp_experts.experts[0].meta.routing_hits;
     model.blocks[0].forward_in_place_gpu(&gpu, 2, 0, &mut c_single, &ws_eager).unwrap();
     assert!(model.blocks[0].mlp_experts.experts[0].meta.routing_hits > hits_before);
+}
+
+#[test]
+fn rocm_q4_gemm_and_hip_graph_parity() {
+    let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    use thinking_core::backend_rocm::{
+        DeviceBuf, GpuQ4Matrix, GpuResidentModel, GpuTransformerBlock, GpuWorkspace,
+    };
+    use thinking_core::model::gated_experts::GatedExpertBank;
+    use thinking_core::model::loader::{bf16_to_f32, f32_to_bf16};
+    use thinking_core::model::quant::Q4Matrix;
+
+    let gpu = RocmBackend::new().expect("RocmBackend::new failed");
+
+    // 1. Standalone Q4_0 GEMV (M=1) and GEMM (M=5) parity with non-multiple-of-4 out_features=19.
+    let (out_f, in_f) = (19, 128);
+    let w: Vec<f32> = (0..(out_f * in_f))
+        .map(|i| (((i * 29 + 7) % 101) as f32 - 50.0) / 50.0)
+        .collect();
+    let q_cpu = Q4Matrix::quantize_f32(&w, out_f, in_f).unwrap();
+    let q_gpu = GpuQ4Matrix::from_q4_matrix(&q_cpu).unwrap();
+
+    let deq_bf16_ref: Vec<f32> = q_cpu
+        .dequantize_f32()
+        .into_iter()
+        .map(|v| bf16_to_f32(f32_to_bf16(v)))
+        .collect();
+
+    for rows in [1usize, 5usize] {
+        let x_f32: Vec<f32> = (0..(rows * in_f))
+            .map(|i| bf16_to_f32(f32_to_bf16(((i as f32) * 0.17).cos())))
+            .collect();
+        let x_t = Tensor2D::new(rows, in_f, x_f32.clone()).unwrap();
+        let y_gpu = gpu.linear_q4(&x_t, &q_gpu).unwrap();
+        let y_cpu = if rows >= 4 {
+            // M >= 4 uses Tensor-Core dequant-to-BF16 + rocblas_gemm_ex.
+            let mut ref_out = vec![0.0f32; rows * out_f];
+            for r in 0..rows {
+                for c in 0..out_f {
+                    let mut sum = 0.0f32;
+                    for k in 0..in_f {
+                        sum += x_f32[r * in_f + k] * deq_bf16_ref[c * in_f + k];
+                    }
+                    ref_out[r * out_f + c] = sum;
+                }
+            }
+            ref_out
+        } else {
+            q_cpu.matmul_f32(&x_f32, rows).unwrap()
+        };
+        assert_eq!(y_gpu.data.len(), y_cpu.len());
+        let mut max_err = 0.0f32;
+        for (a, b) in y_gpu.data.iter().zip(y_cpu.iter()) {
+            max_err = max_err.max((a - b).abs());
+        }
+        assert!(
+            max_err < 1e-3,
+            "ROCm Q4 GEMM (rows={rows}) diverged from CPU Q4 reference: max_err={max_err}"
+        );
+    }
+
+    // 2. End-to-end 2-layer Q4_0 GpuResidentModel eager vs Static HIP Graph decode parity!
+    let mut cfg = ModelConfig::micro_test();
+    cfg.num_hidden_layers = 2;
+    cfg.hidden_size = 64;
+    cfg.num_attention_heads = 4;
+    cfg.num_key_value_heads = 2;
+    cfg.head_dim = 16;
+    cfg.intermediate_size = 128;
+    cfg.vocab_size = 64;
+
+    let d = cfg.hidden_size;
+    let q_dim = cfg.num_attention_heads * cfg.head_dim;
+    let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+    let inter = cfg.intermediate_size;
+
+    let make_q4 = |rows: usize, cols: usize, seed: u64| {
+        let data: Vec<f32> = (0..(rows * cols))
+            .map(|i| ((((i as u64).wrapping_mul(2654435761) ^ seed) % 200) as f32 - 100.0) / 400.0)
+            .collect();
+        Q4Matrix::quantize_f32(&data, rows, cols).unwrap()
+    };
+    let make_block = |layer_idx: usize| {
+        let qq = make_q4(q_dim, d, 101 + layer_idx as u64);
+        let qk = make_q4(kv_dim, d, 102 + layer_idx as u64);
+        let qv = make_q4(kv_dim, d, 103 + layer_idx as u64);
+        let w_qkv = GpuQ4Matrix::from_q4_matrix(&Q4Matrix::concat_rows(&[&qq, &qk, &qv]).unwrap()).unwrap();
+        let qg = make_q4(inter, d, 105 + layer_idx as u64);
+        let qu = make_q4(inter, d, 106 + layer_idx as u64);
+        let w_gate_up = GpuQ4Matrix::from_q4_matrix(&Q4Matrix::concat_rows(&[&qg, &qu]).unwrap()).unwrap();
+        GpuTransformerBlock {
+            layer_idx,
+            num_q_heads: cfg.num_attention_heads,
+            num_kv_heads: cfg.num_key_value_heads,
+            head_dim: cfg.head_dim,
+            rope_theta: cfg.rope_theta,
+            rms_norm_eps: cfg.rms_norm_eps,
+            use_rope: cfg.uses_rope(layer_idx),
+            norm1_gpu: DeviceBuf::from_f32_slice(&vec![1.0; d]).unwrap(),
+            norm2_gpu: DeviceBuf::from_f32_slice(&vec![1.0; d]).unwrap(),
+            w_qkv: w_qkv.into(),
+            w_o: GpuQ4Matrix::from_q4_matrix(&make_q4(d, q_dim, 104 + layer_idx as u64)).unwrap().into(),
+            w_gate_up: w_gate_up.into(),
+            w_down: GpuQ4Matrix::from_q4_matrix(&make_q4(d, inter, 107 + layer_idx as u64)).unwrap().into(),
+            q_experts: GatedExpertBank::new(d, q_dim, 4, 2, 1),
+            o_experts: GatedExpertBank::new(q_dim, d, 4, 2, 1),
+            mlp_experts: GatedExpertBank::new(d, d, 4, 2, 1),
+        }
+    };
+
+    let emb_q4 = make_q4(cfg.vocab_size, d, 177);
+    let embed_tokens_bf16_host: Vec<u16> = emb_q4.dequantize_f32().iter().map(|&v| f32_to_bf16(v)).collect();
+    let lm_head_gpu = GpuQ4Matrix::from_q4_matrix(&emb_q4).unwrap().into();
+    let mut model = GpuResidentModel {
+        config: cfg.clone(),
+        blocks: (0..cfg.num_hidden_layers).map(make_block).collect(),
+        final_norm_gpu: DeviceBuf::from_f32_slice(&vec![1.0; d]).unwrap(),
+        embed_tokens_bf16_host,
+        lm_head_gpu,
+    };
+
+    let mut caches_e = model.new_gpu_kv_caches(32).unwrap();
+    let mut caches_g = model.new_gpu_kv_caches(32).unwrap();
+    let mut ws_e = GpuWorkspace::allocate(&cfg, 4).unwrap();
+    let mut ws_g = GpuWorkspace::allocate(&cfg, 4).unwrap();
+
+    let t0_e = model.forward_step_gpu_argmax(&gpu, &[2, 7, 11], 0, &mut caches_e, &mut ws_e).unwrap();
+    let t0_g = model.forward_step_gpu_argmax(&gpu, &[2, 7, 11], 0, &mut caches_g, &mut ws_g).unwrap();
+    assert_eq!(t0_e, t0_g);
+
+    let graph = model.capture_decode_graph(&gpu, &mut caches_g, &ws_g).expect("Q4 HIP Graph capture failed");
+    let t1_e = model.forward_step_gpu_argmax(&gpu, &[t0_e], 3, &mut caches_e, &mut ws_e).unwrap();
+    let t1_g = model.forward_decode_graphed(t0_g, 3, &mut caches_g, &ws_g, &graph).unwrap();
+    assert_eq!(t1_e, t1_g, "Q4 HIP Graph decode diverged from eager Q4 decode!");
+
+    // 3. Top-half zero-init GPU expert slot spawn preserves exact zero output delta!
+    let slots = model.spawn_zero_init_expert_slot_top_half("test-slot", 4).unwrap();
+    assert_eq!(slots, 2);
+    assert!(!model.has_any_nonzero_experts());
+    let t2_after_grow = model.forward_decode_graphed(t1_g, 4, &mut caches_g, &ws_g, &graph).unwrap();
+    let t2_eager = model.forward_step_gpu_argmax(&gpu, &[t1_e], 4, &mut caches_e, &mut ws_e).unwrap();
+    assert_eq!(t2_after_grow, t2_eager, "Zero-init GPU slot spawn altered model output!");
+
+    // 4. O(1) GPU KV prefix reuse (`truncate` + suffix prefill) matches full fresh prefill exactly!
+    let full_prompt = [2u32, 7, 11, 13];
+    let t_full = model
+        .forward_step_gpu_argmax(&gpu, &full_prompt, 0, &mut caches_e, &mut ws_e)
+        .unwrap();
+    // Seed caches_g with [2, 7, 19], then reuse prefix [2, 7] and prefill suffix [11, 13].
+    let _ = model
+        .forward_step_gpu_argmax(&gpu, &[2, 7, 19], 0, &mut caches_g, &mut ws_g)
+        .unwrap();
+    for c in caches_g.iter_mut() {
+        c.truncate(2);
+    }
+    let t_reused = model
+        .forward_step_gpu_argmax(&gpu, &full_prompt[2..], 2, &mut caches_g, &mut ws_g)
+        .unwrap();
+    assert_eq!(
+        t_full, t_reused,
+        "GPU prefix KV reuse diverged from full fresh prefill!"
+    );
+}
+
+#[test]
+fn rocm_q4_v2_disk_cache_hit_corruption_and_invalidation() {
+    let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    use std::fs;
+    use thinking_core::backend_rocm::GpuWorkspace;
+    use thinking_core::model::loader::f32_to_bf16;
+    use thinking_core::model::quant::Q4_CACHE_FILENAME;
+    use thinking_core::shell::model_loader::{load_gpu_resident, GpuQuantMode};
+
+    let dir = std::env::temp_dir().join(format!(
+        "tc_q4_v2_cache_test_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let cfg_json = r#"{
+        "model_type": "smollm3",
+        "num_hidden_layers": 1,
+        "hidden_size": 32,
+        "num_attention_heads": 2,
+        "num_key_value_heads": 1,
+        "head_dim": 16,
+        "intermediate_size": 64,
+        "vocab_size": 32,
+        "rope_theta": 10000.0,
+        "rms_norm_eps": 1e-6,
+        "no_rope_layer_interval": 4,
+        "tie_word_embeddings": true
+    }"#;
+    fs::write(dir.join("config.json"), cfg_json).unwrap();
+
+    let write_safetensors = |path: &std::path::Path, scale: f32| {
+        let mut header_entries = Vec::new();
+        let mut payload = Vec::new();
+        let add_bf16 = |entries: &mut Vec<String>, buf: &mut Vec<u8>, name: &str, shape: &[usize], seed: u64| {
+            let n: usize = shape.iter().product();
+            let start = buf.len();
+            for i in 0..n {
+                let v = ((((i as u64).wrapping_mul(1103515245) ^ seed) % 100) as f32 - 50.0)
+                    / 200.0
+                    * scale;
+                buf.extend_from_slice(&f32_to_bf16(v).to_le_bytes());
+            }
+            let end = buf.len();
+            let shape_str = shape
+                .iter()
+                .map(|s| s.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            entries.push(format!(
+                "\"{name}\":{{\"dtype\":\"BF16\",\"shape\":[{shape_str}],\"data_offsets\":[{start},{end}]}}"
+            ));
+        };
+        let add_f32_1d = |entries: &mut Vec<String>, buf: &mut Vec<u8>, name: &str, len: usize| {
+            let start = buf.len();
+            for _ in 0..len {
+                buf.extend_from_slice(&1.0f32.to_le_bytes());
+            }
+            let end = buf.len();
+            entries.push(format!(
+                "\"{name}\":{{\"dtype\":\"F32\",\"shape\":[{len}],\"data_offsets\":[{start},{end}]}}"
+            ));
+        };
+
+        add_bf16(&mut header_entries, &mut payload, "model.embed_tokens.weight", &[32, 32], 1);
+        add_f32_1d(&mut header_entries, &mut payload, "model.norm.weight", 32);
+        add_f32_1d(&mut header_entries, &mut payload, "model.layers.0.input_layernorm.weight", 32);
+        add_f32_1d(&mut header_entries, &mut payload, "model.layers.0.post_attention_layernorm.weight", 32);
+        add_bf16(&mut header_entries, &mut payload, "model.layers.0.self_attn.q_proj.weight", &[32, 32], 2);
+        add_bf16(&mut header_entries, &mut payload, "model.layers.0.self_attn.k_proj.weight", &[16, 32], 3);
+        add_bf16(&mut header_entries, &mut payload, "model.layers.0.self_attn.v_proj.weight", &[16, 32], 4);
+        add_bf16(&mut header_entries, &mut payload, "model.layers.0.self_attn.o_proj.weight", &[32, 32], 5);
+        add_bf16(&mut header_entries, &mut payload, "model.layers.0.mlp.gate_proj.weight", &[64, 32], 6);
+        add_bf16(&mut header_entries, &mut payload, "model.layers.0.mlp.up_proj.weight", &[64, 32], 7);
+        add_bf16(&mut header_entries, &mut payload, "model.layers.0.mlp.down_proj.weight", &[32, 64], 8);
+
+        let hdr = format!("{{{}}}", header_entries.join(","));
+        let mut file_bytes = Vec::with_capacity(8 + hdr.len() + payload.len());
+        file_bytes.extend_from_slice(&(hdr.len() as u64).to_le_bytes());
+        file_bytes.extend_from_slice(hdr.as_bytes());
+        file_bytes.extend_from_slice(&payload);
+        fs::write(path, &file_bytes).unwrap();
+    };
+
+    let shard_path = dir.join("model.safetensors");
+    write_safetensors(&shard_path, 1.0);
+    let cache_path = dir.join(Q4_CACHE_FILENAME);
+    let gpu = RocmBackend::new().expect("RocmBackend::new failed");
+
+    // 1. Cold Q4 load creates .thinking-core-q4-v2.tc atomically (zero .tmp.* left behind).
+    let mut m1 = load_gpu_resident(&dir, 4, 1, None, GpuQuantMode::Q4).unwrap();
+    assert!(cache_path.exists(), "Q4 v2 cache file was not created");
+    for entry in fs::read_dir(&dir).unwrap().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        assert!(!name.contains(".tmp."), "leaked temp file: {name}");
+    }
+    let mut c1 = m1.new_gpu_kv_caches(16).unwrap();
+    let mut w1 = GpuWorkspace::allocate(&m1.config, 8).unwrap();
+    let tok1 = m1.forward_step_gpu_argmax(&gpu, &[1, 2, 3, 4], 0, &mut c1, &mut w1).unwrap();
+
+    // 2. Warm Q4 cache hit produces bit-for-bit identical output.
+    let mut m2 = load_gpu_resident(&dir, 4, 1, None, GpuQuantMode::Q4).unwrap();
+    let mut c2 = m2.new_gpu_kv_caches(16).unwrap();
+    let mut w2 = GpuWorkspace::allocate(&m2.config, 8).unwrap();
+    let tok2 = m2.forward_step_gpu_argmax(&gpu, &[1, 2, 3, 4], 0, &mut c2, &mut w2).unwrap();
+    assert_eq!(tok1, tok2, "Warm Q4 v2 cache diverged from cold load");
+
+    // 3. Flip 1 byte in cache -> checksum fails -> falls back to BF16 re-quantize & self-heals!
+    let mut corrupt = fs::read(&cache_path).unwrap();
+    corrupt[100] ^= 0xFF;
+    fs::write(&cache_path, &corrupt).unwrap();
+    let mut m3 = load_gpu_resident(&dir, 4, 1, None, GpuQuantMode::Q4).unwrap();
+    let mut c3 = m3.new_gpu_kv_caches(16).unwrap();
+    let mut w3 = GpuWorkspace::allocate(&m3.config, 8).unwrap();
+    let tok3 = m3.forward_step_gpu_argmax(&gpu, &[1, 2, 3, 4], 0, &mut c3, &mut w3).unwrap();
+    assert_eq!(tok1, tok3, "Corrupt Q4 v2 cache did not cleanly self-heal");
+
+    let _ = fs::remove_dir_all(&dir);
 }

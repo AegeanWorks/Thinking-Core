@@ -167,7 +167,7 @@ Composed from `(arbiter.state(), wave_state, weight_version, active_slot, kv_epo
 ### Invariants
 1. **Non-Empty Search & Safe Paths:** Every hunk rejects empty `SEARCH` blocks and path traversal (`..`, absolute, drive prefixes).
 2. **Retry-Safe Idempotent `reset()`:** `reset()` removes entries from `originals` / `created_files` ONLY after each file's disk restore/delete succeeds, so retrying `reset()` after a transient I/O error never loses un-restored originals.
-3. **Daemon Fault Isolation & Arbiter Mutual Exclusion:** Client EOF/timeout errors are isolated per connection; `GENERATE` acquires a `UserTurn` on `session.arbiter` (rejecting if busy and unconditionally calling `finish_active()` even on error).
+3. **Daemon Fault Isolation & Arbiter Mutual Exclusion:** Client EOF/timeout errors are isolated per connection; `GENERATE` acquires a `UserTurn` on `session.arbiter`; `GROW` validates before GPU hook; `ROLLBACK` syncs `target_slots` to `gpu_model` and clears `cached_prompt_tokens`.
 
 ---
 
@@ -179,39 +179,43 @@ Composed from `(arbiter.state(), wave_state, weight_version, active_slot, kv_epo
 ### Invariants
 1. **Zero Dangling GPU Pointers:** `GpuWorkspace` carries a monotonic `generation: u64` incremented on every reallocation (`ensure_rows`). `GpuDecodeGraph` records `(ws_generation, caches_ptr, caches_len, first_k_ptr)` at capture time; `forward_decode_graphed` refuses to launch (`Err`) if `ws` reallocates or `caches` moves/reallocates/changes length, preventing GPU use-after-free.
 2. **Clean Capture Unwind:** If any error occurs during `hipStreamBeginCapture`, `capture_decode_graph` MUST call `hipStreamEndCapture` (destroying any partial graph) and restore `rocblas_set_stream(handle, null)` before destroying `stream`.
-3. **Decode Cache Reset:** Calling `forward_decode_graphed` with `start_pos == 0` resets `cache.seq_len` to `1` instead of retaining stale length from a previous prompt.
+3. **Decode Cache Reset & Prefix Reuse:** Calling `forward_decode_graphed` with `start_pos == 0` resets `cache.seq_len` to `1` instead of retaining stale length from a previous prompt. In `up --model`, `cached_prompt_tokens` is cleared *before* prefix-truncated prefill, ALL layers are verified (`caches.iter().all(|c| c.seq_len >= reuse)`), and `cached_prompt_tokens` is restored only after prefill succeeds.
 
 ---
 
-## Confirmed Reachable Bugs (Prioritized by Impact)
+## 13. Implicit Disk Cache FSM: `Q4CacheWriter` & `Q4CacheHeader` (`src/shell/model_loader.rs`, `src/model/quant.rs`)
 
-### Wave 1 Audit (Issues 1–3 — All Fixed)
+### States
+- `Absent` → `WritingTmp(.tmp.<pid>.<seq>)` → `Synced` → `Committed(.thinking-core-q4-v2.tc)` / `Aborted (Drop removes .tmp)` → `CacheHit (header + source_fingerprint + 64-bit digest match)` / `CacheMiss (fallback to BF16 re-quantize)`.
 
-| Priority | Issue | Bug & Evidence | Reachability (incl. Retries / Concurrency) | Status |
+### Invariants
+1. **Unique Concurrent Temp Files:** Every `Q4CacheWriter` uses monotonic `Q4_CACHE_TMP_SEQ` + PID (`.tmp.<pid>.<seq>`) so concurrent in-process writers never collide or interleave.
+2. **Stale Weight Invalidation:** `Q4CacheHeader` embeds `source_fingerprint: u64` (sorted `.safetensors` filenames + byte lengths + mtimes) alongside model geometry so updated weights of the same shape automatically invalidate the cache.
+3. **Fail-Closed Integrity:** Partial writes, truncated files, or checksum mismatches clean up `.tmp` via `Drop` and fall back cleanly to parallel BF16 quantization.
+
+---
+
+## Confirmed Reachable Bugs (Prioritized by Impact — All Fixed)
+
+| Wave | Prio | Issue | Bug, Evidence & Reachability | Regression Shield |
 | :--- | :--- | :--- | :--- | :--- |
-| **P0** | **Issue 1** | **`RadixKvCache::evict_if_full` orphans child pages:** `kv_cache.rs` evicted oldest page from `HashMap` without checking children or deterministic tie-break; evicting root `P0` permanently orphaned `P1, P2`. | Reached whenever `max_pages` fills on a multi-page prompt or retry. | **Fixed** (`m6_fsm_regressions`) |
-| **P0** | **Issue 1** | **`GatedExpertBank::prune_dead_slots` corrupts `masked_slot` & OOB `freeze_existing_for_warmup` freezes all experts:** `gated_experts.rs` shifted expert indices without remapping `masked_slot`. | Reached on Tier 2 pruning while ablation masking is active or on invalid slot index. | **Fixed** (`m6_fsm_regressions`) |
-| **P1** | **Issue 2** | **`GpuArbiter` allows concurrent GPU dispatch & drops yielded background work:** `arbiter.rs` popped jobs without tracking in-flight GPU ownership. | Reached whenever a user prompt arrives during a background micro-wave. | **Fixed** (`m6_fsm_regressions`) |
-| **P1** | **Issue 3** | **`WaveFSM` accepts `passed > total`, `NaN`/out-of-range `alpha`, infinite `Dampen` loops, and wedges in `AutoGrowPending`:** `wave_fsm.rs` lacked bounds checks and `ExpertSpawnFailed` recovery. | Reached on retried dampening verdict, corrupted alpha, or OOM during expert spawn. | **Fixed** (`m6_fsm_regressions`) |
-| **P1** | **Issue 3** | **`Tier1KlGate::decide` triggers `AutoGrow` on `NaN` KL drift:** `gates.rs` treated `NaN` overflow as a repeated capacity conflict. | Reached on FP8/bf16 NaN gradient spike. | **Fixed** (`m6_fsm_regressions`) |
-| **P2** | **Issue 3** | **`TransactionalSnapshot::apply_alpha_dampening` corrupts weights on `NaN` / out-of-range `alpha`:** `snapshot.rs` had no `0.0..=1.0` finite guard. | Reached if caller passes invalid dampening factor. | **Fixed** (`m6_fsm_regressions`) |
-
-### Wave 2 Audit (Issues 4–7 — Fixed in `m14_fsm_audit_wave2`)
-
-| Priority | Issue | Bug & Evidence | Reachability (incl. Retries / Concurrency) | Status |
-| :--- | :--- | :--- | :--- | :--- |
-| **P0** | **Issue 4** | **`LiveCoreSession::run_live_micro_wave` wedges `arbiter` + `wave_state` and leaves unverified weights live on any `?` error (`live_session.rs:290-317`):** Early `?` return from `measure_kl_drift`, `apply_alpha_dampening`, or `transition` skipped snapshot restore, `wave_state` reset, and `arbiter.finish_active()`. | Reached on any backend/GPU error during a micro-wave; permanently blocks all future user turns and waves. | **Fixed** (`m14_fsm_audit_wave2`) |
-| **P0** | **Issue 4** | **`LiveCoreSession::run_live_micro_wave` silently drops queued `UserTurn` (`live_session.rs:246-252`):** Calling `arbiter.start_next()` popped the waiting `UserTurn`, then called `finish_active()` and returned `DeferredForUser`, permanently discarding the user's job from `user_queue`. | Reached whenever a background micro-wave attempts to run while a `UserTurn` is waiting in `user_queue`. | **Fixed** (`m14_fsm_audit_wave2`) |
-| **P0** | **Issue 5** | **`write_atomic_with_bak` temp-file collision across concurrent threads (`store.rs:16-20`):** `temp_path` used only `std::process::id()`, so two threads writing concurrently raced on the same `.tmp_<pid>` file and leaked temp files on error. | Reached under concurrent persistence from multiple threads in the same process. | **Fixed** (`m14_fsm_audit_wave2`) |
-| **P1** | **Issue 4** | **`rollback_quality_to_verified` allowed while `arbiter` busy & leaked stale `kl_gate.consecutive_conflicts` (`live_session.rs:219-230`):** Could mutate weights mid-GPU-job and carry quarantined conflict counts into the restored branch. | Reached on IPC `ROLLBACK` during active job or on first micro-wave after rollback. | **Fixed** (`m14_fsm_audit_wave2`) |
-| **P1** | **Issue 6** | **`ReusableSandbox::apply_patch` allows empty `SEARCH` & `reset()` drains state before disk write (`worktree.rs:68-111`):** Empty `SEARCH` matched empty files; `originals.drain()` discarded un-restored originals if `fs::write` failed and caller retried `reset()`. | Reached on empty-file patch or retried `reset()` after transient Windows file lock. | **Fixed** (`m14_fsm_audit_wave2`) |
-| **P1** | **Issue 7** | **`should_promote_milestone` silently promotes `NaN` Tier 2 reports (`holdout.rs:49-81`):** All `<` comparisons against `NaN` evaluate to `false`, returning `Ok(())` for corrupt `NaN` holdout metrics. | Reached when any holdout metric or `max_anchor_drop` is `NaN`/`Inf`. | **Fixed** (`m14_fsm_audit_wave2`) |
-
-### Wave 3 Audit (Issues 8–9 — Fixed in `m12_rocm_smoke` & `m14_fsm_audit_wave2`)
-
-| Priority | Issue | Bug & Evidence | Reachability (incl. Retries / Concurrency) | Status |
-| :--- | :--- | :--- | :--- | :--- |
-| **P0** | **Issue 8** | **Dangling GPU pointers in `GpuDecodeGraph` after `GpuWorkspace::ensure_rows` reallocation (`backend_rocm.rs:885, 1375`, `main.rs:287`):** `up --model` captured `decode_graph` against `ws` (`max_rows=512`), then a `>512`-token prompt caused `ws.ensure_rows()` to free old VRAM buffers via `Drop` and reallocate; the next `hipGraphLaunch` executed against freed GPU addresses. | Reached on the first prompt longer than `512` tokens sent to `thinking-core up --model`. | **Fixed** (`m12_rocm_smoke`: `rocm_gpu_expert_delta_kv_reset_and_hip_graph_parity`) |
-| **P0** | **Issue 8** | **`capture_decode_graph` destroys actively capturing HIP stream on error (`backend_rocm.rs:1309-1350`):** Early `?` return skipped `hipStreamEndCapture` before `hipStreamDestroy`. | Reached if any kernel/guard fails during `hipStreamBeginCapture`. | **Fixed** (`backend_rocm.rs`) |
-| **P1** | **Issue 9** | **`LocalDaemon` `GENERATE` bypasses `session.arbiter` mutual exclusion (`daemon.rs:116-127`):** Dispatched GPU generation without verifying `arbiter == Idle` or acquiring/releasing a `UserTurn`. | Reached if `GENERATE` arrives while `arbiter` holds a background micro-wave. | **Fixed** (`m14_fsm_audit_wave2`: `issue9a_daemon_generate_enforces_gpu_arbiter_mutual_exclusion`) |
-| **P1** | **Issue 9** | **`forward_decode_graphed` retains stale `cache.seq_len` if called at `start_pos == 0` (`backend_rocm.rs:1395`):** Used `.max(start_pos + 1)` without resetting on `start_pos == 0`. | Reached when reusing KV caches from `start_pos == 0` in graphed decode. | **Fixed** (`m12_rocm_smoke`) |
+| **W1** | **P0** | **1** | `RadixKvCache::evict_if_full` (`kv_cache.rs`): evicted oldest page without checking children; orphaned `P1, P2` on full `max_pages`. | `m6_fsm_regressions` |
+| **W1** | **P0** | **1** | `GatedExpertBank::prune_dead_slots` (`gated_experts.rs`): shifted indices without remapping `masked_slot`; OOB freeze froze all slots. | `m6_fsm_regressions` |
+| **W1** | **P1** | **2** | `GpuArbiter` (`arbiter.rs`): popped jobs without in-flight GPU lock; allowed concurrent dispatch & dropped yielded background work. | `m6_fsm_regressions` |
+| **W1** | **P1** | **3** | `WaveFSM` (`wave_fsm.rs`): allowed `passed > total`, `NaN`/OOB `alpha`, infinite `Dampen`, and wedging in `AutoGrowPending`. | `m6_fsm_regressions` |
+| **W1** | **P1** | **3** | `Tier1KlGate::decide` (`gates.rs`): triggered `AutoGrow` on `NaN` KL drift instead of immediate rollback. | `m6_fsm_regressions` |
+| **W1** | **P2** | **3** | `TransactionalSnapshot::apply_alpha_dampening` (`snapshot.rs`): lacked finite `0.0..=1.0` `alpha` guard. | `m6_fsm_regressions` |
+| **W2** | **P0** | **4** | `run_live_micro_wave` (`live_session.rs:290-317`): early `?` error wedged `arbiter`+`wave_state` & left unverified weights live. | `m14_fsm_audit_wave2` |
+| **W2** | **P0** | **4** | `run_live_micro_wave` (`live_session.rs:246-252`): `start_next()` popped & dropped queued `UserTurn` on `DeferredForUser`. | `m14_fsm_audit_wave2` |
+| **W2** | **P0** | **5** | `write_atomic_with_bak` (`store.rs:16-20`): `.tmp_<pid>` collided across concurrent threads in same process. | `m14_fsm_audit_wave2` |
+| **W2** | **P1** | **4** | `rollback_quality_to_verified` (`live_session.rs:219-230`): allowed while `arbiter` busy & leaked `kl_gate.consecutive_conflicts`. | `m14_fsm_audit_wave2` |
+| **W2** | **P1** | **6** | `ReusableSandbox` (`worktree.rs:68-111`): empty `SEARCH` matched empty files; `reset()` drained `originals` before disk write. | `m14_fsm_audit_wave2` |
+| **W2** | **P1** | **7** | `should_promote_milestone` (`holdout.rs:49-81`): `NaN` comparisons returned `false`, promoting corrupt `NaN` Tier 2 reports. | `m14_fsm_audit_wave2` |
+| **W3** | **P0** | **8** | `GpuDecodeGraph` (`backend_rocm.rs`, `main.rs`): `ws.ensure_rows()` freed VRAM under captured graph -> GPU UAF on `>512`-tok prompt. | `m12_rocm_smoke` |
+| **W3** | **P0** | **8** | `capture_decode_graph` (`backend_rocm.rs`): early `?` error destroyed actively capturing HIP stream & left rocBLAS stream bound. | `backend_rocm.rs` |
+| **W3** | **P1** | **9** | `LocalDaemon` `GENERATE` (`daemon.rs`): bypassed `session.arbiter` mutual exclusion while background wave active. | `m14_fsm_audit_wave2` |
+| **W3** | **P1** | **9** | `forward_decode_graphed` (`backend_rocm.rs`): retained stale `cache.seq_len` when called at `start_pos == 0`. | `m12_rocm_smoke` |
+| **W4–7** | **P1** | **10** | `Q4CacheWriter` (`model_loader.rs`): `.tmp.<pid>` lacked monotonic seq counter -> concurrent in-process writer collision. | `Q4_CACHE_TMP_SEQ` |
+| **W4–7** | **P1** | **10** | `Q4CacheHeader` (`quant.rs`): geometry-only check served stale Q4 cache when safetensors weights updated in-place. | `Q4_CACHE_VERSION=2`, `m16_q4_quant` |
+| **W4–7** | **P1** | **11** | `LocalDaemon` `GROW` (`daemon.rs`): mutated `session` before GPU hook; failed GPU `GROW` left `session` desynced from `gpu_model`. | `validate_grow_expert_slot`, `m14_fsm_audit_wave2` |
+| **W4–7** | **P1** | **11** | `up --model` prefix KV reuse (`main.rs`): checked only `caches.first().seq_len` instead of all layers (`caches.iter().all`). | `main.rs` |

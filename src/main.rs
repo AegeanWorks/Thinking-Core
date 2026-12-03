@@ -10,6 +10,8 @@ use thinking_core::eval::gates::Tier1KlGate;
 use thinking_core::model::parts::ThinkingCoreModel;
 use thinking_core::model::tokenizer::format_smollm3_chat;
 use thinking_core::shell::daemon::{send_command, send_command_with_timeout, LocalDaemon};
+#[cfg(feature = "rocm")]
+use thinking_core::shell::daemon::DaemonGpuEvent;
 use thinking_core::shell::model_loader::{inspect_model_dir, load_tokenizer_from_dir};
 use thinking_core::types::ModelConfig;
 
@@ -50,7 +52,7 @@ fn print_help() {
     println!();
     println!("COMMANDS:");
     println!("  doctor [--json]                 Verify backend, GPU VRAM, default model, and daemon");
-    println!("  up [--model <dir>] [--max-seq N] [port]  Start hot-resident 127.0.0.1 IPC daemon (default 7878)");
+    println!("  up [--model <dir>] [--quant bf16|q4] [--max-seq N] [port]  Start hot-resident 127.0.0.1 IPC daemon");
     println!("  ask <prompt> [opts]             Query running hot daemon (--port 7878 --max-tokens N --think --json)");
     println!("  status [port] [--json]          Show local or live daemon status");
     println!("  grow <label> [port]             Spawn a zero-initialized expert slot on a running daemon");
@@ -198,6 +200,7 @@ fn main() -> ExitCode {
             let mut port: u16 = 7878;
             let mut model_dir: Option<String> = None;
             let mut max_seq: usize = 2048;
+            let mut quant_str = "bf16";
             let mut i = 1;
             while i < args.len() {
                 match args[i].as_str() {
@@ -207,6 +210,18 @@ fn main() -> ExitCode {
                             return ExitCode::from(2);
                         };
                         model_dir = Some(dir.clone());
+                        i += 1;
+                    }
+                    "--quant" => {
+                        let Some(q) = args.get(i + 1).map(|s| s.as_str()) else {
+                            eprintln!("Error: '--quant' requires 'bf16' or 'q4'.\nWhy: missing quantization mode.\nFix: pass '--quant q4' or '--quant bf16'.");
+                            return ExitCode::from(2);
+                        };
+                        if q != "bf16" && q != "q4" {
+                            eprintln!("Error: invalid '--quant' value '{q}'.\nWhy: only 'bf16' and 'q4' are supported.\nFix: pass '--quant q4' or '--quant bf16'.");
+                            return ExitCode::from(2);
+                        }
+                        quant_str = q;
                         i += 1;
                     }
                     "--max-seq" => {
@@ -233,7 +248,7 @@ fn main() -> ExitCode {
             }
             #[cfg(not(feature = "rocm"))]
             {
-                let _ = max_seq;
+                let _ = (max_seq, quant_str);
                 if model_dir.is_some() {
                     eprintln!("Error: '--model' requires a ROCm-enabled build.\nWhy: this binary was built without '--features rocm'.\nFix: build and run in WSL2 Ubuntu 24.04 with 'cargo build --release --features rocm'.");
                     return ExitCode::from(2);
@@ -248,7 +263,7 @@ fn main() -> ExitCode {
             };
             let b = CpuBackend;
             let cfg = ModelConfig::micro_test();
-            let mut model = ThinkingCoreModel::new_seeded(cfg, 4, 2);
+            let mut model = ThinkingCoreModel::new_seeded(cfg, 4, 1);
             let gate = match Tier1KlGate::build(&b, &mut model, &[], 0.05, 3) {
                 Ok(g) => g,
                 Err(e) => {
@@ -261,8 +276,10 @@ fn main() -> ExitCode {
             #[cfg(feature = "rocm")]
             if let Some(dir_str) = model_dir {
                 use thinking_core::backend_rocm::{GpuWorkspace, RocmBackend};
-                use thinking_core::shell::model_loader::load_gpu_resident_bf16;
+                use thinking_core::shell::model_loader::{load_gpu_resident, GpuQuantMode};
 
+                let t_load = Instant::now();
+                let quant_mode = if quant_str == "q4" { GpuQuantMode::Q4 } else { GpuQuantMode::Bf16 };
                 let dir = Path::new(&dir_str);
                 let tok = match load_tokenizer_from_dir(dir) {
                     Ok(t) => t,
@@ -278,7 +295,7 @@ fn main() -> ExitCode {
                         return ExitCode::from(1);
                     }
                 };
-                let mut gpu_model = match load_gpu_resident_bf16(dir, 16, 1, None) {
+                let mut gpu_model = match load_gpu_resident(dir, 16, 1, None, quant_mode) {
                     Ok(m) => m,
                     Err(e) => {
                         eprintln!("Error: {e}");
@@ -300,65 +317,117 @@ fn main() -> ExitCode {
                     }
                 };
                 let mut decode_graph = gpu_model.capture_decode_graph(&gpu, &mut caches, &ws).ok();
+                let vram_gb = gpu_model.total_vram_bytes() as f64 / (1024.0 * 1024.0 * 1024.0);
+                let load_s = t_load.elapsed().as_secs_f64();
                 println!(
-                    "listening on {} (hot-gpu={} graph={})",
+                    "listening on {} (hot-gpu={} quant={} vram={:.2}GiB load={:.2}s graph={})",
                     daemon.local_addr(),
                     gpu_model.config.id,
+                    quant_str,
+                    vram_gb,
+                    load_s,
                     decode_graph.is_some()
                 );
-                let res = daemon.serve_with_generate_hook(&mut session, |max_tokens, think, prompt| {
-                    let formatted = format_smollm3_chat(None, prompt, think);
-                    let prompt_ids = tok.encode(&formatted);
-                    if prompt_ids.is_empty() {
-                        return Err("empty_prompt".to_string());
+                let mut cached_prompt_tokens: Vec<u32> = Vec::new();
+                let res = daemon.serve_with_event_hook(&mut session, |ev| match ev {
+                    DaemonGpuEvent::Grow {
+                        label,
+                        max_hot_slots,
+                    } => {
+                        let n = gpu_model
+                            .spawn_zero_init_expert_slot_top_half(label, max_hot_slots)?;
+                        Ok(format!("gpu_slots={n}"))
                     }
-                    let t_pre = Instant::now();
-                    let mut next_id =
-                        gpu_model.forward_step_gpu_argmax(&gpu, &prompt_ids, 0, &mut caches, &mut ws)?;
-                    let prefill_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
-                    // Re-capture HIP Graph if prefill grew `ws` (prevents dangling VRAM pointers!).
-                    let needs_recapture = match &decode_graph {
-                        Some(g) => !g.matches_buffers(&ws, &caches),
-                        None => false,
-                    };
-                    if needs_recapture {
-                        decode_graph = gpu_model.capture_decode_graph(&gpu, &mut caches, &ws).ok();
+                    DaemonGpuEvent::Rollback { target_slots } => {
+                        let n = gpu_model.trim_top_half_expert_slots(target_slots);
+                        cached_prompt_tokens.clear();
+                        Ok(format!("gpu_slots={n}"))
                     }
-                    let mut pos = prompt_ids.len();
-                    let eos = gpu_model.config.eos_token_id;
-                    let mut generated = Vec::with_capacity(max_tokens);
-                    let t_dec = Instant::now();
-                    for step in 0..max_tokens {
-                        if next_id == eos {
-                            break;
+                    DaemonGpuEvent::Generate {
+                        max_tokens,
+                        think,
+                        prompt,
+                    } => {
+                        use thinking_core::engine::kv_cache::reusable_prefix_len;
+
+                        let formatted = format_smollm3_chat(None, prompt, think);
+                        let prompt_ids = tok.encode(&formatted);
+                        if prompt_ids.is_empty() {
+                            return Err("empty_prompt".to_string());
                         }
-                        generated.push(next_id);
-                        if step + 1 < max_tokens {
-                            next_id = match &decode_graph {
-                                Some(g) if !gpu_model.has_any_nonzero_experts() => {
-                                    gpu_model.forward_decode_graphed(next_id, pos, &mut caches, &ws, g)?
-                                }
-                                _ => gpu_model.forward_step_gpu_argmax(
-                                    &gpu,
-                                    &[next_id],
-                                    pos,
-                                    &mut caches,
-                                    &mut ws,
-                                )?,
-                            };
-                            pos += 1;
+                        let mut reuse = reusable_prefix_len(&cached_prompt_tokens, &prompt_ids);
+                        if caches.is_empty() || !caches.iter().all(|c| c.seq_len >= reuse) {
+                            reuse = 0;
                         }
+                        // Invalidate cached prefix BEFORE mutating GPU caches so any error
+                        // mid-prefill never leaves a stale prefix record (FSM safety invariant).
+                        cached_prompt_tokens.clear();
+                        if reuse > 0 {
+                            for cache in caches.iter_mut() {
+                                cache.truncate(reuse);
+                            }
+                        }
+                        let t_pre = Instant::now();
+                        let mut next_id = gpu_model.forward_step_gpu_argmax(
+                            &gpu,
+                            &prompt_ids[reuse..],
+                            reuse,
+                            &mut caches,
+                            &mut ws,
+                        )?;
+                        let prefill_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
+                        cached_prompt_tokens = prompt_ids.clone();
+                        // Re-capture HIP Graph if prefill grew `ws` (prevents dangling VRAM pointers!).
+                        let needs_recapture = match &decode_graph {
+                            Some(g) => !g.matches_buffers(&ws, &caches),
+                            None => false,
+                        };
+                        if needs_recapture {
+                            decode_graph = gpu_model.capture_decode_graph(&gpu, &mut caches, &ws).ok();
+                        }
+                        let mut pos = prompt_ids.len();
+                        let eos = gpu_model.config.eos_token_id;
+                        let mut generated = Vec::with_capacity(max_tokens);
+                        let t_dec = Instant::now();
+                        for step in 0..max_tokens {
+                            if next_id == eos {
+                                break;
+                            }
+                            generated.push(next_id);
+                            if step + 1 < max_tokens {
+                                next_id = match &decode_graph {
+                                    Some(g) if !gpu_model.has_any_nonzero_experts() => {
+                                        gpu_model.forward_decode_graphed(
+                                            next_id,
+                                            pos,
+                                            &mut caches,
+                                            &ws,
+                                            g,
+                                        )?
+                                    }
+                                    _ => gpu_model.forward_step_gpu_argmax(
+                                        &gpu,
+                                        &[next_id],
+                                        pos,
+                                        &mut caches,
+                                        &mut ws,
+                                    )?,
+                                };
+                                pos += 1;
+                            }
+                        }
+                        let dec_s = t_dec.elapsed().as_secs_f64().max(1e-6);
+                        let tok_s = generated.len() as f64 / dec_s;
+                        let text = tok.decode(&generated, true);
+                        Ok(format!(
+                            "{{\"text\":\"{}\",\"tokens\":{},\"prefill_ms\":{:.1},\"reused_prefix\":{},\"tok_per_sec\":{:.2}}}",
+                            json_escape(&text),
+                            generated.len(),
+                            prefill_ms,
+                            reuse,
+                            tok_s
+                        ))
                     }
-                    let dec_s = t_dec.elapsed().as_secs_f64().max(1e-6);
-                    let tok_s = generated.len() as f64 / dec_s;
-                    let text = tok.decode(&generated, true);
-                    Ok(format!(
-                        "{{\"text\":\"{}\",\"tokens\":{},\"prefill_ms\":{:.1},\"tok_per_sec\":{:.2}}}",
-                        json_escape(&text),
-                        generated.len(),
-                        prefill_ms,
-                        tok_s
-                    ))
                 });
                 if let Err(e) = res {
                     eprintln!("Error: {e}");
@@ -572,11 +641,24 @@ fn main() -> ExitCode {
             let mut temperature: f32 = 0.0;
             let mut top_p: f32 = 0.95;
             let mut seed: u64 = 42;
+            let mut quant_str = "bf16";
             let mut i = 1;
             while i < args.len() {
                 match args[i].as_str() {
                     "--json" => {}
                     "--think" => enable_thinking = true,
+                    "--quant" => {
+                        let Some(q) = args.get(i + 1).map(|s| s.as_str()) else {
+                            eprintln!("Error: '--quant' requires 'bf16' or 'q4'.\nWhy: missing quantization mode.\nFix: pass '--quant q4' or '--quant bf16'.");
+                            return ExitCode::from(2);
+                        };
+                        if q != "bf16" && q != "q4" {
+                            eprintln!("Error: invalid '--quant' value '{q}'.\nWhy: only 'bf16' and 'q4' are supported.\nFix: pass '--quant q4' or '--quant bf16'.");
+                            return ExitCode::from(2);
+                        }
+                        quant_str = q;
+                        i += 1;
+                    }
                     "--max-tokens" => {
                         let Some(v) = args.get(i + 1).and_then(|s| s.parse::<usize>().ok()) else {
                             eprintln!("Error: '--max-tokens' requires a positive integer.\nWhy: missing or invalid token count.\nFix: pass e.g. '--max-tokens 32'.");
@@ -610,7 +692,7 @@ fn main() -> ExitCode {
                         i += 1;
                     }
                     other if other.starts_with("--") => {
-                        eprintln!("Error: unknown flag '{other}' for 'generate'.\nWhy: unrecognized option.\nFix: valid flags are --max-tokens, --think, --temp, --top-p, --seed, --json.");
+                        eprintln!("Error: unknown flag '{other}' for 'generate'.\nWhy: unrecognized option.\nFix: valid flags are --max-tokens, --quant, --think, --temp, --top-p, --seed, --json.");
                         return ExitCode::from(2);
                     }
                     other => positionals.push(other),
@@ -624,7 +706,7 @@ fn main() -> ExitCode {
             if let Some(pos_max) = positionals.get(2).and_then(|s| s.parse::<usize>().ok()) {
                 max_tokens = pos_max.clamp(1, 512);
             }
-            let _ = max_tokens;
+            let _ = (max_tokens, quant_str);
             let dir = Path::new(dir_arg);
             let t0 = Instant::now();
             let tok = match load_tokenizer_from_dir(dir) {
@@ -650,8 +732,9 @@ fn main() -> ExitCode {
             {
                 use thinking_core::backend_rocm::{GpuWorkspace, RocmBackend};
                 use thinking_core::engine::sampler::sample_next_token;
-                use thinking_core::shell::model_loader::load_gpu_resident_bf16;
+                use thinking_core::shell::model_loader::{load_gpu_resident, GpuQuantMode};
 
+                let quant_mode = if quant_str == "q4" { GpuQuantMode::Q4 } else { GpuQuantMode::Bf16 };
                 let gpu = match RocmBackend::new() {
                     Ok(g) => g,
                     Err(e) => {
@@ -659,7 +742,7 @@ fn main() -> ExitCode {
                         return ExitCode::from(1);
                     }
                 };
-                let mut model = match load_gpu_resident_bf16(dir, 16, 1, None) {
+                let mut model = match load_gpu_resident(dir, 16, 1, None, quant_mode) {
                     Ok(m) => m,
                     Err(e) => {
                         eprintln!("Error: {e}");
@@ -796,8 +879,9 @@ fn main() -> ExitCode {
                 let text = tok.decode(&generated, true);
                 if json_mode {
                     println!(
-                        "{{\"model\":\"{}\",\"text\":\"{}\",\"tokens\":{},\"prefill_ms\":{:.1},\"tok_per_sec\":{:.2},\"vram_gib\":{:.2},\"hip_graph\":{}}}",
+                        "{{\"model\":\"{}\",\"quant\":\"{}\",\"text\":\"{}\",\"tokens\":{},\"prefill_ms\":{:.1},\"tok_per_sec\":{:.2},\"vram_gib\":{:.2},\"hip_graph\":{}}}",
                         json_escape(&model.config.id),
+                        quant_str,
                         json_escape(&text),
                         generated.len(),
                         prefill_ms,
@@ -808,7 +892,8 @@ fn main() -> ExitCode {
                 } else {
                     println!("{text}");
                     eprintln!(
-                        "[rocm] prefill={:.1}ms | generated={} tokens | {:.2} tok/s | hip_graph={}",
+                        "[rocm] quant={} | prefill={:.1}ms | generated={} tokens | {:.2} tok/s | hip_graph={}",
+                        quant_str,
                         prefill_ms,
                         generated.len(),
                         tok_s,

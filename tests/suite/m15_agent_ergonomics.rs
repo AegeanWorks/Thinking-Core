@@ -115,6 +115,7 @@ fn cli_doctor_config_status_json_and_error_contracts() {
     for bad_args in [
         &["nonexistent-cmd"][..],
         &["generate", "some_dir", "hi", "--bogus-flag"][..],
+        &["generate", "some_dir", "hi", "--quant", "int3"][..],
     ] {
         let bad = Command::new(bin)
             .args(bad_args)

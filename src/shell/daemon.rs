@@ -15,6 +15,22 @@ use crate::engine::wave_chain::VerificationTier;
 pub const MAX_REQUEST_BYTES: u64 = 4 * 1024 * 1024;
 const SOCKET_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Events forwarded from `LocalDaemon` to an attached hot-resident GPU model.
+pub enum DaemonGpuEvent<'a> {
+    Generate {
+        max_tokens: usize,
+        think: bool,
+        prompt: &'a str,
+    },
+    Grow {
+        label: &'a str,
+        max_hot_slots: usize,
+    },
+    Rollback {
+        target_slots: usize,
+    },
+}
+
 /// Single-threaded localhost IPC daemon wrapping `LiveCoreSession`.
 pub struct LocalDaemon {
     listener: TcpListener,
@@ -57,12 +73,31 @@ impl LocalDaemon {
     where
         F: FnMut(usize, bool, &str) -> Result<String, String>,
     {
+        self.serve_with_event_hook(session, |ev| match ev {
+            DaemonGpuEvent::Generate {
+                max_tokens,
+                think,
+                prompt,
+            } => on_generate(max_tokens, think, prompt),
+            DaemonGpuEvent::Grow { .. } | DaemonGpuEvent::Rollback { .. } => Ok(String::new()),
+        })
+    }
+
+    /// Serves IPC commands and forwards both `GENERATE` and `GROW` events to a hot GPU model.
+    pub fn serve_with_event_hook<F>(
+        &self,
+        session: &mut LiveCoreSession,
+        mut on_event: F,
+    ) -> Result<(), String>
+    where
+        F: FnMut(DaemonGpuEvent<'_>) -> Result<String, String>,
+    {
         for incoming in self.listener.incoming() {
             let stream = match incoming {
                 Ok(s) => s,
                 Err(e) => return Err(format!("Daemon accept error: {e}")),
             };
-            match handle_connection(stream, session, &mut on_generate) {
+            match handle_connection(stream, session, &mut on_event) {
                 Ok(true) => break,
                 Ok(false) => {}
                 Err(_) => {
@@ -77,10 +112,10 @@ impl LocalDaemon {
 fn handle_connection<F>(
     mut stream: TcpStream,
     session: &mut LiveCoreSession,
-    on_generate: &mut F,
+    on_event: &mut F,
 ) -> Result<bool, String>
 where
-    F: FnMut(usize, bool, &str) -> Result<String, String>,
+    F: FnMut(DaemonGpuEvent<'_>) -> Result<String, String>,
 {
     let _ = stream.set_read_timeout(Some(SOCKET_TIMEOUT));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
@@ -109,22 +144,46 @@ where
             false,
         ),
         "ROLLBACK" => match session.rollback_quality_to_verified(VerificationTier::Tier15Canary) {
-            Ok(rep) => (
-                format!(
-                    "OK restored={} quarantined={}",
-                    rep.restored_version,
-                    rep.quarantined_versions.len()
-                ),
-                false,
-            ),
+            Ok(rep) => {
+                let target_slots = session
+                    .model
+                    .blocks
+                    .last()
+                    .map_or(1, |b| b.mlp_experts.experts.len());
+                let extra = match on_event(DaemonGpuEvent::Rollback { target_slots }) {
+                    Ok(s) if !s.is_empty() => format!(" {s}"),
+                    _ => String::new(),
+                };
+                (
+                    format!(
+                        "OK restored={} quarantined={}{extra}",
+                        rep.restored_version,
+                        rep.quarantined_versions.len()
+                    ),
+                    false,
+                )
+            }
             Err(e) => (format!("ERR {e}"), false),
         },
         "SHUTDOWN" => ("OK shutting_down".to_string(), true),
         other if other.starts_with("GROW ") => {
             let label = other.trim_start_matches("GROW ").trim();
-            match session.grow_expert_slot(label) {
-                Ok(slot) => (format!("OK spawned_slot={slot}"), false),
-                Err(e) => (format!("ERR {e}"), false),
+            if let Err(e) = session.validate_grow_expert_slot(label) {
+                (format!("ERR {e}"), false)
+            } else {
+                match on_event(DaemonGpuEvent::Grow {
+                    label,
+                    max_hot_slots: session.guard.max_hot_slots,
+                }) {
+                    Ok(extra) => match session.grow_expert_slot(label) {
+                        Ok(slot) if !extra.is_empty() => {
+                            (format!("OK spawned_slot={slot} {extra}"), false)
+                        }
+                        Ok(slot) => (format!("OK spawned_slot={slot}"), false),
+                        Err(e) => (format!("ERR {e}"), false),
+                    },
+                    Err(e) => (format!("ERR {e}"), false),
+                }
             }
         }
         other if other.starts_with("GENERATE ") => {
@@ -143,7 +202,11 @@ where
                     priority: JobPriority::UserTurn,
                 });
                 let _ = session.arbiter.start_next();
-                let res = on_generate(max_tokens, think, prompt);
+                let res = on_event(DaemonGpuEvent::Generate {
+                    max_tokens,
+                    think,
+                    prompt,
+                });
                 let _ = session.arbiter.finish_active();
                 match res {
                     Ok(resp) => (resp.replace('\n', "\\n"), false),

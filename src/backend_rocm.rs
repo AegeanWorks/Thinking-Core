@@ -10,6 +10,7 @@
 use crate::backend::{CpuBackend, Tensor2D, TensorBackend};
 use crate::model::gated_experts::GatedExpertBank;
 use crate::model::loader::{bf16_to_f32, f32_to_bf16};
+use crate::model::quant::Q4Matrix;
 use crate::types::ModelConfig;
 use std::cell::RefCell;
 use std::ffi::{c_char, c_int, c_void, CStr};
@@ -170,6 +171,24 @@ extern "C" {
         logits: *const f32,
         n: c_int,
         out_idx: *mut u32,
+        stream: *mut c_void,
+    ) -> HipError;
+    fn tc_q4_gemm_bf16_in_f32_out(
+        a_bf16: *const u16,
+        qdata: *const u8,
+        scales_bf16: *const u16,
+        c_f32: *mut f32,
+        rows: c_int,
+        out_features: c_int,
+        in_features: c_int,
+        stream: *mut c_void,
+    ) -> HipError;
+    fn tc_dequant_q4_to_bf16(
+        qdata: *const u8,
+        scales_bf16: *const u16,
+        out_bf16: *mut u16,
+        out_features: c_int,
+        in_features: c_int,
         stream: *mut c_void,
     ) -> HipError;
 }
@@ -497,6 +516,73 @@ impl GpuBf16Matrix {
     }
 }
 
+/// GPU-resident group-32 symmetric Q4_0 weight matrix `[out_features, in_features]` (4.5 bits/weight!).
+pub struct GpuQ4Matrix {
+    pub out_features: usize,
+    pub in_features: usize,
+    pub qdata_buf: DeviceBuf,
+    pub scales_buf: DeviceBuf,
+}
+
+impl GpuQ4Matrix {
+    pub fn from_q4_matrix(mat: &Q4Matrix) -> Result<Self, String> {
+        let qdata_buf = DeviceBuf::from_raw_bytes(&mat.qdata)?;
+        let scales_buf = DeviceBuf::alloc_bytes(mat.scales_bf16.len() * 2)?;
+        scales_buf.upload_u16_slice(&mat.scales_bf16)?;
+        Ok(Self {
+            out_features: mat.out_features,
+            in_features: mat.in_features,
+            qdata_buf,
+            scales_buf,
+        })
+    }
+
+    pub fn vram_bytes(&self) -> usize {
+        self.qdata_buf.bytes + self.scales_buf.bytes
+    }
+}
+
+/// Unified GPU-resident linear projection weight: BF16 (rocBLAS) or Q4_0 (fused gfx1200 kernel).
+pub enum GpuLinearWeight {
+    Bf16(GpuBf16Matrix),
+    Q4(GpuQ4Matrix),
+}
+
+impl GpuLinearWeight {
+    pub fn in_features(&self) -> usize {
+        match self {
+            Self::Bf16(m) => m.in_features,
+            Self::Q4(m) => m.in_features,
+        }
+    }
+
+    pub fn out_features(&self) -> usize {
+        match self {
+            Self::Bf16(m) => m.out_features,
+            Self::Q4(m) => m.out_features,
+        }
+    }
+
+    pub fn vram_bytes(&self) -> usize {
+        match self {
+            Self::Bf16(m) => m.vram_bytes(),
+            Self::Q4(m) => m.vram_bytes(),
+        }
+    }
+}
+
+impl From<GpuBf16Matrix> for GpuLinearWeight {
+    fn from(m: GpuBf16Matrix) -> Self {
+        Self::Bf16(m)
+    }
+}
+
+impl From<GpuQ4Matrix> for GpuLinearWeight {
+    fn from(m: GpuQ4Matrix) -> Self {
+        Self::Q4(m)
+    }
+}
+
 /// RAII captured static HIP Graph for 1-submission 36-layer `M=1` decode on RX 9060 XT.
 /// Tracks `(ws_generation, caches_ptr, caches_len, first_k_ptr)` so stale graphs after
 /// `GpuWorkspace` reallocation or KV cache replacement can NEVER launch against freed VRAM!
@@ -539,6 +625,7 @@ pub struct RocmBackend {
     device_info: RocmDeviceInfo,
     scratch_in: RefCell<Option<DeviceBuf>>,
     scratch_out: RefCell<Option<DeviceBuf>>,
+    scratch_dequant_bf16: RefCell<Option<DeviceBuf>>,
 }
 
 impl RocmBackend {
@@ -554,6 +641,7 @@ impl RocmBackend {
             device_info,
             scratch_in: RefCell::new(None),
             scratch_out: RefCell::new(None),
+            scratch_dequant_bf16: RefCell::new(None),
         })
     }
 
@@ -574,14 +662,15 @@ impl RocmBackend {
         Ok(())
     }
 
-    fn gemm_bf16_dev(
+    fn gemm_bf16_raw_dev(
         &self,
         d_x_bf16: *const c_void,
-        w: &GpuBf16Matrix,
+        d_w_bf16: *const c_void,
         d_out_f32: *mut c_void,
         m: usize,
+        k: usize,
+        n: usize,
     ) -> Result<(), String> {
-        let (k, n) = (w.in_features, w.out_features);
         let alpha: f32 = 1.0;
         let beta: f32 = 0.0;
         check_rocblas(
@@ -594,7 +683,7 @@ impl RocmBackend {
                     m as c_int,
                     k as c_int,
                     (&alpha as *const f32).cast::<c_void>(),
-                    w.buf.ptr as *const c_void,
+                    d_w_bf16,
                     ROCBLAS_DATATYPE_BF16_R,
                     k as c_int,
                     d_x_bf16,
@@ -615,6 +704,119 @@ impl RocmBackend {
             },
             "rocblas_gemm_ex(BF16->F32)",
         )
+    }
+
+    fn gemm_bf16_dev(
+        &self,
+        d_x_bf16: *const c_void,
+        w: &GpuBf16Matrix,
+        d_out_f32: *mut c_void,
+        m: usize,
+    ) -> Result<(), String> {
+        self.gemm_bf16_raw_dev(
+            d_x_bf16,
+            w.buf.ptr as *const c_void,
+            d_out_f32,
+            m,
+            w.in_features,
+            w.out_features,
+        )
+    }
+
+    fn linear_q4_dev(
+        &self,
+        d_x_bf16: *const c_void,
+        mat: &GpuQ4Matrix,
+        d_out_f32: *mut c_void,
+        m: usize,
+        stream: HipStream,
+    ) -> Result<(), String> {
+        // For prefill (M >= 4), dequantize Q4 once into reusable BF16 scratch and run RDNA 4 Tensor Cores!
+        if m >= 4 {
+            let w_bytes = mat.out_features * mat.in_features * 2;
+            Self::ensure_scratch(&self.scratch_dequant_bf16, w_bytes)?;
+            let w_guard = self.scratch_dequant_bf16.borrow();
+            let d_w = w_guard.as_ref().unwrap();
+            check_hip(
+                unsafe {
+                    tc_dequant_q4_to_bf16(
+                        mat.qdata_buf.ptr.cast::<u8>(),
+                        mat.scales_buf.ptr.cast::<u16>(),
+                        d_w.ptr.cast::<u16>(),
+                        mat.out_features as c_int,
+                        mat.in_features as c_int,
+                        stream,
+                    )
+                },
+                "tc_dequant_q4_to_bf16",
+            )?;
+            return self.gemm_bf16_raw_dev(
+                d_x_bf16,
+                d_w.ptr as *const c_void,
+                d_out_f32,
+                m,
+                mat.in_features,
+                mat.out_features,
+            );
+        }
+        check_hip(
+            unsafe {
+                tc_q4_gemm_bf16_in_f32_out(
+                    d_x_bf16.cast::<u16>(),
+                    mat.qdata_buf.ptr.cast::<u8>(),
+                    mat.scales_buf.ptr.cast::<u16>(),
+                    d_out_f32.cast::<f32>(),
+                    m as c_int,
+                    mat.out_features as c_int,
+                    mat.in_features as c_int,
+                    stream,
+                )
+            },
+            "tc_q4_gemm_bf16_in_f32_out",
+        )
+    }
+
+    fn linear_dev(
+        &self,
+        d_x_bf16: *const c_void,
+        w: &GpuLinearWeight,
+        d_out_f32: *mut c_void,
+        m: usize,
+        stream: HipStream,
+    ) -> Result<(), String> {
+        match w {
+            GpuLinearWeight::Bf16(mat) => self.gemm_bf16_dev(d_x_bf16, mat, d_out_f32, m),
+            GpuLinearWeight::Q4(mat) => self.linear_q4_dev(d_x_bf16, mat, d_out_f32, m, stream),
+        }
+    }
+
+    pub fn linear_q4(&self, x: &Tensor2D, w: &GpuQ4Matrix) -> Result<Tensor2D, String> {
+        if x.cols != w.in_features {
+            return Err(format!(
+                "linear_q4 shape mismatch: x=[{}x{}], w=[{}x{}]",
+                x.rows, x.cols, w.out_features, w.in_features
+            ));
+        }
+        let (m, k, n) = (x.rows, x.cols, w.out_features);
+        if m == 0 || k == 0 || n == 0 {
+            return Ok(Tensor2D::zeros(m, n));
+        }
+        let x_bf16: Vec<u16> = x.data.iter().map(|&v| f32_to_bf16(v)).collect();
+        let in_bytes = std::mem::size_of_val(x_bf16.as_slice());
+        let out_bytes = m * n * std::mem::size_of::<f32>();
+
+        Self::ensure_scratch(&self.scratch_in, in_bytes)?;
+        Self::ensure_scratch(&self.scratch_out, out_bytes)?;
+        let in_guard = self.scratch_in.borrow();
+        let out_guard = self.scratch_out.borrow();
+        let d_x = in_guard.as_ref().unwrap();
+        let d_y = out_guard.as_ref().unwrap();
+        d_x.upload_u16_slice(&x_bf16)?;
+
+        self.linear_q4_dev(d_x.ptr as *const c_void, w, d_y.ptr, m, ptr::null_mut())?;
+        let mut out = vec![0.0f32; m * n];
+        d_y.copy_to_f32_slice(&mut out)?;
+        Tensor2D::new(m, n, out)
     }
 
     pub fn linear_bf16(&self, x: &Tensor2D, w: &GpuBf16Matrix) -> Result<Tensor2D, String> {
@@ -859,6 +1061,11 @@ impl GpuLayerKvCache {
     pub fn reset(&mut self) {
         self.seq_len = 0;
     }
+
+    /// O(1) logical truncation for multi-turn KV prefix reuse (zero VRAM copy).
+    pub fn truncate(&mut self, new_len: usize) {
+        self.seq_len = self.seq_len.min(new_len);
+    }
 }
 
 /// Reusable GPU-resident activation scratchpad shared across all 36 layers (zero per-token allocs).
@@ -936,11 +1143,11 @@ pub struct GpuTransformerBlock {
     pub norm1_gpu: DeviceBuf,
     pub norm2_gpu: DeviceBuf,
     /// Fused `[W_q; W_k; W_v]` of shape `[q_dim + 2 * kv_dim, hidden_size]`.
-    pub w_qkv: GpuBf16Matrix,
-    pub w_o: GpuBf16Matrix,
+    pub w_qkv: GpuLinearWeight,
+    pub w_o: GpuLinearWeight,
     /// Fused `[W_gate; W_up]` of shape `[2 * intermediate_size, hidden_size]`.
-    pub w_gate_up: GpuBf16Matrix,
-    pub w_down: GpuBf16Matrix,
+    pub w_gate_up: GpuLinearWeight,
+    pub w_down: GpuLinearWeight,
     pub q_experts: GatedExpertBank,
     pub o_experts: GatedExpertBank,
     pub mlp_experts: GatedExpertBank,
@@ -1019,9 +1226,9 @@ impl GpuTransformerBlock {
         stream: *mut c_void,
         use_dev_pos: bool,
     ) -> Result<(), String> {
-        let d = self.w_qkv.in_features;
+        let d = self.w_qkv.in_features();
         let q_dim = self.num_q_heads * self.head_dim;
-        let inter = self.w_down.in_features;
+        let inter = self.w_down.in_features();
 
         if self.head_dim > 256 {
             return Err(format!(
@@ -1063,11 +1270,12 @@ impl GpuTransformerBlock {
         )?;
 
         // 2. Single fused QKV GEMM -> Split + RoPE(Q,K) + KV Cache Append in ONE kernel!
-        gpu.gemm_bf16_dev(
+        gpu.linear_dev(
             ws.d_h_bf16.ptr as *const c_void,
             &self.w_qkv,
             ws.d_qkv.ptr,
             rows,
+            stream,
         )?;
         check_hip(
             unsafe {
@@ -1123,11 +1331,12 @@ impl GpuTransformerBlock {
         )?;
 
         // 4. Output projection (+ o_experts) + in-place residual add
-        gpu.gemm_bf16_dev(
+        gpu.linear_dev(
             ws.d_attn_bf16.ptr as *const c_void,
             &self.w_o,
             ws.d_o.ptr,
             rows,
+            stream,
         )?;
         if !use_dev_pos {
             apply_gpu_expert_delta(
@@ -1166,11 +1375,12 @@ impl GpuTransformerBlock {
             },
             "tc_rms_norm_f32_to_bf16(norm2)",
         )?;
-        gpu.gemm_bf16_dev(
+        gpu.linear_dev(
             ws.d_h_bf16.ptr as *const c_void,
             &self.w_gate_up,
             ws.d_gate_up.ptr,
             rows,
+            stream,
         )?;
         check_hip(
             unsafe {
@@ -1184,11 +1394,12 @@ impl GpuTransformerBlock {
             },
             "tc_swiglu_fused_bf16",
         )?;
-        gpu.gemm_bf16_dev(
+        gpu.linear_dev(
             ws.d_swiglu_bf16.ptr as *const c_void,
             &self.w_down,
             ws.d_mlp.ptr,
             rows,
+            stream,
         )?;
         if !use_dev_pos {
             apply_gpu_expert_delta(
@@ -1230,7 +1441,7 @@ pub struct GpuResidentModel {
     pub blocks: Vec<GpuTransformerBlock>,
     pub final_norm_gpu: DeviceBuf,
     pub embed_tokens_bf16_host: Vec<u16>,
-    pub lm_head_gpu: GpuBf16Matrix,
+    pub lm_head_gpu: GpuLinearWeight,
 }
 
 impl GpuResidentModel {
@@ -1241,6 +1452,53 @@ impl GpuResidentModel {
 
     pub fn has_any_nonzero_experts(&self) -> bool {
         self.blocks.iter().any(|b| b.has_nonzero_experts())
+    }
+
+    /// Number of expert slots currently installed on the top-half transformer layers.
+    pub fn top_half_expert_slots(&self) -> usize {
+        let split = self.blocks.len() / 2;
+        self.blocks
+            .get(split)
+            .map_or(0, |b| b.q_experts.experts.len())
+    }
+
+    /// Atomically spawns a zero-initialized expert slot across all top-half layers (`layers >= N/2`).
+    /// Preserves exact zero output delta and zero KV cache invalidation (v10 Architectural Invariant).
+    pub fn spawn_zero_init_expert_slot_top_half(
+        &mut self,
+        label: &str,
+        max_hot_slots: usize,
+    ) -> Result<usize, String> {
+        let split = self.blocks.len() / 2;
+        for block in self.blocks.iter().skip(split) {
+            if block.q_experts.experts.len() >= max_hot_slots
+                || block.o_experts.experts.len() >= max_hot_slots
+                || block.mlp_experts.experts.len() >= max_hot_slots
+            {
+                return Err(format!(
+                    "GPU top-half expert slot ceiling reached ({max_hot_slots}) at layer {}.",
+                    block.layer_idx
+                ));
+            }
+        }
+        for block in self.blocks.iter_mut().skip(split) {
+            let base = (block.layer_idx as u64 + 1) * 1009;
+            block.q_experts.spawn_zero_init(label.to_string(), base + 1);
+            block.o_experts.spawn_zero_init(label.to_string(), base + 2);
+            block.mlp_experts.spawn_zero_init(label.to_string(), base + 3);
+        }
+        Ok(self.top_half_expert_slots())
+    }
+
+    /// Trims top-half GPU expert banks back to `target_slots` on daemon `ROLLBACK`.
+    pub fn trim_top_half_expert_slots(&mut self, target_slots: usize) -> usize {
+        let split = self.blocks.len() / 2;
+        for block in self.blocks.iter_mut().skip(split) {
+            block.q_experts.truncate_slots(target_slots);
+            block.o_experts.truncate_slots(target_slots);
+            block.mlp_experts.truncate_slots(target_slots);
+        }
+        self.top_half_expert_slots()
     }
 
     pub fn new_gpu_kv_caches(&self, max_seq: usize) -> Result<Vec<GpuLayerKvCache>, String> {
@@ -1311,11 +1569,12 @@ impl GpuResidentModel {
             },
             "tc_rms_norm_f32_to_bf16(final)",
         )?;
-        gpu.gemm_bf16_dev(
+        gpu.linear_dev(
             ws.d_last_h_bf16.ptr as *const c_void,
             &self.lm_head_gpu,
             ws.d_logits.ptr,
             1,
+            ptr::null_mut(),
         )
     }
 
@@ -1367,11 +1626,12 @@ impl GpuResidentModel {
                 },
                 "tc_rms_norm_f32_to_bf16(graph_final)",
             )?;
-            gpu.gemm_bf16_dev(
+            gpu.linear_dev(
                 ws.d_last_h_bf16.ptr as *const c_void,
                 &self.lm_head_gpu,
                 ws.d_logits.ptr,
                 1,
+                stream,
             )?;
             check_hip(
                 unsafe {

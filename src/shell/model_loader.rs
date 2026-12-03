@@ -282,6 +282,14 @@ pub fn load_thinking_core_f32(
 }
 
 /// Streams a BF16 HuggingFace safetensors model directly into AMD RX 9060 XT VRAM (~6.15 GB for SmolLM3-3B).
+/// Weight quantization mode for GPU-resident ROCm loading.
+#[cfg(feature = "rocm")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GpuQuantMode {
+    Bf16,
+    Q4,
+}
+
 #[cfg(feature = "rocm")]
 pub fn load_gpu_resident_bf16(
     dir: &Path,
@@ -289,68 +297,305 @@ pub fn load_gpu_resident_bf16(
     initial_slots: usize,
     max_layers: Option<usize>,
 ) -> Result<crate::backend_rocm::GpuResidentModel, String> {
-    use crate::backend_rocm::{DeviceBuf, GpuBf16Matrix, GpuResidentModel, GpuTransformerBlock};
-    use crate::model::loader::{decode_tensor_bf16_raw, SafetensorsDType};
+    load_gpu_resident(dir, expert_rank, initial_slots, max_layers, GpuQuantMode::Bf16)
+}
 
-    let mut cfg = load_config_from_dir(dir)?;
-    if let Some(limit) = max_layers {
-        cfg.num_hidden_layers = cfg.num_hidden_layers.min(limit);
+#[cfg(feature = "rocm")]
+fn quantize_bf16_parallel(
+    raw: &[u8],
+    rows: usize,
+    cols: usize,
+) -> Result<crate::model::quant::Q4Matrix, String> {
+    use crate::model::quant::Q4Matrix;
+
+    let n_threads = std::thread::available_parallelism()
+        .map_or(4, |n| n.get())
+        .clamp(1, 16);
+    if rows < 256 || n_threads <= 1 {
+        return Q4Matrix::quantize_bf16_bytes(raw, rows, cols);
     }
-    let index = ShardIndex::open(dir)?;
-
-    let load_bf16_raw = |name: &str| -> Result<(Vec<u8>, usize, usize), String> {
-        let (info, raw) = index.read_tensor_raw(name)?;
-        if info.dtype != SafetensorsDType::BF16 || info.shape.len() != 2 {
-            return Err(format!(
-                "Expected 2D BF16 tensor for '{name}', got {:?} shape {:?}.",
-                info.dtype, info.shape
-            ));
+    let row_bytes = cols * 2;
+    if raw.len() != rows * row_bytes {
+        return Q4Matrix::quantize_bf16_bytes(raw, rows, cols);
+    }
+    let rows_per_chunk = rows.div_ceil(n_threads);
+    let mut results: Vec<Result<Q4Matrix, String>> = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(n_threads);
+        let mut start_row = 0usize;
+        while start_row < rows {
+            let chunk_rows = (rows - start_row).min(rows_per_chunk);
+            let slice = &raw[start_row * row_bytes..(start_row + chunk_rows) * row_bytes];
+            handles.push(s.spawn(move || Q4Matrix::quantize_bf16_bytes(slice, chunk_rows, cols)));
+            start_row += chunk_rows;
         }
-        Ok((raw, info.shape[0], info.shape[1]))
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join()
+                    .map_err(|_| "Q4 parallel quantizer thread panicked.".to_string())?
+            })
+            .collect()
+    });
+    let mut parts = Vec::with_capacity(results.len());
+    for res in results.drain(..) {
+        parts.push(res?);
+    }
+    let refs: Vec<&Q4Matrix> = parts.iter().collect();
+    Q4Matrix::concat_rows(&refs)
+}
+
+#[cfg(feature = "rocm")]
+static Q4_CACHE_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Computes a deterministic fingerprint over all `.safetensors` shards in `dir`
+/// (sorted filename + byte length + mtime nanos) so updated weights automatically
+/// invalidate `.thinking-core-q4-v2.tc` even when model geometry is unchanged.
+#[cfg(feature = "rocm")]
+fn compute_safetensors_fingerprint(dir: &Path) -> u64 {
+    let mut entries: Vec<(String, u64, u128)> = Vec::new();
+    if let Ok(rd) = fs::read_dir(dir) {
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) == Some("safetensors") {
+                if let Ok(meta) = entry.metadata() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    let mtime = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map_or(0, |d| d.as_nanos());
+                    entries.push((name, meta.len(), mtime));
+                }
+            }
+        }
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut d = crate::model::quant::Q4CacheDigest::new();
+    for (name, len, mtime) in entries {
+        d.update(name.as_bytes());
+        d.update(&len.to_le_bytes());
+        d.update(&mtime.to_le_bytes());
+    }
+    d.finish()
+}
+
+#[cfg(feature = "rocm")]
+fn q4_cache_header_for(dir: &Path, cfg: &ModelConfig) -> crate::model::quant::Q4CacheHeader {
+    crate::model::quant::Q4CacheHeader {
+        layers: cfg.num_hidden_layers as u32,
+        hidden_size: cfg.hidden_size as u32,
+        num_q_heads: cfg.num_attention_heads as u32,
+        num_kv_heads: cfg.num_key_value_heads as u32,
+        head_dim: cfg.head_dim as u32,
+        intermediate_size: cfg.intermediate_size as u32,
+        vocab_size: cfg.vocab_size as u32,
+        source_fingerprint: compute_safetensors_fingerprint(dir),
+    }
+}
+
+#[cfg(feature = "rocm")]
+struct Q4CacheWriter {
+    writer: Option<std::io::BufWriter<File>>,
+    digest: crate::model::quant::Q4CacheDigest,
+    tmp_path: PathBuf,
+    final_path: PathBuf,
+    committed: bool,
+    failed: bool,
+}
+
+#[cfg(feature = "rocm")]
+impl Q4CacheWriter {
+    fn create(dir: &Path, hdr: &crate::model::quant::Q4CacheHeader) -> Option<Self> {
+        use std::io::Write;
+        let final_path = dir.join(crate::model::quant::Q4_CACHE_FILENAME);
+        let seq = Q4_CACHE_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp_name = format!(
+            "{}.tmp.{}.{}",
+            crate::model::quant::Q4_CACHE_FILENAME,
+            std::process::id(),
+            seq
+        );
+        let tmp_path = dir.join(tmp_name);
+        let file = File::create(&tmp_path).ok()?;
+        let mut writer = std::io::BufWriter::with_capacity(4 * 1024 * 1024, file);
+        let hdr_bytes = hdr.to_bytes();
+        if writer.write_all(&hdr_bytes).is_err() {
+            let _ = fs::remove_file(&tmp_path);
+            return None;
+        }
+        let mut digest = crate::model::quant::Q4CacheDigest::new();
+        digest.update(&hdr_bytes);
+        Some(Self {
+            writer: Some(writer),
+            digest,
+            tmp_path,
+            final_path,
+            committed: false,
+            failed: false,
+        })
+    }
+
+    fn write_bytes(&mut self, bytes: &[u8]) {
+        use std::io::Write;
+        if self.failed {
+            return;
+        }
+        self.digest.update(bytes);
+        if let Some(w) = self.writer.as_mut() {
+            if w.write_all(bytes).is_err() {
+                self.failed = true;
+            }
+        }
+    }
+
+    fn write_u16_slice(&mut self, data: &[u16]) {
+        let mut buf = Vec::with_capacity(data.len() * 2);
+        for &v in data {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        self.write_bytes(&buf);
+    }
+
+    fn write_f32_slice(&mut self, data: &[f32]) {
+        let mut buf = Vec::with_capacity(data.len() * 4);
+        for &v in data {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        self.write_bytes(&buf);
+    }
+
+    fn write_q4(&mut self, q: &crate::model::quant::Q4Matrix) {
+        self.write_bytes(&q.qdata);
+        self.write_u16_slice(&q.scales_bf16);
+    }
+
+    fn finish(mut self) {
+        use std::io::Write;
+        if self.failed {
+            return;
+        }
+        let Some(mut w) = self.writer.take() else {
+            return;
+        };
+        let tag = self.digest.finish().to_le_bytes();
+        if w.write_all(&tag).is_err() || w.flush().is_err() {
+            return;
+        }
+        if let Ok(file) = w.into_inner() {
+            if file.sync_all().is_ok() {
+                drop(file);
+                if fs::rename(&self.tmp_path, &self.final_path).is_ok() {
+                    self.committed = true;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "rocm")]
+impl Drop for Q4CacheWriter {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = fs::remove_file(&self.tmp_path);
+        }
+    }
+}
+
+#[cfg(feature = "rocm")]
+fn try_load_gpu_q4_from_cache(
+    dir: &Path,
+    cfg: &ModelConfig,
+    expected_hdr: &crate::model::quant::Q4CacheHeader,
+    expert_rank: usize,
+    initial_slots: usize,
+) -> Result<crate::backend_rocm::GpuResidentModel, String> {
+    use crate::backend_rocm::{
+        DeviceBuf, GpuQ4Matrix, GpuResidentModel, GpuTransformerBlock,
     };
-    let load_bf16_mat = |name: &str| -> Result<GpuBf16Matrix, String> {
-        let (raw, rows, cols) = load_bf16_raw(name)?;
-        GpuBf16Matrix::from_bf16_bytes(&raw, rows, cols)
+    use crate::model::quant::{
+        Q4CacheDigest, Q4CacheHeader, Q4Matrix, Q4_CACHE_FILENAME, Q4_CACHE_HEADER_BYTES,
+        Q4_GROUP_SIZE,
     };
 
-    let (emb_info, emb_raw) = index.read_tensor_raw("model.embed_tokens.weight")?;
-    if emb_info.dtype != SafetensorsDType::BF16 || emb_info.shape.len() != 2 {
-        return Err(format!(
-            "Expected 2D BF16 embed_tokens, got {:?} shape {:?}.",
-            emb_info.dtype, emb_info.shape
-        ));
+    let cache_path = dir.join(Q4_CACHE_FILENAME);
+    let file = File::open(&cache_path).map_err(|e| format!("open Q4 cache: {e}"))?;
+    let mut reader = std::io::BufReader::with_capacity(4 * 1024 * 1024, file);
+    let mut digest = Q4CacheDigest::new();
+
+    let mut hdr_bytes = [0u8; Q4_CACHE_HEADER_BYTES];
+    reader
+        .read_exact(&mut hdr_bytes)
+        .map_err(|e| format!("read Q4 cache header: {e}"))?;
+    let hdr = Q4CacheHeader::from_bytes(&hdr_bytes)?;
+    if hdr != *expected_hdr {
+        return Err("Q4 cache header mismatch.".to_string());
     }
-    let embed_tokens_bf16_host = decode_tensor_bf16_raw(&emb_raw, &emb_info)?;
-    let lm_head_gpu = if cfg.tie_word_embeddings {
-        GpuBf16Matrix::from_bf16_bytes(&emb_raw, emb_info.shape[0], emb_info.shape[1])?
-    } else {
-        load_bf16_mat("lm_head.weight")?
+    digest.update(&hdr_bytes);
+
+    let read_exact_hashed =
+        |r: &mut std::io::BufReader<File>, d: &mut Q4CacheDigest, len: usize| -> Result<Vec<u8>, String> {
+            let mut buf = vec![0u8; len];
+            r.read_exact(&mut buf)
+                .map_err(|e| format!("Q4 cache truncated: {e}"))?;
+            d.update(&buf);
+            Ok(buf)
+        };
+    let read_u16_vec =
+        |r: &mut std::io::BufReader<File>, d: &mut Q4CacheDigest, count: usize| -> Result<Vec<u16>, String> {
+            let raw = read_exact_hashed(r, d, count * 2)?;
+            Ok(raw
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_le_bytes(*c))
+                .collect())
+        };
+    let read_f32_vec =
+        |r: &mut std::io::BufReader<File>, d: &mut Q4CacheDigest, count: usize| -> Result<Vec<f32>, String> {
+            let raw = read_exact_hashed(r, d, count * 4)?;
+            Ok(raw
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c))
+                .collect())
+        };
+    let read_gpu_q4 = |r: &mut std::io::BufReader<File>,
+                       d: &mut Q4CacheDigest,
+                       out_f: usize,
+                       in_f: usize|
+     -> Result<GpuQ4Matrix, String> {
+        let qdata = read_exact_hashed(r, d, out_f * (in_f / 2))?;
+        let scales_bf16 = read_u16_vec(r, d, out_f * (in_f / Q4_GROUP_SIZE))?;
+        let q = Q4Matrix {
+            out_features: out_f,
+            in_features: in_f,
+            qdata,
+            scales_bf16,
+        };
+        GpuQ4Matrix::from_q4_matrix(&q)
     };
-    // Free ~525 MB raw embedding buffer immediately before streaming the 36 transformer blocks.
-    drop(emb_raw);
-    let final_norm_gpu = DeviceBuf::from_f32_slice(&index.read_tensor_1d_f32("model.norm.weight")?)?;
 
     let d = cfg.hidden_size;
     let q_dim = cfg.num_attention_heads * cfg.head_dim;
+    let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+    let inter = cfg.intermediate_size;
+
+    let embed_tokens_bf16_host = read_u16_vec(&mut reader, &mut digest, cfg.vocab_size * d)?;
+    let lm_head_gpu = read_gpu_q4(&mut reader, &mut digest, cfg.vocab_size, d)?.into();
+    let final_norm = read_f32_vec(&mut reader, &mut digest, d)?;
+    let final_norm_gpu = DeviceBuf::from_f32_slice(&final_norm)?;
+
     let mut blocks = Vec::with_capacity(cfg.num_hidden_layers);
-
     for layer_idx in 0..cfg.num_hidden_layers {
-        let p = format!("model.layers.{layer_idx}");
-        let norm1_gpu =
-            DeviceBuf::from_f32_slice(&index.read_tensor_1d_f32(&format!("{p}.input_layernorm.weight"))?)?;
-        let norm2_gpu = DeviceBuf::from_f32_slice(
-            &index.read_tensor_1d_f32(&format!("{p}.post_attention_layernorm.weight"))?,
-        )?;
-        let (rq, oq, _) = load_bf16_raw(&format!("{p}.self_attn.q_proj.weight"))?;
-        let (rk, ok, _) = load_bf16_raw(&format!("{p}.self_attn.k_proj.weight"))?;
-        let (rv, ov, _) = load_bf16_raw(&format!("{p}.self_attn.v_proj.weight"))?;
-        let w_qkv = GpuBf16Matrix::from_concat_bf16_bytes(&[(&rq, oq), (&rk, ok), (&rv, ov)], d)?;
-        drop((rq, rk, rv));
-
-        let (rg, og, _) = load_bf16_raw(&format!("{p}.mlp.gate_proj.weight"))?;
-        let (ru, ou, _) = load_bf16_raw(&format!("{p}.mlp.up_proj.weight"))?;
-        let w_gate_up = GpuBf16Matrix::from_concat_bf16_bytes(&[(&rg, og), (&ru, ou)], d)?;
-        drop((rg, ru));
+        let norm1 = read_f32_vec(&mut reader, &mut digest, d)?;
+        let norm2 = read_f32_vec(&mut reader, &mut digest, d)?;
+        let norm1_gpu = DeviceBuf::from_f32_slice(&norm1)?;
+        let norm2_gpu = DeviceBuf::from_f32_slice(&norm2)?;
+        let w_qkv = read_gpu_q4(&mut reader, &mut digest, q_dim + 2 * kv_dim, d)?.into();
+        let w_gate_up = read_gpu_q4(&mut reader, &mut digest, 2 * inter, d)?.into();
+        let w_o = read_gpu_q4(&mut reader, &mut digest, d, q_dim)?.into();
+        let w_down = read_gpu_q4(&mut reader, &mut digest, d, inter)?.into();
 
         blocks.push(GpuTransformerBlock {
             layer_idx,
@@ -363,13 +608,196 @@ pub fn load_gpu_resident_bf16(
             norm1_gpu,
             norm2_gpu,
             w_qkv,
-            w_o: load_bf16_mat(&format!("{p}.self_attn.o_proj.weight"))?,
+            w_o,
             w_gate_up,
-            w_down: load_bf16_mat(&format!("{p}.mlp.down_proj.weight"))?,
+            w_down,
             q_experts: GatedExpertBank::new(d, q_dim, expert_rank, 2, initial_slots),
             o_experts: GatedExpertBank::new(q_dim, d, expert_rank, 2, initial_slots),
             mlp_experts: GatedExpertBank::new(d, d, expert_rank, 2, initial_slots),
         });
+    }
+
+    let mut tag_bytes = [0u8; 8];
+    reader
+        .read_exact(&mut tag_bytes)
+        .map_err(|e| format!("Q4 cache missing checksum: {e}"))?;
+    let expected_tag = u64::from_le_bytes(tag_bytes);
+    if digest.finish() != expected_tag {
+        return Err("Q4 cache checksum mismatch (corrupt file).".to_string());
+    }
+
+    Ok(GpuResidentModel {
+        config: cfg.clone(),
+        blocks,
+        final_norm_gpu,
+        embed_tokens_bf16_host,
+        lm_head_gpu,
+    })
+}
+
+#[cfg(feature = "rocm")]
+pub fn load_gpu_resident(
+    dir: &Path,
+    expert_rank: usize,
+    initial_slots: usize,
+    max_layers: Option<usize>,
+    quant: GpuQuantMode,
+) -> Result<crate::backend_rocm::GpuResidentModel, String> {
+    use crate::backend_rocm::{
+        DeviceBuf, GpuBf16Matrix, GpuLinearWeight, GpuQ4Matrix, GpuResidentModel,
+        GpuTransformerBlock,
+    };
+    use crate::model::loader::{decode_tensor_bf16_raw, SafetensorsDType};
+    use crate::model::quant::Q4Matrix;
+
+    let mut cfg = load_config_from_dir(dir)?;
+    if let Some(limit) = max_layers {
+        cfg.num_hidden_layers = cfg.num_hidden_layers.min(limit);
+    }
+
+    let expected_hdr = q4_cache_header_for(dir, &cfg);
+    if quant == GpuQuantMode::Q4 && max_layers.is_none() {
+        if let Ok(cached) =
+            try_load_gpu_q4_from_cache(dir, &cfg, &expected_hdr, expert_rank, initial_slots)
+        {
+            return Ok(cached);
+        }
+    }
+
+    let mut cache_writer = if quant == GpuQuantMode::Q4 && max_layers.is_none() {
+        Q4CacheWriter::create(dir, &expected_hdr)
+    } else {
+        None
+    };
+
+    let index = ShardIndex::open(dir)?;
+
+    let load_bf16_raw = |name: &str| -> Result<(Vec<u8>, usize, usize), String> {
+        let (info, raw) = index.read_tensor_raw(name)?;
+        if info.dtype != SafetensorsDType::BF16 || info.shape.len() != 2 {
+            return Err(format!(
+                "Expected 2D BF16 tensor for '{name}', got {:?} shape {:?}.",
+                info.dtype, info.shape
+            ));
+        }
+        Ok((raw, info.shape[0], info.shape[1]))
+    };
+    let upload_weight = |raw: &[u8],
+                         rows: usize,
+                         cols: usize,
+                         cw: &mut Option<Q4CacheWriter>|
+     -> Result<GpuLinearWeight, String> {
+        match quant {
+            GpuQuantMode::Bf16 => Ok(GpuBf16Matrix::from_bf16_bytes(raw, rows, cols)?.into()),
+            GpuQuantMode::Q4 => {
+                let q = quantize_bf16_parallel(raw, rows, cols)?;
+                if let Some(w) = cw.as_mut() {
+                    w.write_q4(&q);
+                }
+                Ok(GpuQ4Matrix::from_q4_matrix(&q)?.into())
+            }
+        }
+    };
+    let upload_concat = |parts: &[(&[u8], usize)],
+                         cols: usize,
+                         cw: &mut Option<Q4CacheWriter>|
+     -> Result<GpuLinearWeight, String> {
+        match quant {
+            GpuQuantMode::Bf16 => Ok(GpuBf16Matrix::from_concat_bf16_bytes(parts, cols)?.into()),
+            GpuQuantMode::Q4 => {
+                let mut q_parts = Vec::with_capacity(parts.len());
+                for &(raw, rows) in parts {
+                    q_parts.push(quantize_bf16_parallel(raw, rows, cols)?);
+                }
+                let refs: Vec<&Q4Matrix> = q_parts.iter().collect();
+                let fused = Q4Matrix::concat_rows(&refs)?;
+                if let Some(w) = cw.as_mut() {
+                    w.write_q4(&fused);
+                }
+                Ok(GpuQ4Matrix::from_q4_matrix(&fused)?.into())
+            }
+        }
+    };
+    let load_weight = |name: &str, cw: &mut Option<Q4CacheWriter>| -> Result<GpuLinearWeight, String> {
+        let (raw, rows, cols) = load_bf16_raw(name)?;
+        upload_weight(&raw, rows, cols, cw)
+    };
+
+    let (emb_info, emb_raw) = index.read_tensor_raw("model.embed_tokens.weight")?;
+    if emb_info.dtype != SafetensorsDType::BF16 || emb_info.shape.len() != 2 {
+        return Err(format!(
+            "Expected 2D BF16 embed_tokens, got {:?} shape {:?}.",
+            emb_info.dtype, emb_info.shape
+        ));
+    }
+    let embed_tokens_bf16_host = decode_tensor_bf16_raw(&emb_raw, &emb_info)?;
+    if let Some(w) = cache_writer.as_mut() {
+        w.write_u16_slice(&embed_tokens_bf16_host);
+    }
+    let lm_head_gpu = if cfg.tie_word_embeddings {
+        upload_weight(&emb_raw, emb_info.shape[0], emb_info.shape[1], &mut cache_writer)?
+    } else {
+        load_weight("lm_head.weight", &mut cache_writer)?
+    };
+    // Free ~525 MB raw embedding buffer immediately before streaming the 36 transformer blocks.
+    drop(emb_raw);
+    let final_norm = index.read_tensor_1d_f32("model.norm.weight")?;
+    if let Some(w) = cache_writer.as_mut() {
+        w.write_f32_slice(&final_norm);
+    }
+    let final_norm_gpu = DeviceBuf::from_f32_slice(&final_norm)?;
+
+    let d = cfg.hidden_size;
+    let q_dim = cfg.num_attention_heads * cfg.head_dim;
+    let mut blocks = Vec::with_capacity(cfg.num_hidden_layers);
+
+    for layer_idx in 0..cfg.num_hidden_layers {
+        let p = format!("model.layers.{layer_idx}");
+        let norm1 = index.read_tensor_1d_f32(&format!("{p}.input_layernorm.weight"))?;
+        let norm2 = index.read_tensor_1d_f32(&format!("{p}.post_attention_layernorm.weight"))?;
+        if let Some(w) = cache_writer.as_mut() {
+            w.write_f32_slice(&norm1);
+            w.write_f32_slice(&norm2);
+        }
+        let norm1_gpu = DeviceBuf::from_f32_slice(&norm1)?;
+        let norm2_gpu = DeviceBuf::from_f32_slice(&norm2)?;
+
+        let (rq, oq, _) = load_bf16_raw(&format!("{p}.self_attn.q_proj.weight"))?;
+        let (rk, ok, _) = load_bf16_raw(&format!("{p}.self_attn.k_proj.weight"))?;
+        let (rv, ov, _) = load_bf16_raw(&format!("{p}.self_attn.v_proj.weight"))?;
+        let w_qkv = upload_concat(&[(&rq, oq), (&rk, ok), (&rv, ov)], d, &mut cache_writer)?;
+        drop((rq, rk, rv));
+
+        let (rg, og, _) = load_bf16_raw(&format!("{p}.mlp.gate_proj.weight"))?;
+        let (ru, ou, _) = load_bf16_raw(&format!("{p}.mlp.up_proj.weight"))?;
+        let w_gate_up = upload_concat(&[(&rg, og), (&ru, ou)], d, &mut cache_writer)?;
+        drop((rg, ru));
+
+        let w_o = load_weight(&format!("{p}.self_attn.o_proj.weight"), &mut cache_writer)?;
+        let w_down = load_weight(&format!("{p}.mlp.down_proj.weight"), &mut cache_writer)?;
+
+        blocks.push(GpuTransformerBlock {
+            layer_idx,
+            num_q_heads: cfg.num_attention_heads,
+            num_kv_heads: cfg.num_key_value_heads,
+            head_dim: cfg.head_dim,
+            rope_theta: cfg.rope_theta,
+            rms_norm_eps: cfg.rms_norm_eps,
+            use_rope: cfg.uses_rope(layer_idx),
+            norm1_gpu,
+            norm2_gpu,
+            w_qkv,
+            w_o,
+            w_gate_up,
+            w_down,
+            q_experts: GatedExpertBank::new(d, q_dim, expert_rank, 2, initial_slots),
+            o_experts: GatedExpertBank::new(q_dim, d, expert_rank, 2, initial_slots),
+            mlp_experts: GatedExpertBank::new(d, d, expert_rank, 2, initial_slots),
+        });
+    }
+
+    if let Some(w) = cache_writer {
+        w.finish();
     }
 
     Ok(GpuResidentModel {
