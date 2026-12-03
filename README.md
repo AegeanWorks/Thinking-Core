@@ -27,6 +27,7 @@ thinking-core/
 ├── .gitattributes            <- LF line endings on every platform
 ├── .gitignore                <- transient AIKit state, target/, and local weights excluded
 ├── Cargo.toml                <- Single fast-compiling Rust crate (`--features rocm` optional)
+├── Cargo.lock                <- Reproducible dependency lockfile
 ├── LICENSE                   <- Aegean License 1.1 (AL-1.1): free personal use
 ├── COMMERCIAL.md             <- Commercial licensing terms
 ├── LICENSES/                 <- REUSE license texts
