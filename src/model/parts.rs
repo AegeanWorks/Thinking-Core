@@ -87,6 +87,7 @@ pub struct TransformerBlock {
     pub num_q_heads: usize,
     pub num_kv_heads: usize,
     pub head_dim: usize,
+    pub rope_theta: f32,
     pub use_rope: bool,
     pub norm1: Vec<f32>,
     pub norm2: Vec<f32>,
@@ -121,6 +122,7 @@ impl TransformerBlock {
             num_q_heads: cfg.num_attention_heads,
             num_kv_heads: cfg.num_key_value_heads,
             head_dim: cfg.head_dim,
+            rope_theta: cfg.rope_theta,
             use_rope: cfg.uses_rope(layer_idx),
             norm1: vec![1.0; d],
             norm2: vec![1.0; d],
@@ -164,8 +166,8 @@ impl TransformerBlock {
 
         let (q, k_new) = if self.use_rope {
             (
-                apply_rope_heads(&q_raw, self.head_dim, start_pos, 10_000.0),
-                apply_rope_heads(&k_raw, self.head_dim, start_pos, 10_000.0),
+                apply_rope_heads(&q_raw, self.head_dim, start_pos, self.rope_theta),
+                apply_rope_heads(&k_raw, self.head_dim, start_pos, self.rope_theta),
             )
         } else {
             (q_raw, k_raw)
@@ -262,9 +264,9 @@ impl ThinkingCoreModel {
         Ok(cur)
     }
 
-    /// Runs top layers `split_layer..N` + LM head (used for fast micro-waves and
-    /// ~40-70ms cached-layer-17 Tier 1 KL anchor checks).
-    pub fn forward_top_half<B: TensorBackend>(
+    /// Runs top layers `split_layer..N` and returns final RMS-normed hidden states
+    /// `[seq_len, hidden_size]` before any modality-specific output head.
+    pub fn forward_top_half_hidden<B: TensorBackend>(
         &mut self,
         backend: &B,
         mid_hidden: &Tensor2D,
@@ -274,19 +276,41 @@ impl ThinkingCoreModel {
         for block in self.blocks.iter_mut().skip(self.split_layer) {
             cur = block.forward(backend, &cur, start_pos)?;
         }
-        let normed = backend.rms_norm(&cur, &self.final_norm, 1e-6)?;
-        backend.matmul(&normed, &self.lm_head)
+        backend.rms_norm(&cur, &self.final_norm, 1e-6)
     }
 
-    /// Full forward pass equivalent to `forward_top_half(forward_bottom_half(x))`.
-    pub fn forward<B: TensorBackend>(
+    /// Full modality-agnostic trunk pass returning final normed `[seq_len, hidden_size]`.
+    pub fn forward_hidden<B: TensorBackend>(
         &mut self,
         backend: &B,
         hidden: &Tensor2D,
         start_pos: usize,
     ) -> Result<Tensor2D, String> {
         let mid = self.forward_bottom_half(backend, hidden, start_pos)?;
-        self.forward_top_half(backend, &mid, start_pos)
+        self.forward_top_half_hidden(backend, &mid, start_pos)
+    }
+
+    /// Runs top layers `split_layer..N` + text LM head (used for fast micro-waves and
+    /// ~40-70ms cached-layer-17 Tier 1 KL anchor checks).
+    pub fn forward_top_half<B: TensorBackend>(
+        &mut self,
+        backend: &B,
+        mid_hidden: &Tensor2D,
+        start_pos: usize,
+    ) -> Result<Tensor2D, String> {
+        let normed = self.forward_top_half_hidden(backend, mid_hidden, start_pos)?;
+        backend.matmul(&normed, &self.lm_head)
+    }
+
+    /// Full text forward pass equivalent to `forward_hidden` + `lm_head`.
+    pub fn forward<B: TensorBackend>(
+        &mut self,
+        backend: &B,
+        hidden: &Tensor2D,
+        start_pos: usize,
+    ) -> Result<Tensor2D, String> {
+        let normed = self.forward_hidden(backend, hidden, start_pos)?;
+        backend.matmul(&normed, &self.lm_head)
     }
 
     /// Spawns a zero-initialized expert slot across all top-half blocks (or all blocks).

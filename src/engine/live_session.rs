@@ -7,7 +7,7 @@
 
 use crate::backend::TensorBackend;
 use crate::data::replay_buffer::PrioritizedReplayBuffer;
-use crate::engine::arbiter::{GpuArbiter, GpuJob, JobPriority};
+use crate::engine::arbiter::{ArbiterState, GpuArbiter, GpuJob, JobPriority};
 use crate::engine::snapshot::{OptimizerState, TopHalfSnapshot};
 use crate::engine::wave_chain::{ChainRollbackReport, VerificationTier, WaveChain};
 use crate::engine::wave_fsm::{transition, ShellEffect, WaveEvent, WaveState};
@@ -163,6 +163,56 @@ impl LiveCoreSession {
         self.chain.mark_head_verified(tier)
     }
 
+    /// Manually spawns a zero-initialized expert slot on top-half layers (`split_layer..N`),
+    /// enforcing GPU mutual exclusion, `max_hot_slots`, warmup freezing, and `WaveChain` commit.
+    pub fn grow_expert_slot(&mut self, label: &str) -> Result<usize, String> {
+        let trimmed = label.trim();
+        if trimmed.is_empty() {
+            return Err("Empty expert slot label.".to_string());
+        }
+        if self.arbiter.state() != &ArbiterState::Idle {
+            return Err("Cannot grow expert slot while GPU arbiter is busy.".to_string());
+        }
+        let cur_slots = self
+            .model
+            .blocks
+            .last()
+            .map(|b| b.mlp_experts.experts.len())
+            .unwrap_or(0);
+        if cur_slots >= self.guard.max_hot_slots {
+            return Err(format!(
+                "Cannot grow expert slot: max_hot_slots ({}) reached.",
+                self.guard.max_hot_slots
+            ));
+        }
+        let new_slot = self.model.spawn_expert_slot(trimmed, true);
+        for block in self.model.blocks.iter_mut().skip(self.model.split_layer) {
+            block.q_experts.freeze_existing_for_warmup(new_slot)?;
+            block.o_experts.freeze_existing_for_warmup(new_slot)?;
+            block.mlp_experts.freeze_existing_for_warmup(new_slot)?;
+        }
+        self.active_slot = new_slot;
+        let grown_snap = TopHalfSnapshot::capture(&self.model, &self.optimizer);
+        let ver = self.chain.commit_node(
+            grown_snap,
+            self.kv_epoch,
+            self.active_slot,
+            VerificationTier::Tier1Kl,
+            vec![format!("grow-{trimmed}")],
+        );
+        self.weight_version = ver;
+        Ok(new_slot)
+    }
+
+    /// Unfreezes all top-half experts after a newly spawned slot finishes warmup.
+    pub fn end_expert_warmup(&mut self) {
+        for block in self.model.blocks.iter_mut().skip(self.model.split_layer) {
+            block.q_experts.unfreeze_all();
+            block.o_experts.unfreeze_all();
+            block.mlp_experts.unfreeze_all();
+        }
+    }
+
     /// Rolls back the live model, router, active slot, and optimizer atomically to
     /// the last ancestor verified at `>= min_tier`, quarantining the failed branch
     /// AND removing its poisoned `source_task_ids` from `PrioritizedReplayBuffer`.
@@ -290,6 +340,11 @@ impl LiveCoreSession {
                     }
                     let label = format!("auto-slot-{cur_slots}");
                     let new_slot = self.model.spawn_expert_slot(&label, true);
+                    for block in self.model.blocks.iter_mut().skip(self.model.split_layer) {
+                        block.q_experts.freeze_existing_for_warmup(new_slot)?;
+                        block.o_experts.freeze_existing_for_warmup(new_slot)?;
+                        block.mlp_experts.freeze_existing_for_warmup(new_slot)?;
+                    }
                     self.active_slot = new_slot;
                     let (s_ver, _) = transition(self.wave_state, WaveEvent::ExpertSpawned)?;
                     let (s_cand, _) = transition(s_ver, WaveEvent::UpdateApplied { alpha: 1.0 })?;

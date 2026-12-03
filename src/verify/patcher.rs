@@ -53,9 +53,13 @@ pub fn parse_multi_file_patch(raw: &str) -> Result<MultiFilePatch, String> {
                 return Err(format!("Unterminated REPLACE block for '{file_path}'."));
             }
             i += 1; // skip >>>>>>> REPLACE
+            let search = search_lines.join("\n");
+            if search.is_empty() {
+                return Err(format!("Empty SEARCH block not allowed for '{file_path}'."));
+            }
             hunks.push(PatchHunk {
                 file_path,
-                search: search_lines.join("\n"),
+                search,
                 replace: replace_lines.join("\n"),
             });
             continue;

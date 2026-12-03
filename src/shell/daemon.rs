@@ -40,15 +40,19 @@ impl LocalDaemon {
     }
 
     /// Serves requests sequentially until `SHUTDOWN` is received (zero concurrent GPU races).
+    /// Per-connection I/O errors are isolated so a single bad client never kills the daemon.
     pub fn serve_until_shutdown(&self, session: &mut LiveCoreSession) -> Result<(), String> {
         for incoming in self.listener.incoming() {
             let stream = match incoming {
                 Ok(s) => s,
                 Err(e) => return Err(format!("Daemon accept error: {e}")),
             };
-            let should_stop = handle_connection(stream, session)?;
-            if should_stop {
-                break;
+            match handle_connection(stream, session) {
+                Ok(true) => break,
+                Ok(false) => {}
+                Err(_) => {
+                    // Isolate client disconnect/timeout; keep hot daemon alive.
+                }
             }
         }
         Ok(())
@@ -62,9 +66,12 @@ fn handle_connection(mut stream: TcpStream, session: &mut LiveCoreSession) -> Re
     let limited = stream.try_clone().map_err(|e| format!("Clone stream: {e}"))?.take(MAX_REQUEST_BYTES);
     let mut reader = BufReader::new(limited);
     let mut line = String::new();
-    reader
+    let bytes_read = reader
         .read_line(&mut line)
         .map_err(|e| format!("Daemon read error: {e}"))?;
+    if bytes_read == 0 {
+        return Ok(false);
+    }
 
     let cmd = line.trim();
     let (reply, shutdown) = match cmd {
@@ -93,12 +100,9 @@ fn handle_connection(mut stream: TcpStream, session: &mut LiveCoreSession) -> Re
         "SHUTDOWN" => ("OK shutting_down".to_string(), true),
         other if other.starts_with("GROW ") => {
             let label = other.trim_start_matches("GROW ").trim();
-            if label.is_empty() {
-                ("ERR empty slot label".to_string(), false)
-            } else {
-                let slot = session.model.spawn_expert_slot(label, true);
-                session.active_slot = slot;
-                (format!("OK spawned_slot={slot}"), false)
+            match session.grow_expert_slot(label) {
+                Ok(slot) => (format!("OK spawned_slot={slot}"), false),
+                Err(e) => (format!("ERR {e}"), false),
             }
         }
         other => (format!("ERR unknown_command '{other}'"), false),

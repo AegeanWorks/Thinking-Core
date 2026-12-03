@@ -64,7 +64,7 @@ fn reusable_sandbox_applies_patch_and_resets_tracked_and_untracked_files() {
     // Simulate a test run leaving an untracked artifact file behind.
     let artifact = tmp.0.join("tmp_out.log");
     fs::write(&artifact, "noise").unwrap();
-    sb.track_created_file("tmp_out.log");
+    sb.track_created_file("tmp_out.log").unwrap();
 
     // Reset must restore lib.rs AND remove tmp_out.log cleanly.
     sb.reset().unwrap();

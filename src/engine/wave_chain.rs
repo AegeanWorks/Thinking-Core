@@ -114,7 +114,10 @@ pub enum NodePayload {
 #[derive(Debug, Clone)]
 pub struct WaveNode {
     pub version: u64,
+    /// Immutable historical parent version at commit time (provenance).
     pub parent_version: Option<u64>,
+    /// Live rollback pointer spliced across evicted intermediate nodes.
+    pub rollback_parent: Option<u64>,
     pub parent_hash: u64,
     pub content_hash: u64,
     pub kv_epoch: u64,
@@ -225,6 +228,7 @@ impl WaveChain {
         let genesis = WaveNode {
             version: 0,
             parent_version: None,
+            rollback_parent: None,
             parent_hash: 0,
             content_hash,
             kv_epoch,
@@ -294,6 +298,7 @@ impl WaveChain {
         self.nodes.push(WaveNode {
             version,
             parent_version: Some(parent_version),
+            rollback_parent: Some(parent_version),
             parent_hash,
             content_hash,
             kv_epoch,
@@ -378,7 +383,7 @@ impl WaveChain {
             }
             quarantined_versions.push(v);
             poisoned_task_ids.extend(node.source_task_ids.iter().cloned());
-            cur = node.parent_version;
+            cur = node.rollback_parent;
         }
 
         let restored_version = target_version.ok_or_else(|| {
@@ -492,7 +497,19 @@ impl WaveChain {
 
             match victim_idx {
                 Some(idx) => {
-                    self.nodes.remove(idx);
+                    let evicted = self.nodes.remove(idx);
+                    // Splice any surviving child's rollback_parent across the evicted node
+                    // and preserve evicted source_task_ids so no poisoned tasks are lost.
+                    for node in &mut self.nodes {
+                        if node.rollback_parent == Some(evicted.version) {
+                            node.rollback_parent = evicted.rollback_parent;
+                            for tid in &evicted.source_task_ids {
+                                if !node.source_task_ids.contains(tid) {
+                                    node.source_task_ids.push(tid.clone());
+                                }
+                            }
+                        }
+                    }
                 }
                 None => {
                     // All retained nodes are pinned as delta ancestors of the current head:

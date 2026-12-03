@@ -1,7 +1,7 @@
 //! Frozen DTOs and configuration contracts for the pure-weight Thinking Core.
 
 /// Base transformer trunk configuration.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ModelConfig {
     pub id: String,
     pub num_hidden_layers: usize,
@@ -11,6 +11,7 @@ pub struct ModelConfig {
     pub hidden_size: usize,
     pub intermediate_size: usize,
     pub vocab_size: usize,
+    pub rope_theta: f32,
     pub no_rope_layer_interval: usize,
     pub max_context_tokens: usize,
     pub native_think_mode: bool,
@@ -28,6 +29,7 @@ impl ModelConfig {
             hidden_size: 2048,
             intermediate_size: 11008,
             vocab_size: 128256,
+            rope_theta: 5_000_000.0,
             no_rope_layer_interval: 4,
             max_context_tokens: 131072,
             native_think_mode: true,
@@ -45,6 +47,7 @@ impl ModelConfig {
             hidden_size: 2048,
             intermediate_size: 6144,
             vocab_size: 151936,
+            rope_theta: 1_000_000.0,
             no_rope_layer_interval: 0,
             max_context_tokens: 32768,
             native_think_mode: true,
@@ -62,6 +65,7 @@ impl ModelConfig {
             hidden_size: 32,
             intermediate_size: 64,
             vocab_size: 64,
+            rope_theta: 10_000.0,
             no_rope_layer_interval: 4,
             max_context_tokens: 256,
             native_think_mode: true,

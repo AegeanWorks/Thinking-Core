@@ -2,9 +2,31 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::types::MultiFilePatch;
+
+/// Validates that `rel_path` is strictly relative with no `..`, root, or drive prefix.
+fn resolve_safe_rel_path(root: &Path, rel_path: &str) -> Result<PathBuf, String> {
+    if rel_path.trim().is_empty() {
+        return Err("Sandbox path rejected: empty relative path.".to_string());
+    }
+    let rel = Path::new(rel_path);
+    if rel.is_absolute() {
+        return Err(format!("Sandbox path rejected: absolute path '{rel_path}' not allowed."));
+    }
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(_) | Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!(
+                    "Sandbox path rejected: path traversal component in '{rel_path}'."
+                ));
+            }
+        }
+    }
+    Ok(root.join(rel))
+}
 
 /// Isolated reusable sandbox directory that applies `MultiFilePatch` hunks on
 /// disk and restores both modified originals AND removes any newly created files
@@ -36,7 +58,7 @@ impl ReusableSandbox {
         // Phase 1: Validate every hunk in memory before touching disk.
         let mut staged: HashMap<PathBuf, (String, String)> = HashMap::new();
         for hunk in &patch.hunks {
-            let full_path = self.root.join(&hunk.file_path);
+            let full_path = resolve_safe_rel_path(&self.root, &hunk.file_path)?;
             let current = match staged.get(&full_path) {
                 Some((_, next)) => next.clone(),
                 None => fs::read_to_string(&full_path).map_err(|e| {
@@ -67,8 +89,10 @@ impl ReusableSandbox {
     }
 
     /// Registers a newly created untracked file (e.g. test artifact) so `reset()` cleans it.
-    pub fn track_created_file(&mut self, rel_path: &str) {
-        self.created_files.push(self.root.join(rel_path));
+    pub fn track_created_file(&mut self, rel_path: &str) -> Result<(), String> {
+        let safe = resolve_safe_rel_path(&self.root, rel_path)?;
+        self.created_files.push(safe);
+        Ok(())
     }
 
     /// Restores every modified file to its original bytes and removes all tracked

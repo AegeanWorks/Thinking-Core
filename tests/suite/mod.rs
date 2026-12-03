@@ -8,3 +8,4 @@ mod m7_live_improvement;
 mod m8_wave_chain;
 mod m9_debug_slice_holdout;
 mod m10_shell_daemon;
+mod m11_audit_fixes;

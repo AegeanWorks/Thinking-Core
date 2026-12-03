@@ -143,6 +143,6 @@ Composes `WaveFSM`, `GpuArbiter`, `TransactionalSnapshot`, `Tier1KlGate`, and `L
 
 ### Invariants
 1. **Exact Shape & Optimizer Restoration:** Each node stores a full `TopHalfSnapshot`, so rolling back across an `AutoGrow` event restores exact `router_weight` columns, `slot_count`, `active_slot`, and `OptimizerState`.
-2. **Anchor-Pinned Eviction:** `evict_unpinned_if_full()` never evicts the current `head_version` or the latest active `Tier15Canary` / `Tier2Milestone` anchors.
+2. **Anchor-Pinned Eviction & `rollback_parent` Splicing:** `evict_unpinned_if_full()` never evicts the current `head_version` or the latest active `Tier15Canary` / `Tier2Milestone` anchors. When intermediate deltas are evicted after head keyframe compaction, surviving children splice `rollback_parent` across the evicted node and merge evicted `source_task_ids` so rollback and poison quarantine stay 100% intact.
 3. **Poison-Batch Quarantine Feedback:** Rolling back returns all `source_task_ids` from quarantined nodes, and `LiveCoreSession::rollback_quality_to_verified` removes them from `PrioritizedReplayBuffer` to prevent infinite regression loops.
 4. **Structural Hash Integrity:** Every node's FNV-1a `content_hash` binds `(parent_hash, version, kv_epoch, active_slot, slot_count, router, expert weights)` and is checked by `verify_chain_integrity()`.
