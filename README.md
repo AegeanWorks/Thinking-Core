@@ -28,6 +28,7 @@ thinking-core/
 ├── .gitignore                <- transient AIKit state, target/, and local weights excluded
 ├── Cargo.toml                <- Single fast-compiling Rust crate (`--features rocm` optional)
 ├── Cargo.lock                <- Reproducible dependency lockfile
+├── build.rs                  <- Optional `--features rocm` linker hook (`/opt/rocm/lib`)
 ├── LICENSE                   <- Aegean License 1.1 (AL-1.1): free personal use
 ├── COMMERCIAL.md             <- Commercial licensing terms
 ├── LICENSES/                 <- REUSE license texts

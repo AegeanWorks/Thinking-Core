@@ -9,3 +9,5 @@ mod m8_wave_chain;
 mod m9_debug_slice_holdout;
 mod m10_shell_daemon;
 mod m11_audit_fixes;
+#[cfg(feature = "rocm")]
+mod m12_rocm_smoke;

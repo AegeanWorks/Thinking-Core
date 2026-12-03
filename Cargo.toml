@@ -7,7 +7,7 @@ license = "LicenseRef-AL-1.1"
 
 [features]
 default = []
-# Enable inside WSL2 Ubuntu 24.04 + ROCm 7.2.1+ with C++ libtorch ROCm installed.
+# Enable inside WSL2 Ubuntu 24.04 + ROCm 7.2+ (`librocdxg`) to link `libamdhip64` + `librocblas`.
 rocm = []
 
 [dependencies]
