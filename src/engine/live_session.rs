@@ -220,11 +220,15 @@ impl LiveCoreSession {
         &mut self,
         min_tier: VerificationTier,
     ) -> Result<ChainRollbackReport, String> {
+        if self.arbiter.state() != &ArbiterState::Idle {
+            return Err("Cannot roll back while GPU arbiter is busy.".to_string());
+        }
         let (restored_snap, restored_slot, report) =
             self.chain.rollback_to_last_verified(min_tier)?;
         restored_snap.restore_into(&mut self.model, &mut self.optimizer);
         self.active_slot = restored_slot;
         self.weight_version = report.restored_version;
+        self.kl_gate.consecutive_conflicts = 0;
         self.replay.quarantine_tasks(&report.poisoned_task_ids);
         Ok(report)
     }
@@ -240,7 +244,7 @@ impl LiveCoreSession {
         B: TensorBackend,
         F: FnMut(&mut ThinkingCoreModel, &mut OptimizerState),
     {
-        if self.arbiter.should_yield_background() {
+        if self.arbiter.should_yield_background() || self.arbiter.has_pending_user_turn() {
             return Ok(LiveUpdateOutcome::DeferredForUser);
         }
         let Some(job) = self.arbiter.start_next() else {
@@ -251,14 +255,43 @@ impl LiveCoreSession {
             return Ok(LiveUpdateOutcome::DeferredForUser);
         }
         let source_task_id = job.id.strip_prefix("mw-").unwrap_or(&job.id).to_string();
+        let initial_wave_state = self.wave_state;
 
+        // Capture full top-half snapshot before any state or weight mutation so ANY
+        // error path can atomically unwind weights, wave_state, and arbiter.
+        let snap = TopHalfSnapshot::capture(&self.model, &self.optimizer);
+
+        let result = self.run_micro_wave_body(
+            backend,
+            repetition_ratio,
+            source_task_id,
+            &snap,
+            &mut apply_step,
+        );
+        if result.is_err() {
+            snap.restore_into(&mut self.model, &mut self.optimizer);
+            self.wave_state = initial_wave_state;
+            let _ = self.arbiter.finish_active();
+        }
+        result
+    }
+
+    fn run_micro_wave_body<B, F>(
+        &mut self,
+        backend: &B,
+        repetition_ratio: f32,
+        source_task_id: String,
+        snap: &TopHalfSnapshot,
+        apply_step: &mut F,
+    ) -> Result<LiveUpdateOutcome, String>
+    where
+        B: TensorBackend,
+        F: FnMut(&mut ThinkingCoreModel, &mut OptimizerState),
+    {
         // Advance explicit WaveFSM: Idle -> RollingOut -> Verified.
         let (s1, _) = transition(self.wave_state, WaveEvent::StartTask)?;
         let (s2, _) = transition(s1, WaveEvent::RolloutsVerified { passed: 1, total: 2 })?;
         self.wave_state = s2;
-
-        // Capture full top-half snapshot (all q/o/mlp expert banks + optimizer).
-        let snap = TopHalfSnapshot::capture(&self.model, &self.optimizer);
 
         // Apply candidate weight step.
         apply_step(&mut self.model, &mut self.optimizer);

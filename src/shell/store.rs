@@ -6,6 +6,9 @@
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn backup_path(path: &Path) -> PathBuf {
     let mut name = path.as_os_str().to_os_string();
@@ -14,38 +17,46 @@ fn backup_path(path: &Path) -> PathBuf {
 }
 
 fn temp_path(path: &Path) -> PathBuf {
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let mut name = path.as_os_str().to_os_string();
-    name.push(format!(".tmp_{}", std::process::id()));
+    name.push(format!(".tmp_{}_{}", std::process::id(), seq));
     PathBuf::from(name)
 }
 
 /// Atomically persists `bytes` to `path` with fsync + `.bak` preservation.
+/// Uses unique `(pid, seq)` temp files so concurrent threads never collide and cleans up on error.
 pub fn write_atomic_with_bak(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("Failed creating parent dir '{}': {e}", parent.display()))?;
     }
     let tmp = temp_path(path);
-    {
-        let mut f = File::create(&tmp)
-            .map_err(|e| format!("Failed creating temp file '{}': {e}", tmp.display()))?;
-        f.write_all(bytes)
-            .map_err(|e| format!("Failed writing temp file '{}': {e}", tmp.display()))?;
-        f.sync_all()
-            .map_err(|e| format!("Failed fsyncing temp file '{}': {e}", tmp.display()))?;
+    let write_res = (|| -> Result<(), String> {
+        {
+            let mut f = File::create(&tmp)
+                .map_err(|e| format!("Failed creating temp file '{}': {e}", tmp.display()))?;
+            f.write_all(bytes)
+                .map_err(|e| format!("Failed writing temp file '{}': {e}", tmp.display()))?;
+            f.sync_all()
+                .map_err(|e| format!("Failed fsyncing temp file '{}': {e}", tmp.display()))?;
+        }
+        if path.exists() {
+            let bak = backup_path(path);
+            fs::copy(path, &bak)
+                .map_err(|e| format!("Failed updating backup '{}': {e}", bak.display()))?;
+        }
+        // Windows rename fails if target exists; remove-then-rename after .bak is safely on disk.
+        if path.exists() {
+            fs::remove_file(path)
+                .map_err(|e| format!("Failed replacing primary '{}': {e}", path.display()))?;
+        }
+        fs::rename(&tmp, path)
+            .map_err(|e| format!("Failed committing '{}' from temp: {e}", path.display()))
+    })();
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp);
     }
-    if path.exists() {
-        let bak = backup_path(path);
-        fs::copy(path, &bak)
-            .map_err(|e| format!("Failed updating backup '{}': {e}", bak.display()))?;
-    }
-    // Windows rename fails if target exists; remove-then-rename after .bak is safely on disk.
-    if path.exists() {
-        fs::remove_file(path)
-            .map_err(|e| format!("Failed replacing primary '{}': {e}", path.display()))?;
-    }
-    fs::rename(&tmp, path)
-        .map_err(|e| format!("Failed committing '{}' from temp: {e}", path.display()))
+    write_res
 }
 
 /// Reads `path`, falling back to `path.bak` if primary is missing or fails validation.

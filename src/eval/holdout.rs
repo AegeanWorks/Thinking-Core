@@ -45,12 +45,37 @@ pub fn pass_rate(results: &[bool]) -> f32 {
     results.iter().filter(|&&ok| ok).count() as f32 / results.len() as f32
 }
 
+fn validate_report_finite(label: &str, r: &HoldoutReport) -> Result<(), String> {
+    let vals = [
+        ("unseen_pass_at_1", r.unseen_pass_at_1),
+        ("unseen_pass_at_4", r.unseen_pass_at_4),
+        ("anchor_retention", r.anchor_retention),
+        ("perturbation_adaptation_rate", r.perturbation_adaptation_rate),
+        ("transfer_domain_pass_at_1", r.transfer_domain_pass_at_1),
+        ("shared_repo_probe_rate", r.shared_repo_probe_rate),
+        ("expert_routing_entropy", r.expert_routing_entropy),
+    ];
+    for (name, v) in vals {
+        if !v.is_finite() {
+            return Err(format!("Tier 2 rejected: non-finite {label}.{name} ({v})."));
+        }
+    }
+    Ok(())
+}
+
 /// Milestone promotion verdict comparing candidate Wave W+1 against Wave W baseline.
 pub fn should_promote_milestone(
     baseline: &HoldoutReport,
     candidate: &HoldoutReport,
     max_anchor_drop: f32,
 ) -> Result<(), String> {
+    if !max_anchor_drop.is_finite() || max_anchor_drop < 0.0 {
+        return Err(format!(
+            "Tier 2 rejected: invalid max_anchor_drop ({max_anchor_drop})."
+        ));
+    }
+    validate_report_finite("baseline", baseline)?;
+    validate_report_finite("candidate", candidate)?;
     if !candidate.ablation_non_interference_ok {
         return Err("Tier 2 rejected: gated expert ablation interference detected.".to_string());
     }

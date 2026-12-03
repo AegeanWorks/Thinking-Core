@@ -58,6 +58,12 @@ impl ReusableSandbox {
         // Phase 1: Validate every hunk in memory before touching disk.
         let mut staged: HashMap<PathBuf, (String, String)> = HashMap::new();
         for hunk in &patch.hunks {
+            if hunk.search.is_empty() {
+                return Err(format!(
+                    "Sandbox patch rejected on '{}': SEARCH block cannot be empty.",
+                    hunk.file_path
+                ));
+            }
             let full_path = resolve_safe_rel_path(&self.root, &hunk.file_path)?;
             let current = match staged.get(&full_path) {
                 Some((_, next)) => next.clone(),
@@ -96,17 +102,23 @@ impl ReusableSandbox {
     }
 
     /// Restores every modified file to its original bytes and removes all tracked
-    /// untracked/created files in `<5 ms`.
+    /// untracked/created files in `<5 ms`. Retry-safe: only removes entries after
+    /// each file's disk operation succeeds.
     pub fn reset(&mut self) -> Result<(), String> {
-        for (path, orig) in self.originals.drain() {
-            fs::write(&path, orig)
-                .map_err(|e| format!("Failed restoring '{}': {e}", path.display()))?;
+        let orig_keys: Vec<PathBuf> = self.originals.keys().cloned().collect();
+        for path in orig_keys {
+            if let Some(orig) = self.originals.get(&path) {
+                fs::write(&path, orig)
+                    .map_err(|e| format!("Failed restoring '{}': {e}", path.display()))?;
+            }
+            self.originals.remove(&path);
         }
-        for path in self.created_files.drain(..) {
+        while let Some(path) = self.created_files.first() {
             if path.exists() {
-                fs::remove_file(&path)
+                fs::remove_file(path)
                     .map_err(|e| format!("Failed removing untracked '{}': {e}", path.display()))?;
             }
+            self.created_files.remove(0);
         }
         Ok(())
     }

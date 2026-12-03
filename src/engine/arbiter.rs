@@ -55,6 +55,11 @@ impl GpuArbiter {
         &self.state
     }
 
+    /// Returns true if at least one Priority 1 `UserTurn` is waiting in `user_queue`.
+    pub fn has_pending_user_turn(&self) -> bool {
+        !self.user_queue.is_empty()
+    }
+
     pub fn submit(&mut self, job: GpuJob) {
         match job.priority {
             JobPriority::UserTurn => {

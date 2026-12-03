@@ -1,6 +1,6 @@
 # Thinking Core — Explicit & Implicit State Machines
 
-This document inventories every **explicit** and **implicit** state machine in `thinking-core`, their states, invariants, transition tables, and confirmed reachable invalid states/transitions (including retry and concurrency paths).
+This document inventories every **explicit** and **implicit** state machine in `thinking-core`, their states, invariants, transition tables, and confirmed reachable invalid states/transitions (including retry, partial-failure, and concurrency paths).
 
 ---
 
@@ -39,7 +39,7 @@ This document inventories every **explicit** and **implicit** state machine in `
 
 ---
 
-## 2. Explicit FSM (Upgraded from Implicit): GPU Execution Arbiter (`src/engine/arbiter.rs`)
+## 2. Explicit FSM: GPU Execution Arbiter (`src/engine/arbiter.rs`)
 
 ### States (`ArbiterState`)
 - `Idle` — GPU is free.
@@ -50,7 +50,7 @@ This document inventories every **explicit** and **implicit** state machine in `
 ### Invariants
 1. **Strict GPU Mutual Exclusion:** At most **one** job can hold the GPU at any instant (prevents concurrent `train()`/`eval()` HIP Graph corruption).
 2. **Preemption Without Loss:** Submitting a `UserTurn` during `RunningBackground` moves to `PreemptingBackground`; calling `yield_background()` re-queues the background job at the **front** of `background_queue` and frees the GPU for the waiting `UserTurn`.
-3. **Priority:** When `Idle`, `start_next()` always dispatches `user_queue` before `background_queue`.
+3. **Priority & Non-Lossy Deferral:** When `Idle`, `start_next()` always dispatches `user_queue` before `background_queue`. Background runners MUST check `has_pending_user_turn()` before calling `start_next()` so queued user turns are never popped and discarded.
 
 ### Transition Table
 
@@ -65,7 +65,35 @@ This document inventories every **explicit** and **implicit** state machine in `
 
 ---
 
-## 3. Implicit FSM: Radix Prefix KV Cache (`src/engine/kv_cache.rs`)
+## 3. Implicit Coordinator FSM: `LiveCoreSession` (`src/engine/live_session.rs`)
+
+### States
+Composed from `(arbiter.state(), wave_state, weight_version, active_slot, kv_epoch)`:
+- `Quiescent`: `arbiter == Idle && wave_state == Idle`
+- `ExecutingMicroWave`: `arbiter == RunningBackground && wave_state in {RollingOut, Verified, CandidateReady, AutoGrowPending}`
+- `RollingBack / Growing`: exclusive mutations permitted **only** when `arbiter == Idle && wave_state == Idle`
+
+### Invariants
+1. **Error-Path Atomicity (No Wedging):** Any `Err(...)` inside `run_live_micro_wave` (e.g., backend error in `measure_kl_drift`, dampening error, or warmup error) MUST restore `snap`, reset `wave_state` to `Idle`, and release `arbiter` (`finish_active()`) before returning.
+2. **Zero Dropped User Turns:** If `arbiter.has_pending_user_turn()` is true, `run_live_micro_wave` returns `DeferredForUser` without popping `user_queue`.
+3. **Rollback Consistency:** `rollback_quality_to_verified` requires `arbiter == Idle` and resets `kl_gate.consecutive_conflicts = 0` so quarantined-branch conflicts never trigger spurious `AutoGrow`.
+
+---
+
+## 4. Implicit DAG FSM: Hash-Linked `WaveChain` (`src/engine/wave_chain.rs`)
+
+### States (`NodeStatus`, `VerificationTier`, `NodePayload`)
+- Per-node lifecycle: `Active` → `Quarantined` (monotonic; quarantined nodes never become `Active` again).
+- Per-node tier: `Tier1Kl (1)` → `Tier15Canary (2)` → `Tier2Milestone (3)` (monotonic promotion).
+- Per-node payload: `FullTopHalf(TopHalfSnapshot)` (keyframe) or `ActiveSlotDelta` (compact diff against ancestor).
+
+### Invariants
+1. **Anchor-Pinned Eviction:** Eviction never drops `head_version`, the latest `Tier15Canary`/`Tier2Milestone` anchors, or any keyframe ancestor needed to reconstruct a pinned node.
+2. **Rollback Parent Splicing & Poison Preservation:** Evicting intermediate nodes splices `rollback_parent` to the nearest surviving ancestor and merges evicted `source_task_ids` so rollback never hits a broken link or misses poisoned replay tasks.
+
+---
+
+## 5. Implicit FSM: Radix Prefix KV Cache (`src/engine/kv_cache.rs`)
 
 ### States
 - `Empty` → `Populated { pages, clock }` → `Full { pages.len() == max_pages }` (triggers leaf LRU eviction on insert).
@@ -76,30 +104,42 @@ This document inventories every **explicit** and **implicit** state machine in `
 
 ---
 
-## 4. Implicit FSM: Sparse Gated Expert Bank (`src/model/gated_experts.rs`)
+## 6. Implicit FSM: GPU-Resident KV Cache & Workspace (`src/backend_rocm.rs`, `kernels/thinking_kernels.hip`)
+
+### States
+- `GpuLayerKvCache { seq_len: 0..=max_seq }`: `Empty (seq_len == 0)` → `Populated (0 < seq_len <= max_seq)` → `Reset (start_pos == 0 -> seq_len = 0)`.
+
+### Invariants
+1. **Prompt Isolation:** Starting a new forward pass at `start_pos == 0` resets `cache.seq_len = 0` so stale tail tokens from a longer previous prompt are never attended to.
+2. **Kernel Safety:** `head_dim <= 256` enforced before launching `tc_gqa_sdpa_f32_to_bf16`; shared-memory WAR barrier (`__syncthreads()`) separates `smem[0]` read from next-step `smem[tid]` write; any `NaN` logit in `tc_argmax_f32` returns `u32::MAX` -> `Err`.
+
+---
+
+## 7. Implicit FSM: Sparse Gated Expert Bank (`src/model/gated_experts.rs`)
 
 ### States
 - Active slots (`experts: Vec<LowRankExpert>`), per-slot `frozen: bool`, optional `masked_slot: Option<usize>`.
 
 ### Invariants
-1. **Zero-Init Birth:** `spawn_zero_init` produces `0.0` output delta until trained.
+1. **Zero-Init Birth:** `spawn_zero_init` produces `0.0` output delta (`has_nonzero_output() == false`) until trained.
 2. **At Least One Trainable Slot on Warmup:** `freeze_existing_for_warmup(active_slot)` fails with `Err` if `active_slot >= experts.len()`.
 3. **Mask Index Integrity Across Compaction:** `prune_dead_slots` remaps `masked_slot` to its new compacted index (or `None` if the masked slot itself was pruned).
 
 ---
 
-## 5. Implicit FSM: Tier 1 Anchor KL Gate (`src/eval/gates.rs`)
+## 8. Implicit FSM: Tier 1 KL Gate & Tier 2 Holdout (`src/eval/gates.rs`, `src/eval/holdout.rs`)
 
 ### States
-- `consecutive_conflicts: usize` in `0..conflict_threshold`.
+- Tier 1: `consecutive_conflicts: usize` in `0..conflict_threshold`.
+- Tier 2: Stateless verdict `should_promote_milestone(baseline, candidate, max_anchor_drop)`.
 
 ### Invariants
-1. **Non-Finite / Invalid Drift Safety:** `NaN`, `Inf`, negative `kl_drift`, or non-finite `current_alpha` immediately returns `GateVerdict::Rollback` **without** incrementing `consecutive_conflicts` or triggering `AutoGrow`.
+1. **Non-Finite Rejection:** Any `NaN` / `Inf` in Tier 1 `kl_drift`/`alpha` forces immediate `Rollback` without incrementing `consecutive_conflicts`. Any `NaN` / `Inf` in Tier 2 `HoldoutReport` or negative/non-finite `max_anchor_drop` forces `Err` (never silently promotes!).
 2. **Conflict Escalation:** Only finite KL drift exceeding budget at minimal `alpha <= 0.30` increments `consecutive_conflicts`; reaching `conflict_threshold` resets to `0` and emits `GateVerdict::AutoGrow`.
 
 ---
 
-## 6. Implicit FSM: Transactional Snapshot (`src/engine/snapshot.rs`)
+## 9. Implicit FSM: Transactional Snapshot (`src/engine/snapshot.rs`)
 
 ### Invariants
 1. **Atomic Weights + Optimizer Restore:** `restore_into` restores both `GatedExpertBank` and `OptimizerState` together.
@@ -107,42 +147,50 @@ This document inventories every **explicit** and **implicit** state machine in `
 
 ---
 
+## 10. Implicit Edge FSM: Atomic Persistence (`src/shell/store.rs`)
+
+### States
+- `Clean` → `TempWritten (.tmp_<pid>_<seq>, fsynced)` → `BackupCopied (.bak)` → `Committed (renamed to primary)`.
+
+### Invariants
+1. **Thread-Safe Temp Isolation:** Each write uses a unique `(pid, AtomicU64 seq)` temp filename so concurrent writes in the same process never collide or corrupt each other.
+2. **No Temp Leak on Error:** Failed writes remove their temp file before returning `Err`.
+
+---
+
+## 11. Implicit Edge FSM: Reusable Sandbox & Local IPC Daemon (`src/shell/worktree.rs`, `src/shell/daemon.rs`)
+
+### States
+- `ReusableSandbox`: `Clean (originals empty)` → `Patched (originals/created_files tracked)` → `Clean (reset)`.
+- `LocalDaemon`: `Bound (127.0.0.1)` → `Serving (sequential single-threaded loop)` → `Stopped (SHUTDOWN)`.
+
+### Invariants
+1. **Non-Empty Search & Safe Paths:** Every hunk rejects empty `SEARCH` blocks and path traversal (`..`, absolute, drive prefixes).
+2. **Retry-Safe Idempotent `reset()`:** `reset()` removes entries from `originals` / `created_files` ONLY after each file's disk restore/delete succeeds, so retrying `reset()` after a transient I/O error never loses un-restored originals.
+3. **Daemon Fault Isolation:** Client EOF/timeout errors are isolated per connection; only explicit `SHUTDOWN` terminates `serve_until_shutdown`.
+
+---
+
 ## Confirmed Reachable Bugs (Prioritized by Impact)
+
+### Wave 1 Audit (Issues 1–3 — All Fixed)
 
 | Priority | Issue | Bug & Evidence | Reachability (incl. Retries / Concurrency) | Status |
 | :--- | :--- | :--- | :--- | :--- |
-| **P0** | **Issue 1** | **`RadixKvCache::evict_if_full` orphans child pages:** `kv_cache.rs` evicted oldest page from `HashMap` without checking children or deterministic tie-break; evicting root `P0` permanently orphaned `P1, P2`. | Reached whenever `max_pages` fills on a multi-page prompt or retry. | **Fixed** (`bug1a_radix_kv_eviction_must_not_orphan_child_pages`, `bug1a_and_1b_extended_orphan_invariant_and_freeze_bounds`) |
-| **P0** | **Issue 1** | **`GatedExpertBank::prune_dead_slots` corrupts `masked_slot` & OOB `freeze_existing_for_warmup` freezes all experts:** `gated_experts.rs` shifted expert indices without remapping `masked_slot`, silently masking the wrong expert or leaving an OOB index. | Reached on Tier 2 pruning while ablation masking is active or on invalid slot index. | **Fixed** (`bug1b_prune_dead_slots_must_remap_masked_slot_index`, `bug1a_and_1b_extended_orphan_invariant_and_freeze_bounds`) |
-| **P1** | **Issue 2** | **`GpuArbiter` allows concurrent GPU dispatch & drops yielded background work:** `arbiter.rs` popped jobs without tracking in-flight GPU ownership, so a `UserTurn` could start while `BackgroundMicroWave` was still executing on the GPU. | Reached whenever a user prompt arrives during a background micro-wave. | **Fixed** (`bug2a_gpu_arbiter_enforces_mutual_exclusion_and_zero_loss_preemption`) |
-| **P1** | **Issue 3** | **`WaveFSM` accepts `passed > total`, `NaN`/out-of-range `alpha`, infinite `Dampen` loops, and wedges in `AutoGrowPending`:** `wave_fsm.rs` lacked bounds checks and had no `ExpertSpawnFailed` recovery transition. | Reached on retried dampening verdict, corrupted alpha, or OOM during expert spawn. | **Fixed** (`bug3a_wave_fsm_rejects_impossible_counts_nan_alpha_and_non_monotonic_dampen`, `bug3a_wave_fsm_recovers_cleanly_from_expert_spawn_failure`) |
-| **P1** | **Issue 3** | **`Tier1KlGate::decide` triggers `AutoGrow` on `NaN` KL drift:** `gates.rs` treated `NaN` overflow as a repeated capacity conflict instead of an immediate rollback. | Reached on FP8/bf16 NaN gradient spike. | **Fixed** (`bug3b_tier1_kl_gate_must_rollback_immediately_on_nan_without_autogrow`) |
-| **P2** | **Issue 3** | **`TransactionalSnapshot::apply_alpha_dampening` corrupts weights on `NaN` / out-of-range `alpha`:** `snapshot.rs` had no `0.0..=1.0` finite guard. | Reached if caller passes invalid dampening factor. | **Fixed** (`bug3c_snapshot_dampening_rejects_nan_and_out_of_range_alpha`) |
+| **P0** | **Issue 1** | **`RadixKvCache::evict_if_full` orphans child pages:** `kv_cache.rs` evicted oldest page from `HashMap` without checking children or deterministic tie-break; evicting root `P0` permanently orphaned `P1, P2`. | Reached whenever `max_pages` fills on a multi-page prompt or retry. | **Fixed** (`m6_fsm_regressions`) |
+| **P0** | **Issue 1** | **`GatedExpertBank::prune_dead_slots` corrupts `masked_slot` & OOB `freeze_existing_for_warmup` freezes all experts:** `gated_experts.rs` shifted expert indices without remapping `masked_slot`. | Reached on Tier 2 pruning while ablation masking is active or on invalid slot index. | **Fixed** (`m6_fsm_regressions`) |
+| **P1** | **Issue 2** | **`GpuArbiter` allows concurrent GPU dispatch & drops yielded background work:** `arbiter.rs` popped jobs without tracking in-flight GPU ownership. | Reached whenever a user prompt arrives during a background micro-wave. | **Fixed** (`m6_fsm_regressions`) |
+| **P1** | **Issue 3** | **`WaveFSM` accepts `passed > total`, `NaN`/out-of-range `alpha`, infinite `Dampen` loops, and wedges in `AutoGrowPending`:** `wave_fsm.rs` lacked bounds checks and `ExpertSpawnFailed` recovery. | Reached on retried dampening verdict, corrupted alpha, or OOM during expert spawn. | **Fixed** (`m6_fsm_regressions`) |
+| **P1** | **Issue 3** | **`Tier1KlGate::decide` triggers `AutoGrow` on `NaN` KL drift:** `gates.rs` treated `NaN` overflow as a repeated capacity conflict. | Reached on FP8/bf16 NaN gradient spike. | **Fixed** (`m6_fsm_regressions`) |
+| **P2** | **Issue 3** | **`TransactionalSnapshot::apply_alpha_dampening` corrupts weights on `NaN` / out-of-range `alpha`:** `snapshot.rs` had no `0.0..=1.0` finite guard. | Reached if caller passes invalid dampening factor. | **Fixed** (`m6_fsm_regressions`) |
 
----
+### Wave 2 Audit (Issues 4–7 — Fixed in `m14_fsm_audit_wave2`)
 
-## 7. On-the-Run Coordinator: `LiveCoreSession` (`src/engine/live_session.rs`)
-
-Composes `WaveFSM`, `GpuArbiter`, `TransactionalSnapshot`, `Tier1KlGate`, and `LiveInvariantGuard` to guarantee **zero speed loss** and **zero function loss** during live weight upgrades:
-
-- **Zero Speed Loss Invariants:**
-  1. `kv_epoch` stays **constant** across all rapid micro-waves (`k_proj`/`v_proj` untouched → `64K–128K` Radix prefix KV stays warm).
-  2. `active_hot_slots <= max_hot_slots` and `top_k == fixed_top_k` (`O(1)` active compute enforced before commit and before auto-grow).
-  3. `repetition_ratio <= max_repetition_ratio` (prevents rambling latency blowup).
-  4. `arbiter.should_yield_background()` defers immediately whenever a `UserTurn` is waiting.
-- **Zero Function Loss Invariants:**
-  1. Finite-weight check + `Tier1KlGate` (`kl_drift <= kl_budget`) gate every live commit.
-  2. Continuous `α·Δθ` dampening (`1.0 → 0.5 → 0.25`) salvages marginal updates; repeated conflict triggers zero-init `AutoGrow` (`0.0000%` disturbance); any violation atomically restores both weights and `OptimizerState`.
-
----
-
-## 8. Hash-Linked Quality Rollback Chain: `WaveChain` (`src/engine/wave_chain.rs`)
-
-### States & Node Lifecycle
-- Each committed node is immutable with `NodeStatus::Active` or `NodeStatus::Quarantined` and `VerificationTier` (`Tier1Kl < Tier15Canary < Tier2Milestone`).
-- Rolling back from head `v_bad` to the last ancestor verified at `>= min_tier` (`v_good`) marks `v_good..=v_bad` (excluding `v_good`) as `Quarantined` and branches the next commit from `parent = v_good` (non-destructive).
-
-### Invariants
-1. **Exact Shape & Optimizer Restoration:** Each node stores a full `TopHalfSnapshot`, so rolling back across an `AutoGrow` event restores exact `router_weight` columns, `slot_count`, `active_slot`, and `OptimizerState`.
-2. **Anchor-Pinned Eviction & `rollback_parent` Splicing:** `evict_unpinned_if_full()` never evicts the current `head_version` or the latest active `Tier15Canary` / `Tier2Milestone` anchors. When intermediate deltas are evicted after head keyframe compaction, surviving children splice `rollback_parent` across the evicted node and merge evicted `source_task_ids` so rollback and poison quarantine stay 100% intact.
-3. **Poison-Batch Quarantine Feedback:** Rolling back returns all `source_task_ids` from quarantined nodes, and `LiveCoreSession::rollback_quality_to_verified` removes them from `PrioritizedReplayBuffer` to prevent infinite regression loops.
-4. **Structural Hash Integrity:** Every node's FNV-1a `content_hash` binds `(parent_hash, version, kv_epoch, active_slot, slot_count, router, expert weights)` and is checked by `verify_chain_integrity()`.
+| Priority | Issue | Bug & Evidence | Reachability (incl. Retries / Concurrency) | Status |
+| :--- | :--- | :--- | :--- | :--- |
+| **P0** | **Issue 4** | **`LiveCoreSession::run_live_micro_wave` wedges `arbiter` + `wave_state` and leaves unverified weights live on any `?` error (`live_session.rs:290-317`):** Early `?` return from `measure_kl_drift`, `apply_alpha_dampening`, or `transition` skipped snapshot restore, `wave_state` reset, and `arbiter.finish_active()`. | Reached on any backend/GPU error during a micro-wave; permanently blocks all future user turns and waves. | **Fixed** (`m14_fsm_audit_wave2`) |
+| **P0** | **Issue 4** | **`LiveCoreSession::run_live_micro_wave` silently drops queued `UserTurn` (`live_session.rs:246-252`):** Calling `arbiter.start_next()` popped the waiting `UserTurn`, then called `finish_active()` and returned `DeferredForUser`, permanently discarding the user's job from `user_queue`. | Reached whenever a background micro-wave attempts to run while a `UserTurn` is waiting in `user_queue`. | **Fixed** (`m14_fsm_audit_wave2`) |
+| **P0** | **Issue 5** | **`write_atomic_with_bak` temp-file collision across concurrent threads (`store.rs:16-20`):** `temp_path` used only `std::process::id()`, so two threads writing concurrently raced on the same `.tmp_<pid>` file and leaked temp files on error. | Reached under concurrent persistence from multiple threads in the same process. | **Fixed** (`m14_fsm_audit_wave2`) |
+| **P1** | **Issue 4** | **`rollback_quality_to_verified` allowed while `arbiter` busy & leaked stale `kl_gate.consecutive_conflicts` (`live_session.rs:219-230`):** Could mutate weights mid-GPU-job and carry quarantined conflict counts into the restored branch. | Reached on IPC `ROLLBACK` during active job or on first micro-wave after rollback. | **Fixed** (`m14_fsm_audit_wave2`) |
+| **P1** | **Issue 6** | **`ReusableSandbox::apply_patch` allows empty `SEARCH` & `reset()` drains state before disk write (`worktree.rs:68-111`):** Empty `SEARCH` matched empty files; `originals.drain()` discarded un-restored originals if `fs::write` failed and caller retried `reset()`. | Reached on empty-file patch or retried `reset()` after transient Windows file lock. | **Fixed** (`m14_fsm_audit_wave2`) |
+| **P1** | **Issue 7** | **`should_promote_milestone` silently promotes `NaN` Tier 2 reports (`holdout.rs:49-81`):** All `<` comparisons against `NaN` evaluate to `false`, returning `Ok(())` for corrupt `NaN` holdout metrics. | Reached when any holdout metric or `max_anchor_drop` is `NaN`/`Inf`. | **Fixed** (`m14_fsm_audit_wave2`) |
