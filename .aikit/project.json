@@ -10,8 +10,8 @@
   "review_required": false,
   "schema": 1,
   "scratch_paths": [],
-  "test_budget_ms": null,
-  "test_command": null,
+  "test_budget_ms": 1000,
+  "test_command": "cargo +stable-x86_64-pc-windows-gnu test",
   "topics": [
     "aikit",
     "aikit-integrated",

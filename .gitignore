@@ -11,3 +11,14 @@
 __pycache__/
 *.py[cod]
 node_modules/
+
+# Rust build & local model weights / secrets
+target/
+*.safetensors
+*.gguf
+*.bin
+.env
+.env.*
+*.pem
+*.key
+

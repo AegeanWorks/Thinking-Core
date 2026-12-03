@@ -1,0 +1,62 @@
+# Thinking Core v10 Configuration (AMD Radeon RX 9060 XT 16 GB / ROCm 7.2+ WSL2)
+
+[model]
+id = "HuggingFaceTB/SmolLM3-3B"
+license = "Apache-2.0"
+precision = "bf16"
+num_hidden_layers = 36
+num_attention_heads = 16
+num_key_value_heads = 4
+head_dim = 128
+hidden_size = 2048
+intermediate_size = 11008
+vocab_size = 128256
+no_rope_layer_interval = 4
+max_context_tokens = 131072
+native_think_mode = true
+
+[alternates.speed]
+id = "Qwen/Qwen3-1.7B"
+license = "Apache-2.0"
+num_hidden_layers = 28
+num_attention_heads = 16
+num_key_value_heads = 8
+head_dim = 128
+
+[kv_cache]
+bf16_max_tokens = 65536
+fp8_tiled_max_tokens = 131072
+fp8_tile_tokens = 32768
+radix_prefix_enabled = true
+pld_draft_window = 4
+
+[gated_experts]
+# Attached exclusively to MLP (gate/up/down_proj) + q_proj/o_proj so k/v_proj stays stable.
+rank = 16
+top_k = 2
+max_hot_slots = 48
+zero_init_birth = true
+auto_grow_conflict_threshold = 3
+load_balance_weight = 0.01
+
+[training]
+objective = "cpo-simpo"
+chunk_ce_tokens = 512
+length_buckets = [512, 1024, 2048, 4096]
+micro_wave_frozen_bottom_layers = 18
+micro_wave_batch_pairs = 6
+kl_anchor_budget = 0.05
+alpha_dampen_schedule = [1.0, 0.5, 0.25, 0.0]
+
+[eval]
+tier1_max_anchors = 12
+tier1_max_anchor_tokens = 256
+tier15_interval_micro_waves = 5
+tier15_batch_size = 16
+tier2_sprt_enabled = true
+
+[storage]
+# Keep hot weights & replay store on WSL2 native Linux ext4 (~/.thinking-core)
+hot_dir = "~/.thinking-core"
+# Archive historical milestone wave checkpoints to larger HDD
+archive_dir = "/mnt/e/ThinkingCoreWaves"

@@ -6,10 +6,10 @@ Pure weight-level, infinitely expandable, 128K-context recursive thinking core i
 
 ## ⚡ 30-Second Cold-Start Quick Reference
 
-- **Runtime Prerequisites**: <FILL: each runtime this project needs and its minimum version>
+- **Runtime Prerequisites**: Rust `1.85+` / Cargo (Windows & WSL2); optional WSL2 Ubuntu 24.04 + ROCm 7.2.1+ (`librocdxg`) for live AMD RX 9060 XT 16 GB execution.
 - **Canonical Regression Shield Gate**:
 ```bash
-<FILL: the command that runs the whole test suite from this project root>
+cargo +stable-x86_64-pc-windows-gnu test
 ```
 
 ### 🛠️ AIKit Commands (run from the AIKit folder)
@@ -25,7 +25,8 @@ Pure weight-level, infinitely expandable, 128K-context recursive thinking core i
 ```text
 thinking-core/
 ├── .gitattributes            <- LF line endings on every platform
-├── .gitignore                <- transient AIKit state excluded
+├── .gitignore                <- transient AIKit state, target/, and local weights excluded
+├── Cargo.toml                <- Single fast-compiling Rust crate (`--features rocm` optional)
 ├── LICENSE                   <- Aegean License 1.1 (AL-1.1): free personal use
 ├── COMMERCIAL.md             <- Commercial licensing terms
 ├── LICENSES/                 <- REUSE license texts
@@ -33,7 +34,11 @@ thinking-core/
 ├── README.md
 ├── inventory.py              <- AI-compat inventory: kind|name|locator lines (ADR-315)
 ├── demo.py                   <- AI-compat scripted drive: WORLD-DELTA lines (ADR-315)
-└── .aikit/                   <- this project's memory: record, ledger, decisions
+├── configs/                  <- SmolLM3-3B (Apache 2.0) & RX 9060 XT 16 GB VRAM budget
+├── scripts/                  <- WSL2 Ubuntu 24.04 + ROCm 7.2+ (`librocdxg`) verify script
+├── src/                      <- Rust core: model/, engine/, verify/, data/, eval/
+├── tests/                    <- Consolidated `all.rs` + `suite/` (<100ms CPU tests)
+└── .aikit/                   <- AIKit project memory: record, ledger, guidelines, ADRs
 ```
 
 ## 📜 License
