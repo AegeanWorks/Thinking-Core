@@ -1,42 +1,99 @@
 //! Composable transformer building blocks for SmolLM3-3B / Qwen3-1.7B.
 //!
-//! Supports split execution (`forward_bottom_half` + `forward_top_half`) so fast
-//! micro-waves run layers 0..split under `no_grad()` and Tier 1 KL anchors reuse
-//! cached split-layer hidden states.
+//! - True Grouped-Query Attention (GQA): `w_k`, `w_v` have exact shape
+//!   `[hidden_size, num_key_value_heads * head_dim]` (e.g., `2048 x 512` for SmolLM3-3B).
+//! - Per-layer `LayerKvCache` wired through zero-copy `split_kv_lse`.
+//! - Split execution (`forward_bottom_half` + `forward_top_half`) so fast micro-waves
+//!   run layers `0..split_layer` under `no_grad()` and Tier 1 anchors reuse mid-layer states.
 
 use crate::backend::{Tensor2D, TensorBackend};
 use crate::model::gated_experts::GatedExpertBank;
 use crate::types::ModelConfig;
 
-/// Applies rotary position embeddings (RoPE) to `[seq_len, dim]` in place when enabled.
-pub fn apply_rope(x: &Tensor2D, start_pos: usize, theta: f32) -> Tensor2D {
+/// Per-layer cached key/value projections `[cached_len, num_kv_heads * head_dim]`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LayerKvCache {
+    pub k: Tensor2D,
+    pub v: Tensor2D,
+}
+
+impl LayerKvCache {
+    pub fn empty(kv_dim: usize) -> Self {
+        Self {
+            k: Tensor2D::zeros(0, kv_dim),
+            v: Tensor2D::zeros(0, kv_dim),
+        }
+    }
+
+    pub fn seq_len(&self) -> usize {
+        self.k.rows
+    }
+
+    /// Appends new suffix `k_new`, `v_new` to the layer cache.
+    pub fn append(&mut self, k_new: &Tensor2D, v_new: &Tensor2D) -> Result<(), String> {
+        if self.k.cols != k_new.cols || self.v.cols != v_new.cols || k_new.rows != v_new.rows {
+            return Err("LayerKvCache append shape mismatch.".to_string());
+        }
+        self.k.rows += k_new.rows;
+        self.k.data.extend_from_slice(&k_new.data);
+        self.v.rows += v_new.rows;
+        self.v.data.extend_from_slice(&v_new.data);
+        Ok(())
+    }
+}
+
+/// Applies rotary position embeddings (RoPE) per head of `head_dim` to `[seq_len, num_heads * head_dim]`.
+pub fn apply_rope_heads(x: &Tensor2D, head_dim: usize, start_pos: usize, theta: f32) -> Tensor2D {
     let mut out = x.clone();
-    let half = x.cols / 2;
+    let num_heads = x.cols / head_dim;
+    let half = head_dim / 2;
     for t in 0..x.rows {
         let pos = (start_pos + t) as f32;
-        for i in 0..half {
-            let freq = 1.0 / theta.powf((2 * i) as f32 / (x.cols as f32));
-            let angle = pos * freq;
-            let (sin_a, cos_a) = angle.sin_cos();
-            let x0 = x.get(t, i);
-            let x1 = x.get(t, i + half);
-            out.set(t, i, x0 * cos_a - x1 * sin_a);
-            out.set(t, i + half, x0 * sin_a + x1 * cos_a);
+        for h in 0..num_heads {
+            let base = h * head_dim;
+            for i in 0..half {
+                let freq = 1.0 / theta.powf((2 * i) as f32 / (head_dim as f32));
+                let angle = pos * freq;
+                let (sin_a, cos_a) = angle.sin_cos();
+                let x0 = x.get(t, base + i);
+                let x1 = x.get(t, base + i + half);
+                out.set(t, base + i, x0 * cos_a - x1 * sin_a);
+                out.set(t, base + i + half, x0 * sin_a + x1 * cos_a);
+            }
         }
     }
     out
 }
 
-/// One composable transformer block with KV-preserving Gated Expert placement
-/// (attached to `q_proj`, `o_proj`, and `MLP`, leaving `k_proj`/`v_proj` on the trunk).
+fn slice_head(x: &Tensor2D, head_idx: usize, head_dim: usize) -> Tensor2D {
+    let start_col = head_idx * head_dim;
+    let mut data = Vec::with_capacity(x.rows * head_dim);
+    for r in 0..x.rows {
+        let row_start = r * x.cols + start_col;
+        data.extend_from_slice(&x.data[row_start..row_start + head_dim]);
+    }
+    Tensor2D {
+        rows: x.rows,
+        cols: head_dim,
+        data,
+    }
+}
+
+/// One composable transformer block with true GQA shapes (`num_q_heads` / `num_kv_heads`)
+/// and KV-preserving Gated Expert placement (`q_proj`, `o_proj`, `MLP` only).
 #[derive(Debug, Clone)]
 pub struct TransformerBlock {
     pub layer_idx: usize,
+    pub num_q_heads: usize,
+    pub num_kv_heads: usize,
+    pub head_dim: usize,
     pub use_rope: bool,
     pub norm1: Vec<f32>,
     pub norm2: Vec<f32>,
     pub w_q: Tensor2D,
+    /// Shape `[hidden_size, num_kv_heads * head_dim]` (matches SmolLM3-3B `2048 x 512`).
     pub w_k: Tensor2D,
+    /// Shape `[hidden_size, num_kv_heads * head_dim]` (matches SmolLM3-3B `2048 x 512`).
     pub w_v: Tensor2D,
     pub w_o: Tensor2D,
     pub w_gate: Tensor2D,
@@ -48,24 +105,34 @@ pub struct TransformerBlock {
 }
 
 impl TransformerBlock {
-    pub fn new_seeded(cfg: &ModelConfig, layer_idx: usize, expert_rank: usize, initial_slots: usize) -> Self {
+    pub fn new_seeded(
+        cfg: &ModelConfig,
+        layer_idx: usize,
+        expert_rank: usize,
+        initial_slots: usize,
+    ) -> Self {
         let d = cfg.hidden_size;
+        let q_dim = cfg.num_attention_heads * cfg.head_dim;
+        let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
         let inter = cfg.intermediate_size;
         let base_seed = (layer_idx as u64 + 1) * 100;
         Self {
             layer_idx,
+            num_q_heads: cfg.num_attention_heads,
+            num_kv_heads: cfg.num_key_value_heads,
+            head_dim: cfg.head_dim,
             use_rope: cfg.uses_rope(layer_idx),
             norm1: vec![1.0; d],
             norm2: vec![1.0; d],
-            w_q: Tensor2D::seeded(d, d, base_seed + 1, 0.05),
-            w_k: Tensor2D::seeded(d, d, base_seed + 2, 0.05),
-            w_v: Tensor2D::seeded(d, d, base_seed + 3, 0.05),
-            w_o: Tensor2D::seeded(d, d, base_seed + 4, 0.05),
+            w_q: Tensor2D::seeded(d, q_dim, base_seed + 1, 0.05),
+            w_k: Tensor2D::seeded(d, kv_dim, base_seed + 2, 0.05),
+            w_v: Tensor2D::seeded(d, kv_dim, base_seed + 3, 0.05),
+            w_o: Tensor2D::seeded(q_dim, d, base_seed + 4, 0.05),
             w_gate: Tensor2D::seeded(d, inter, base_seed + 5, 0.05),
             w_up: Tensor2D::seeded(d, inter, base_seed + 6, 0.05),
             w_down: Tensor2D::seeded(inter, d, base_seed + 7, 0.05),
-            q_experts: GatedExpertBank::new(d, d, expert_rank, 2, initial_slots),
-            o_experts: GatedExpertBank::new(d, d, expert_rank, 2, initial_slots),
+            q_experts: GatedExpertBank::new(d, q_dim, expert_rank, 2, initial_slots),
+            o_experts: GatedExpertBank::new(q_dim, d, expert_rank, 2, initial_slots),
             mlp_experts: GatedExpertBank::new(d, d, expert_rank, 2, initial_slots),
         }
     }
@@ -76,24 +143,65 @@ impl TransformerBlock {
         x: &Tensor2D,
         start_pos: usize,
     ) -> Result<Tensor2D, String> {
+        self.forward_with_kv(backend, x, start_pos, None)
+    }
+
+    /// Runs GQA attention with optional zero-copy `LayerKvCache` via `split_kv_lse`.
+    pub fn forward_with_kv<B: TensorBackend>(
+        &mut self,
+        backend: &B,
+        x: &Tensor2D,
+        start_pos: usize,
+        kv_cache: Option<&mut LayerKvCache>,
+    ) -> Result<Tensor2D, String> {
         let h = backend.rms_norm(x, &self.norm1, 1e-6)?;
 
         let q_base = backend.matmul(&h, &self.w_q)?;
         let (q_delta, _) = self.q_experts.forward(backend, &h)?;
         let q_raw = backend.add(&q_base, &q_delta)?;
         let k_raw = backend.matmul(&h, &self.w_k)?;
-        let v = backend.matmul(&h, &self.w_v)?;
+        let v_new = backend.matmul(&h, &self.w_v)?;
 
-        let (q, k) = if self.use_rope {
+        let (q, k_new) = if self.use_rope {
             (
-                apply_rope(&q_raw, start_pos, 10_000.0),
-                apply_rope(&k_raw, start_pos, 10_000.0),
+                apply_rope_heads(&q_raw, self.head_dim, start_pos, 10_000.0),
+                apply_rope_heads(&k_raw, self.head_dim, start_pos, 10_000.0),
             )
         } else {
             (q_raw, k_raw)
         };
 
-        let attn = backend.sdpa(&q, &k, &v, Some(0))?;
+        let group_size = (self.num_q_heads / self.num_kv_heads.max(1)).max(1);
+        let q_dim = self.num_q_heads * self.head_dim;
+        let mut attn = Tensor2D::zeros(x.rows, q_dim);
+
+        for qh in 0..self.num_q_heads {
+            let kvh = qh / group_size;
+            let q_h = slice_head(&q, qh, self.head_dim);
+            let k_suf = slice_head(&k_new, kvh, self.head_dim);
+            let v_suf = slice_head(&v_new, kvh, self.head_dim);
+
+            let head_out = match kv_cache.as_deref() {
+                Some(cache) if cache.seq_len() > 0 => {
+                    let k_pre = slice_head(&cache.k, kvh, self.head_dim);
+                    let v_pre = slice_head(&cache.v, kvh, self.head_dim);
+                    backend.split_kv_lse(&q_h, &k_pre, &v_pre, &k_suf, &v_suf, true)?
+                }
+                _ => backend.sdpa(&q_h, &k_suf, &v_suf, Some(0))?,
+            };
+
+            let col_off = qh * self.head_dim;
+            for r in 0..x.rows {
+                for c in 0..self.head_dim {
+                    attn.set(r, col_off + c, head_out.get(r, c));
+                }
+            }
+        }
+
+        if let Some(cache) = kv_cache {
+            cache.append(&k_new, &v_new)?;
+        }
+
         let o_base = backend.matmul(&attn, &self.w_o)?;
         let (o_delta, _) = self.o_experts.forward(backend, &attn)?;
         let o = backend.add(&o_base, &o_delta)?;

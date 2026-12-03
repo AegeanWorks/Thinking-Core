@@ -173,9 +173,9 @@ impl GatedExpertBank {
         for r in 0..probs.rows {
             let mut best_c = 0;
             let mut best_v = f32::NEG_INFINITY;
-            for c in 0..probs.cols {
+            for (c, mean_slot) in mean_p.iter_mut().enumerate().take(probs.cols) {
                 let p = probs.get(r, c);
-                mean_p[c] += p;
+                *mean_slot += p;
                 if p > best_v {
                     best_v = p;
                     best_c = c;

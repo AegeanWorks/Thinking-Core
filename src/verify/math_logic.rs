@@ -16,7 +16,7 @@ pub fn generate_procedural_puzzle(seed: u64) -> ProceduralPuzzle {
     let a = ((seed.wrapping_mul(6364136223846793005).wrapping_add(1) >> 32) % 17 + 3) as i64;
     let b = ((seed.wrapping_mul(1442695040888963407).wrapping_add(7) >> 32) % 19 + 2) as i64;
     let limit = ((seed >> 8) % 25 + 15) as i64;
-    let strict = seed % 2 == 0;
+    let strict = seed.is_multiple_of(2);
 
     // Count integers x in [1, limit] (or [1, limit) if strict) such that (a * x + b) is even.
     let upper = if strict { limit - 1 } else { limit };

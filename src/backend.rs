@@ -151,7 +151,7 @@ impl CpuBackend {
         let mut out = Tensor2D::zeros(q.rows, dv);
         let mut lse = vec![f32::NEG_INFINITY; q.rows];
 
-        for i in 0..q.rows {
+        for (i, lse_slot) in lse.iter_mut().enumerate().take(q.rows) {
             let max_j = match causal_offset {
                 Some(off) => (off + i + 1).min(k.rows),
                 None => k.rows,
@@ -177,7 +177,7 @@ impl CpuBackend {
                 *s = (*s - row_max).exp();
                 sum_exp += *s;
             }
-            lse[i] = row_max + sum_exp.ln();
+            *lse_slot = row_max + sum_exp.ln();
             let inv_sum = 1.0 / sum_exp;
             for (j, w) in scores.iter().enumerate() {
                 let p = *w * inv_sum;

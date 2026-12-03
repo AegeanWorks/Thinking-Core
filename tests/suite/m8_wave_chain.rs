@@ -107,3 +107,47 @@ fn wave_chain_anchor_pinned_eviction_never_drops_latest_verified_anchors() {
     assert!(chain.get(12).is_some(), "Current head must stay pinned");
     assert!(chain.verify_chain_integrity().is_ok());
 }
+
+#[test]
+fn wave_chain_reconstructs_multi_slot_active_deltas_exactly() {
+    use thinking_core::engine::wave_chain::NodePayload;
+
+    let cfg = ModelConfig::micro_test();
+    let mut model = ThinkingCoreModel::new_seeded(cfg, 4, 2);
+    let top = model.blocks.len() - 1;
+    let mut opt = OptimizerState::zeros(4);
+
+    let genesis = TopHalfSnapshot::capture(&model, &opt);
+    let mut chain = WaveChain::new(genesis, 0, 0, 16);
+
+    // v1 mutates slot 0 -> stored as compact ActiveSlotDelta.
+    model.blocks[top].mlp_experts.experts[0].b.data[0] = 1.25;
+    opt.step = 1;
+    let v1 = chain.commit_node(
+        TopHalfSnapshot::capture(&model, &opt),
+        0,
+        0,
+        VerificationTier::Tier1Kl,
+        vec!["t1".into()],
+    );
+    assert!(matches!(chain.get(v1).unwrap().payload, NodePayload::ActiveSlotDelta(_)));
+
+    // v2 mutates slot 1 -> stored as compact ActiveSlotDelta.
+    model.blocks[top].mlp_experts.experts[1].b.data[0] = -2.5;
+    opt.step = 2;
+    let v2 = chain.commit_node(
+        TopHalfSnapshot::capture(&model, &opt),
+        0,
+        1,
+        VerificationTier::Tier1Kl,
+        vec!["t2".into()],
+    );
+    assert!(matches!(chain.get(v2).unwrap().payload, NodePayload::ActiveSlotDelta(_)));
+
+    // Reconstructing v2 must contain BOTH v1's slot-0 change AND v2's slot-1 change!
+    let rec = chain.reconstruct_snapshot(v2).unwrap();
+    let mlp = &rec.mlp_snaps.last().unwrap().bank;
+    assert!((mlp.experts[0].b.data[0] - 1.25).abs() < 1e-6);
+    assert!((mlp.experts[1].b.data[0] - (-2.5)).abs() < 1e-6);
+    assert_eq!(rec.optimizer.step, 2);
+}

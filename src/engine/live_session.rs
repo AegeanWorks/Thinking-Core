@@ -170,12 +170,11 @@ impl LiveCoreSession {
         &mut self,
         min_tier: VerificationTier,
     ) -> Result<ChainRollbackReport, String> {
-        let (restored_node, report) = self.chain.rollback_to_last_verified(min_tier)?;
-        restored_node
-            .snapshot
-            .restore_into(&mut self.model, &mut self.optimizer);
-        self.active_slot = restored_node.active_slot;
-        self.weight_version = restored_node.version;
+        let (restored_snap, restored_slot, report) =
+            self.chain.rollback_to_last_verified(min_tier)?;
+        restored_snap.restore_into(&mut self.model, &mut self.optimizer);
+        self.active_slot = restored_slot;
+        self.weight_version = report.restored_version;
         self.replay.quarantine_tasks(&report.poisoned_task_ids);
         Ok(report)
     }

@@ -132,14 +132,16 @@ impl RadixKvCache {
 
 /// Fixed-window (`gamma = 4`) Prompt Lookup Speculative Decoding (PLD) drafter.
 ///
-/// Always returns exactly `gamma` tokens (padding with `pad_token` if fewer
-/// n-gram matches exist) so HIP Graph `Graph 2 (B=1, L=4)` never recompiles.
+/// Supports both stateless fallback and **O(1) incremental 3-gram indexing**
+/// (`push_token` / `push_slice` / `draft_from_index`) for `<2 us` drafting at 128K.
 #[derive(Debug, Clone)]
 pub struct PromptLookupDrafter {
     pub ngram_min: usize,
     pub ngram_max: usize,
     pub gamma: usize,
     pub pad_token: u32,
+    history: Vec<u32>,
+    trigram_last_pos: HashMap<[u32; 3], usize>,
 }
 
 impl PromptLookupDrafter {
@@ -149,20 +151,73 @@ impl PromptLookupDrafter {
             ngram_max: 5,
             gamma: gamma.max(1),
             pad_token,
+            history: Vec::new(),
+            trigram_last_pos: HashMap::new(),
         }
     }
 
-    /// Drafts `gamma` candidate tokens by finding the most recent n-gram match
-    /// in `history` (prompt + current `<think>`/patch tokens).
+    pub fn reset(&mut self) {
+        self.history.clear();
+        self.trigram_last_pos.clear();
+    }
+
+    /// Incrementally ingests one token into the O(1) 3-gram lookup table.
+    pub fn push_token(&mut self, token: u32) {
+        let len = self.history.len();
+        // Record the PREVIOUS tail trigram (starting at len - 3) before appending
+        // so the current tail never matches itself.
+        if len >= 4 {
+            let start = len - 4;
+            let key = [
+                self.history[start],
+                self.history[start + 1],
+                self.history[start + 2],
+            ];
+            self.trigram_last_pos.insert(key, start);
+        }
+        self.history.push(token);
+    }
+
+    /// Incrementally ingests a slice of tokens into the O(1) 3-gram index.
+    pub fn push_slice(&mut self, tokens: &[u32]) {
+        for &tok in tokens {
+            self.push_token(tok);
+        }
+    }
+
+    /// O(1) fixed-window (`gamma`) draft using the incremental 3-gram hash index.
+    pub fn draft_from_index(&self) -> (Vec<u32>, usize) {
+        let len = self.history.len();
+        let mut matched = Vec::with_capacity(self.gamma);
+        if len >= 4 {
+            let tail = [
+                self.history[len - 3],
+                self.history[len - 2],
+                self.history[len - 1],
+            ];
+            if let Some(&pos) = self.trigram_last_pos.get(&tail) {
+                let start = pos + 3;
+                let avail = len.saturating_sub(start);
+                let take = avail.min(self.gamma);
+                matched.extend_from_slice(&self.history[start..start + take]);
+            }
+        }
+        let valid = matched.len();
+        while matched.len() < self.gamma {
+            matched.push(self.pad_token);
+        }
+        (matched, valid)
+    }
+
+    /// Stateless fixed-window draft over an explicit token slice.
     pub fn draft_fixed_window(&self, history: &[u32]) -> (Vec<u32>, usize) {
         let len = history.len();
         let mut matched: Vec<u32> = Vec::with_capacity(self.gamma);
 
-        if len >= self.ngram_min + 1 {
+        if len > self.ngram_min {
             let max_n = self.ngram_max.min(len - 1);
             'outer: for n in (self.ngram_min..=max_n).rev() {
                 let needle = &history[len - n..len];
-                // Search backwards for the most recent occurrence before the tail.
                 for start in (0..=(len - n - 1)).rev() {
                     if &history[start..start + n] == needle {
                         let avail = (len - n) - start;

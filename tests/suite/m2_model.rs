@@ -79,3 +79,33 @@ fn safetensors_header_parser_reads_valid_payload_offset() {
     assert_eq!(parsed.data_offset, 8 + json.len());
     assert!(parsed.header_json.contains("model.norm.weight"));
 }
+
+#[test]
+fn gqa_block_shapes_and_incremental_kv_cache_match_full_forward() {
+    use thinking_core::model::parts::{LayerKvCache, TransformerBlock};
+
+    let b = CpuBackend;
+    let cfg = ModelConfig::micro_test(); // 4 Q heads, 2 KV heads, head_dim=8 -> kv_dim=16
+    let mut block_full = TransformerBlock::new_seeded(&cfg, 0, 4, 2);
+    let mut block_inc = block_full.clone();
+
+    assert_eq!(block_full.w_k.cols, cfg.num_key_value_heads * cfg.head_dim);
+    assert_eq!(block_full.w_v.cols, cfg.num_key_value_heads * cfg.head_dim);
+
+    let x_all = Tensor2D::seeded(6, cfg.hidden_size, 88, 0.4);
+    let out_full = block_full.forward(&b, &x_all, 0).unwrap();
+
+    // Prefill first 4 tokens, then decode last 2 tokens incrementally using LayerKvCache.
+    let x_pre = Tensor2D::new(4, cfg.hidden_size, x_all.data[0..4 * cfg.hidden_size].to_vec()).unwrap();
+    let x_suf = Tensor2D::new(2, cfg.hidden_size, x_all.data[4 * cfg.hidden_size..].to_vec()).unwrap();
+    let mut kv = LayerKvCache::empty(cfg.num_key_value_heads * cfg.head_dim);
+
+    let _out_pre = block_inc.forward_with_kv(&b, &x_pre, 0, Some(&mut kv)).unwrap();
+    assert_eq!(kv.seq_len(), 4);
+    let out_suf = block_inc.forward_with_kv(&b, &x_suf, 4, Some(&mut kv)).unwrap();
+    assert_eq!(kv.seq_len(), 6);
+
+    let expected_suf = Tensor2D::new(2, cfg.hidden_size, out_full.data[4 * cfg.hidden_size..].to_vec()).unwrap();
+    let diff = expected_suf.max_abs_diff(&out_suf).unwrap();
+    assert!(diff < 1e-5, "Incremental GQA Split-KV diverged from full forward: {diff}");
+}

@@ -98,3 +98,18 @@ fn procedural_math_perturbation_and_zpd_curriculum_guards() {
     assert!(filter.accept_candidate("fn foo(x) { x + 1 }", false, 2, 4).is_ok());
     assert!(filter.accept_candidate("fn bar(y) { y + 1 }", false, 2, 4).is_err());
 }
+
+#[test]
+fn stateful_o1_pld_drafter_indexes_incrementally_and_drafts_fixed_window() {
+    let mut drafter = PromptLookupDrafter::new(4, 0);
+    drafter.push_slice(&[10, 20, 30, 40, 50, 60, 70, 10, 20, 30]);
+    let (draft, valid) = drafter.draft_from_index();
+    assert_eq!(draft, vec![40, 50, 60, 70]);
+    assert_eq!(valid, 4);
+
+    drafter.reset();
+    drafter.push_slice(&[1, 2, 3, 4]);
+    let (empty, valid0) = drafter.draft_from_index();
+    assert_eq!(empty, vec![0, 0, 0, 0]);
+    assert_eq!(valid0, 0);
+}

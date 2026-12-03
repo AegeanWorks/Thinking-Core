@@ -73,7 +73,7 @@ impl ModelConfig {
         if self.no_rope_layer_interval == 0 {
             return true;
         }
-        (layer_idx + 1) % self.no_rope_layer_interval != 0
+        !(layer_idx + 1).is_multiple_of(self.no_rope_layer_interval)
     }
 
     /// Exact KV cache bytes per token for the given element byte width (2 = bf16, 1 = fp8).
