@@ -11,6 +11,7 @@ Pure weight-level, infinitely expandable, 128K-context recursive thinking core i
 ## ⚡ 30-Second Cold-Start Quick Reference
 
 - **Runtime Prerequisites**: Rust `1.85+` / Cargo (Windows & WSL2); optional WSL2 Ubuntu 24.04 + ROCm 7.2.1+ (`librocdxg`) for live AMD RX 9060 XT 16 GB execution.
+- **Agent Quick-Start**: Read [docs/AGENT_GUIDE.md](docs/AGENT_GUIDE.md) for exact Windows/WSL2 commands, file map, `--json` CLI contracts, and guardrails.
 - **Canonical Regression Shield Gate**:
 ```bash
 cargo +stable-x86_64-pc-windows-gnu test
