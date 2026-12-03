@@ -49,6 +49,11 @@ impl TransactionalSnapshot {
         candidate_bank: &mut GatedExpertBank,
         alpha: f32,
     ) -> Result<(), String> {
+        if !alpha.is_finite() || !(0.0..=1.0).contains(&alpha) {
+            return Err(format!(
+                "Invalid dampening factor alpha={alpha}: must be finite and within [0.0, 1.0]."
+            ));
+        }
         if self.bank.experts.len() != candidate_bank.experts.len() {
             return Err("Cannot dampen across mismatched expert slot counts.".to_string());
         }

@@ -97,17 +97,35 @@ impl RadixKvCache {
         self.pages.len()
     }
 
+    /// Returns true if any cached page references a parent `page_id` no longer present.
+    pub fn has_orphan_pages(&self) -> bool {
+        let present: std::collections::HashSet<usize> =
+            self.pages.values().map(|p| p.page_id).collect();
+        self.pages
+            .keys()
+            .any(|(parent, _)| parent.is_some_and(|pid| !present.contains(&pid)))
+    }
+
+    /// Deterministic leaf-only LRU eviction: never evicts a parent that still has children.
     fn evict_if_full(&mut self) {
         if self.pages.len() < self.max_pages {
             return;
         }
-        if let Some(oldest_key) = self
+        let parents_with_children: std::collections::HashSet<usize> = self
+            .pages
+            .keys()
+            .filter_map(|(parent, _)| *parent)
+            .collect();
+
+        let victim_key = self
             .pages
             .iter()
-            .min_by_key(|(_, page)| page.last_access)
-            .map(|(k, _)| k.clone())
-        {
-            self.pages.remove(&oldest_key);
+            .filter(|(_, page)| !parents_with_children.contains(&page.page_id))
+            .min_by_key(|(_, page)| (page.last_access, page.page_id))
+            .map(|(k, _)| k.clone());
+
+        if let Some(key) = victim_key {
+            self.pages.remove(&key);
         }
     }
 }

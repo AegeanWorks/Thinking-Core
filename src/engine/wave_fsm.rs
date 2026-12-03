@@ -26,6 +26,7 @@ pub enum WaveEvent {
     UpdateApplied { alpha: f32 },
     Tier1Verdict(GateVerdict),
     ExpertSpawned,
+    ExpertSpawnFailed,
 }
 
 /// Side-effect command emitted by the pure FSM for the Imperative Shell to execute.
@@ -51,6 +52,11 @@ pub fn transition(state: WaveState, event: WaveEvent) -> Result<(WaveState, Shel
         (WaveState::RollingOut { wave, micro_wave }, WaveEvent::RolloutsVerified { passed, total }) => {
             if total == 0 {
                 return Err("RolloutsVerified requires total > 0.".to_string());
+            }
+            if passed > total {
+                return Err(format!(
+                    "RolloutsVerified impossible counts: passed ({passed}) > total ({total})."
+                ));
             }
             if passed == 0 {
                 Ok((
@@ -82,15 +88,29 @@ pub fn transition(state: WaveState, event: WaveEvent) -> Result<(WaveState, Shel
             WaveState::Idle { wave, micro_wave },
             ShellEffect::None,
         )),
-        (WaveState::Verified { wave, micro_wave, .. }, WaveEvent::UpdateApplied { alpha }) => Ok((
+        (WaveState::Verified { wave, micro_wave, .. }, WaveEvent::UpdateApplied { alpha }) => {
+            if !alpha.is_finite() || alpha <= 0.0 || alpha > 1.0 {
+                return Err(format!(
+                    "UpdateApplied requires finite alpha in (0.0, 1.0], got {alpha}."
+                ));
+            }
+            Ok((
+                WaveState::CandidateReady {
+                    wave,
+                    micro_wave,
+                    alpha,
+                },
+                ShellEffect::None,
+            ))
+        }
+        (
             WaveState::CandidateReady {
                 wave,
                 micro_wave,
-                alpha,
+                alpha: current_alpha,
             },
-            ShellEffect::None,
-        )),
-        (WaveState::CandidateReady { wave, micro_wave, .. }, WaveEvent::Tier1Verdict(verdict)) => {
+            WaveEvent::Tier1Verdict(verdict),
+        ) => {
             match verdict {
                 GateVerdict::Commit { .. } => {
                     let next_mw = micro_wave + 1;
@@ -104,14 +124,21 @@ pub fn transition(state: WaveState, event: WaveEvent) -> Result<(WaveState, Shel
                         },
                     ))
                 }
-                GateVerdict::Dampen { next_alpha, .. } => Ok((
-                    WaveState::CandidateReady {
-                        wave,
-                        micro_wave,
-                        alpha: next_alpha,
-                    },
-                    ShellEffect::ApplyDampening { next_alpha },
-                )),
+                GateVerdict::Dampen { next_alpha, .. } => {
+                    if !next_alpha.is_finite() || next_alpha <= 0.0 || next_alpha >= current_alpha {
+                        return Err(format!(
+                            "Dampen requires strictly decreasing finite 0 < next_alpha ({next_alpha}) < current_alpha ({current_alpha})."
+                        ));
+                    }
+                    Ok((
+                        WaveState::CandidateReady {
+                            wave,
+                            micro_wave,
+                            alpha: next_alpha,
+                        },
+                        ShellEffect::ApplyDampening { next_alpha },
+                    ))
+                }
                 GateVerdict::Rollback { .. } => Ok((
                     WaveState::Idle { wave, micro_wave },
                     ShellEffect::RestoreSnapshot,
@@ -134,6 +161,10 @@ pub fn transition(state: WaveState, event: WaveEvent) -> Result<(WaveState, Shel
                 total: 1,
             },
             ShellEffect::SnapshotAndUpdate { alpha: 1.0 },
+        )),
+        (WaveState::AutoGrowPending { wave, micro_wave, .. }, WaveEvent::ExpertSpawnFailed) => Ok((
+            WaveState::Idle { wave, micro_wave },
+            ShellEffect::RestoreSnapshot,
         )),
         (s, e) => Err(format!("Illegal wave FSM transition: {s:?} + {e:?}")),
     }

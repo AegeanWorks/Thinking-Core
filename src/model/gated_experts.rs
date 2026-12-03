@@ -85,10 +85,18 @@ impl GatedExpertBank {
     }
 
     /// Freezes all existing experts during a newly spawned expert's warmup phase.
-    pub fn freeze_existing_for_warmup(&mut self, active_slot: usize) {
+    pub fn freeze_existing_for_warmup(&mut self, active_slot: usize) -> Result<(), String> {
+        if active_slot >= self.experts.len() {
+            return Err(format!(
+                "Cannot freeze for warmup: active_slot {} out of bounds (len={})",
+                active_slot,
+                self.experts.len()
+            ));
+        }
         for exp in &mut self.experts {
             exp.meta.frozen = exp.meta.id != active_slot;
         }
+        Ok(())
     }
 
     /// Unfreezes all experts after warmup.
@@ -229,6 +237,10 @@ impl GatedExpertBank {
                 new_w.set(r, new_col, self.router_weight.get(r, old_col));
             }
         }
+        // Remap masked_slot to its new compacted index (or clear if the masked slot was pruned).
+        self.masked_slot = self
+            .masked_slot
+            .and_then(|old_mask| keep_indices.iter().position(|&idx| idx == old_mask));
         self.experts = new_experts;
         self.router_bias = new_bias;
         self.router_weight = new_w;

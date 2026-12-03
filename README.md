@@ -36,6 +36,7 @@ thinking-core/
 ├── inventory.py              <- AI-compat inventory: kind|name|locator lines (ADR-315)
 ├── demo.py                   <- AI-compat scripted drive: WORLD-DELTA lines (ADR-315)
 ├── configs/                  <- SmolLM3-3B (Apache 2.0) & RX 9060 XT 16 GB VRAM budget
+├── docs/                     <- State-machine inventory, invariants, and transition tables
 ├── scripts/                  <- WSL2 Ubuntu 24.04 + ROCm 7.2+ (`librocdxg`) verify script
 ├── src/                      <- Rust core: model/, engine/, verify/, data/, eval/
 ├── tests/                    <- Consolidated `all.rs` + `suite/` (<100ms CPU tests)

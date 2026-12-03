@@ -85,6 +85,14 @@ impl Tier1KlGate {
 
     /// Evaluates candidate drift and returns Commit, Dampen, Rollback, or AutoGrow.
     pub fn decide(&mut self, kl_drift: f32, current_alpha: f32) -> GateVerdict {
+        if !kl_drift.is_finite() || kl_drift < 0.0 || !current_alpha.is_finite() {
+            return GateVerdict::Rollback {
+                kl_drift,
+                reason: format!(
+                    "Non-finite or invalid KL/alpha (kl={kl_drift}, alpha={current_alpha}); immediate rollback without AutoGrow"
+                ),
+            };
+        }
         if kl_drift <= self.kl_budget {
             self.consecutive_conflicts = 0;
             return GateVerdict::Commit {
