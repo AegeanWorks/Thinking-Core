@@ -254,4 +254,16 @@ fn audit_regressions_mcnemar_benchmark_and_rust_extraction() {
     let rep_nan = mcnemar_from_counts(c_neg, f64::NAN);
     assert_eq!(rep_nan.verdict, McNemarVerdict::Inconclusive);
     assert!(!rep_nan.to_json().contains("NaN"));
+
+    // 6. Bundled Anvil validation & locked_test suites parse cleanly and are 100% disjoint.
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("benchmarks");
+    let val_txt = std::fs::read_to_string(root.join("anvil_val.jsonl")).unwrap();
+    let test_txt = std::fs::read_to_string(root.join("anvil_locked_test.jsonl")).unwrap();
+    let anvil_val = parse_external_suite_jsonl(&val_txt).unwrap();
+    let anvil_test = parse_external_suite_jsonl(&test_txt).unwrap();
+    assert_eq!(anvil_val.len(), 68);
+    assert_eq!(anvil_test.len(), 67);
+    let v_ids: HashSet<_> = anvil_val.iter().map(|t| t.id.as_str()).collect();
+    let t_ids: HashSet<_> = anvil_test.iter().map(|t| t.id.as_str()).collect();
+    assert!(v_ids.is_disjoint(&t_ids), "Anvil val and locked_test suites must be disjoint");
 }

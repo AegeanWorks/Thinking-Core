@@ -143,3 +143,47 @@ fn analytical_lora_ab_and_rmsnorm_gradients_match_finite_differences() {
     let loss1 = forward_loss_f64(&a_new_f64, &b_new_f64) as f32;
     assert!(loss1 < loss0, "AdamW step must decrease loss: {loss0} -> {loss1}");
 }
+
+#[test]
+fn cpo_simpo_grad_scales_match_f64_central_finite_differences() {
+    use thinking_core::engine::cpo_simpo::{cpo_simpo_grad_scales, cpo_simpo_loss};
+
+    let cases = [
+        (-12.4f32, 10usize, -18.7f32, 14usize, 2.0f32, 0.5f32, 1.0f32), // positive margin
+        (-24.0f32, 12usize, -15.0f32, 15usize, 2.0f32, 0.5f32, 0.5f32), // negative margin
+        (-1.0f32, 4usize, -200.0f32, 4usize, 2.5f32, 0.5f32, 1.0f32),   // large positive margin
+        (-200.0f32, 4usize, -1.0f32, 4usize, 2.5f32, 0.5f32, 1.0f32),   // large negative margin
+    ];
+    let h = 1e-5f64;
+    let loss_f64 = |cw: f64, w: usize, cl: f64, l: usize, beta: f64, gamma: f64, sft: f64| -> f64 {
+        let aw = cw / w as f64;
+        let al = cl / l as f64;
+        let m = beta * (aw - al) - gamma;
+        let pref = if m >= 0.0 {
+            (1.0 + (-m).exp()).ln()
+        } else {
+            -m + (1.0 + m.exp()).ln()
+        };
+        pref - sft * aw
+    };
+
+    for (cw, w, cl, l, beta, gamma, sft) in cases {
+        let (loss, win_scale, lose_scale) = cpo_simpo_grad_scales(cw, w, cl, l, beta, gamma, sft);
+        let ref_loss = cpo_simpo_loss(cw, w, cl, l, beta, gamma, sft);
+        assert!(loss.is_finite() && win_scale.is_finite() && lose_scale.is_finite());
+        assert!((loss - ref_loss).abs() < 1e-4, "loss mismatch: {loss} vs {ref_loss}");
+        assert!(win_scale >= 0.0 && lose_scale <= 0.0);
+
+        // dL / d(chosen_logp_sum) = -win_scale; dL / d(rejected_logp_sum) = -lose_scale
+        let fd_w = (loss_f64(cw as f64 + h, w, cl as f64, l, beta as f64, gamma as f64, sft as f64)
+            - loss_f64(cw as f64 - h, w, cl as f64, l, beta as f64, gamma as f64, sft as f64))
+            / (2.0 * h);
+        let fd_l = (loss_f64(cw as f64, w, cl as f64 + h, l, beta as f64, gamma as f64, sft as f64)
+            - loss_f64(cw as f64, w, cl as f64 - h, l, beta as f64, gamma as f64, sft as f64))
+            / (2.0 * h);
+        let err_w = ((-win_scale as f64) - fd_w).abs() / fd_w.abs().max(1e-3);
+        let err_l = ((-lose_scale as f64) - fd_l).abs() / fd_l.abs().max(1e-3);
+        assert!(err_w < 1e-5, "win_scale fd mismatch: got {} vs {}", -win_scale, fd_w);
+        assert!(err_l < 1e-5, "lose_scale fd mismatch: got {} vs {}", -lose_scale, fd_l);
+    }
+}

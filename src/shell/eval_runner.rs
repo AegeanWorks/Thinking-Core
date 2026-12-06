@@ -231,7 +231,8 @@ pub mod rocm_eval {
     }
 
     impl EvalGpuCtx<'_> {
-        fn generate(
+        /// Pure M=1 Static HIP Graph decode (no PLD) used for the canonical throughput probe.
+        fn generate_no_pld(
             &mut self,
             prompt_text: &str,
             max_tokens: usize,
@@ -240,9 +241,20 @@ pub mod rocm_eval {
             if prompt_ids.is_empty() {
                 return Err("Empty eval prompt.".to_string());
             }
-            let next_id =
-                self.model
-                    .forward_step_gpu_argmax(self.gpu, &prompt_ids, 0, self.caches, self.ws)?;
+            // Chunk long prompts (e.g. 16K-token needle-in-a-haystack) in 512-token blocks
+            // so GpuWorkspace stays compact while exercising the full KV cache.
+            let mut prefill_pos = 0usize;
+            let mut next_id = 0u32;
+            for chunk in prompt_ids.chunks(512) {
+                next_id = self.model.forward_step_gpu_argmax(
+                    self.gpu,
+                    chunk,
+                    prefill_pos,
+                    self.caches,
+                    self.ws,
+                )?;
+                prefill_pos += chunk.len();
+            }
             let need_recapture = self.model.can_graph_decode()
                 && self
                     .graph
@@ -283,6 +295,67 @@ pub mod rocm_eval {
             let text = self.tok.decode(&generated, true);
             Ok((text, generated.len(), secs))
         }
+
+        /// Bit-exact greedy decode accelerated with Static HIP Graph + PLD (`gamma=4`).
+        fn generate(
+            &mut self,
+            prompt_text: &str,
+            max_tokens: usize,
+        ) -> Result<(String, usize, f64), String> {
+            use crate::backend_rocm::GpuGreedySpecBackend;
+            use crate::engine::spec_decode::run_greedy_speculative_streaming;
+
+            let prompt_ids = self.tok.encode(prompt_text);
+            if prompt_ids.is_empty() {
+                return Err("Empty eval prompt.".to_string());
+            }
+            // Chunk long prompts (e.g. 16K-token needle-in-a-haystack) in 512-token blocks
+            // so GpuWorkspace stays compact while exercising the full KV cache.
+            let mut prefill_pos = 0usize;
+            let mut next_id = 0u32;
+            for chunk in prompt_ids.chunks(512) {
+                next_id = self.model.forward_step_gpu_argmax(
+                    self.gpu,
+                    chunk,
+                    prefill_pos,
+                    self.caches,
+                    self.ws,
+                )?;
+                prefill_pos += chunk.len();
+            }
+            let need_recapture = self.model.can_graph_decode()
+                && self
+                    .graph
+                    .as_ref()
+                    .is_none_or(|g| !g.matches_model(self.ws, self.caches, self.model));
+            if need_recapture {
+                *self.graph = self
+                    .model
+                    .capture_decode_graph(self.gpu, self.caches, self.ws)
+                    .ok();
+            }
+            let t0 = Instant::now();
+            let mut spec_backend = GpuGreedySpecBackend {
+                model: self.model,
+                gpu: self.gpu,
+                caches: self.caches,
+                ws: self.ws,
+                decode_graph: self.graph.as_ref(),
+            };
+            let spec = run_greedy_speculative_streaming(
+                &mut spec_backend,
+                &prompt_ids,
+                next_id,
+                prompt_ids.len(),
+                max_tokens,
+                4,
+                self.eos,
+                |_| {},
+            )?;
+            let secs = t0.elapsed().as_secs_f64().max(1e-6);
+            let text = self.tok.decode(&spec.tokens, true);
+            Ok((text, spec.tokens.len(), secs))
+        }
     }
 
     /// Complete output of one live GPU evaluation run.
@@ -315,7 +388,21 @@ pub mod rocm_eval {
         opts: &EvalOptions,
     ) -> Result<EvalRunOutput, String> {
         let active_experts = model.has_any_nonzero_experts();
-        let max_seq = (opts.max_tokens + 512).max(1024);
+        let external_tasks = if let Some(sp) = opts.suite_path.as_deref() {
+            let text = std::fs::read_to_string(sp)
+                .map_err(|e| format!("Failed reading external suite '{}': {e}", sp.display()))?;
+            parse_external_suite_jsonl(&text)?
+        } else {
+            Vec::new()
+        };
+        let max_ext_prompt = external_tasks
+            .iter()
+            .map(|t| tok.encode(&format_smollm3_chat(None, &t.prompt, opts.think)).len())
+            .max()
+            .unwrap_or(0);
+        let max_seq = (max_ext_prompt + opts.max_tokens + 64)
+            .max(opts.max_tokens + 512)
+            .max(1024);
         let mut caches = model.new_gpu_kv_caches(max_seq)?;
         let mut ws = GpuWorkspace::allocate(&model.config, 512)?;
         let mut graph: Option<GpuDecodeGraph> = None;
@@ -334,13 +421,6 @@ pub mod rocm_eval {
             .into_iter()
             .take(opts.code_count)
             .collect();
-        let external_tasks = if let Some(sp) = opts.suite_path.as_deref() {
-            let text = std::fs::read_to_string(sp)
-                .map_err(|e| format!("Failed reading external suite '{}': {e}", sp.display()))?;
-            parse_external_suite_jsonl(&text)?
-        } else {
-            Vec::new()
-        };
         let mut math_passed = 0usize;
         let mut math_total = puzzles.len();
         let mut pair_passed = 0usize;
@@ -364,8 +444,8 @@ pub mod rocm_eval {
                 "Explain Rust ownership, borrowing, and lifetimes in three concise sentences.",
                 false,
             );
-            let _ = ctx.generate(&probe_prompt, 16)?;
-            let (_, probe_toks, probe_secs) = ctx.generate(&probe_prompt, 128)?;
+            let _ = ctx.generate_no_pld(&probe_prompt, 16)?;
+            let (_, probe_toks, probe_secs) = ctx.generate_no_pld(&probe_prompt, 128)?;
             let pure_tps = probe_toks as f64 / probe_secs;
 
             // 2. Held-out procedural math puzzles.
@@ -420,7 +500,9 @@ pub mod rocm_eval {
                 }
             }
 
-            // 4. Held-out Rust coding tasks (compiled + tested in sandboxed temp dir).
+            // 4. Held-out Rust coding tasks: overlap `rustc` compilation on background threads
+            // while the GPU immediately decodes the next task (zero GPU idle time).
+            let mut rust_jobs = Vec::with_capacity(rust_tasks.len());
             for task in &rust_tasks {
                 let prompt = format_smollm3_chat(None, task.prompt, opts.think);
                 let (resp, n, s) = ctx.generate(&prompt, opts.max_tokens)?;
@@ -429,13 +511,23 @@ pub mod rocm_eval {
                 if strip_think_block(&resp).is_none() {
                     truncated_thoughts += 1;
                 }
-                let ver = verify_rust_code_sandboxed(&resp, task.test_harness);
-                outcomes.push((task.id.to_string(), ver.passed));
+                let task_id = task.id.to_string();
+                let harness = task.test_harness;
+                let handle = std::thread::spawn(move || {
+                    (task_id, verify_rust_code_sandboxed(&resp, harness))
+                });
+                rust_jobs.push(handle);
+            }
+            for handle in rust_jobs {
+                let (task_id, ver) = handle
+                    .join()
+                    .map_err(|_| "Rust verifier worker thread panicked.".to_string())?;
+                outcomes.push((task_id.clone(), ver.passed));
                 if ver.passed {
                     code_passed += 1;
                 } else {
                     failures.push(EvalFailure {
-                        task_id: task.id.to_string(),
+                        task_id,
                         category: "rust_code",
                         diagnostics: ver.diagnostics,
                     });

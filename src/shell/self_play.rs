@@ -24,8 +24,12 @@ pub fn load_traces(path: &Path) -> Result<TraceBuffer, String> {
 
 #[cfg(feature = "rocm")]
 pub mod rocm_self_play {
-    use crate::backend_rocm::{GpuLayerKvCache, GpuResidentModel, GpuWorkspace, RocmBackend};
+    use crate::backend_rocm::{
+        GpuDecodeGraph, GpuGreedySpecBackend, GpuLayerKvCache, GpuResidentModel, GpuWorkspace,
+        RocmBackend,
+    };
     use crate::engine::sampler::{sample_next_token, SamplingParams};
+    use crate::engine::spec_decode::run_greedy_speculative_streaming;
     use crate::engine::trace_buffer::{TraceBuffer, VerifiedTrace};
     use crate::eval::benchmark::{math_puzzles_for_split, verify_math_response, EvalSplit};
     use crate::model::tokenizer::{format_smollm3_chat, BpeTokenizer};
@@ -66,12 +70,41 @@ pub mod rocm_self_play {
         tok: &BpeTokenizer,
         caches: &mut [GpuLayerKvCache],
         ws: &mut GpuWorkspace,
+        graph: &mut Option<GpuDecodeGraph>,
         prompt_text: &str,
         max_tokens: usize,
         params: &SamplingParams,
         eos: u32,
     ) -> Result<String, String> {
         let prompt_ids = tok.encode(prompt_text);
+        if params.temperature <= 0.0 {
+            let next_id = model.forward_step_gpu_argmax(gpu, &prompt_ids, 0, caches, ws)?;
+            let need_recapture = model.can_graph_decode()
+                && graph
+                    .as_ref()
+                    .is_none_or(|g| !g.matches_model(ws, caches, model));
+            if need_recapture {
+                *graph = model.capture_decode_graph(gpu, caches, ws).ok();
+            }
+            let mut spec_backend = GpuGreedySpecBackend {
+                model,
+                gpu,
+                caches,
+                ws,
+                decode_graph: graph.as_ref(),
+            };
+            let spec = run_greedy_speculative_streaming(
+                &mut spec_backend,
+                &prompt_ids,
+                next_id,
+                prompt_ids.len(),
+                max_tokens,
+                4,
+                eos,
+                |_| {},
+            )?;
+            return Ok(tok.decode(&spec.tokens, true));
+        }
         let logits = model.forward_last_logits_gpu(gpu, &prompt_ids, 0, caches, ws)?;
         let mut next = sample_next_token(&logits, params, 0)?;
         let mut generated = Vec::with_capacity(max_tokens);
@@ -101,6 +134,7 @@ pub mod rocm_self_play {
         let max_seq = (opts.max_tokens + 512).max(1024);
         let mut caches = model.new_gpu_kv_caches(max_seq)?;
         let mut ws = GpuWorkspace::allocate(&model.config, 512)?;
+        let mut graph: Option<GpuDecodeGraph> = None;
         let eos = tok
             .token_to_id("<|im_end|>")
             .unwrap_or(model.config.eos_token_id);
@@ -131,7 +165,7 @@ pub mod rocm_self_play {
                     }
                 };
                 let reply = sample_reply(
-                    model, gpu, tok, &mut caches, &mut ws, &formatted, opts.max_tokens, &params, eos,
+                    model, gpu, tok, &mut caches, &mut ws, &mut graph, &formatted, opts.max_tokens, &params, eos,
                 )?;
                 if verify_math_response(&reply, puzzle.exact_answer).passed {
                     if win.is_none() {
@@ -179,7 +213,7 @@ pub mod rocm_self_play {
                     }
                 };
                 let reply = sample_reply(
-                    model, gpu, tok, &mut caches, &mut ws, &formatted, opts.max_tokens, &params, eos,
+                    model, gpu, tok, &mut caches, &mut ws, &mut graph, &formatted, opts.max_tokens, &params, eos,
                 )?;
                 if verify_rust_code_sandboxed(&reply, task.test_harness).passed {
                     if win.is_none() {

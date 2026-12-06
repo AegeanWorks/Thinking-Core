@@ -2865,6 +2865,182 @@ impl GpuResidentModel {
         last.gpu_experts.mlp = None;
         Ok(())
     }
+
+    /// Runs frozen layers `0..stop_layer` ONCE for a sequence and returns `x_prefix` (`[rows, d]` F32).
+    /// Because layers `0..stop_layer` are frozen and each transformer block has its own independent KV
+    /// cache, caching `x_prefix` makes multi-step LoRA training over layers `stop_layer..N` mathematically
+    /// identical to full-model forward while skipping `(stop_layer / N)` of all layer compute!
+    pub fn forward_frozen_prefix_gpu(
+        &mut self,
+        gpu: &RocmBackend,
+        token_ids: &[u32],
+        stop_layer: usize,
+        caches: &mut [GpuLayerKvCache],
+        ws: &mut GpuWorkspace,
+    ) -> Result<Vec<f32>, String> {
+        if token_ids.is_empty() {
+            return Err("Cannot run frozen prefix on empty token_ids.".to_string());
+        }
+        if stop_layer > self.blocks.len() || caches.len() != self.blocks.len() {
+            return Err(format!(
+                "Invalid stop_layer={stop_layer} or cache count={} for {} blocks.",
+                caches.len(),
+                self.blocks.len()
+            ));
+        }
+        let rows = token_ids.len();
+        let d = self.config.hidden_size;
+        ws.ensure_rows(&self.config, rows)?;
+
+        let emb = self.embed_token_ids(token_ids)?;
+        if stop_layer == 0 {
+            return Ok(emb);
+        }
+        ws.d_x.upload_f32_slice(&emb)?;
+        for idx in 0..stop_layer {
+            self.blocks[idx].forward_in_place_gpu(gpu, rows, 0, &mut caches[idx], ws)?;
+        }
+        let mut x_prefix = vec![0.0f32; rows * d];
+        ws.d_x.copy_to_f32_slice(&mut x_prefix)?;
+        Ok(x_prefix)
+    }
+
+    /// Runs ONLY trainable layers `start_layer..blocks.len()` starting from cached `x_prefix`,
+    /// capturing each layer's `h_mlp` input (`row_start..rows`), final `x_out`, `final_norm_w`,
+    /// and LM-head logits.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_top_k_from_prefix_gpu(
+        &mut self,
+        gpu: &RocmBackend,
+        x_prefix: &[f32],
+        rows: usize,
+        row_start: usize,
+        start_layer: usize,
+        caches: &mut [GpuLayerKvCache],
+        ws: &mut GpuWorkspace,
+    ) -> Result<TopKLayerActivations, String> {
+        let d = self.config.hidden_size;
+        let vocab = self.config.vocab_size;
+        if rows == 0 || row_start >= rows || x_prefix.len() != rows * d {
+            return Err("Invalid x_prefix/rows/row_start for top-K forward.".to_string());
+        }
+        if start_layer >= self.blocks.len() || caches.len() != self.blocks.len() {
+            return Err(format!(
+                "Invalid start_layer={start_layer} for {} blocks.",
+                self.blocks.len()
+            ));
+        }
+        ws.ensure_rows(&self.config, rows)?;
+        ws.d_x.upload_f32_slice(x_prefix)?;
+
+        let sel_rows = rows - row_start;
+        let num_layers = self.blocks.len() - start_layer;
+        let mut layer_indices = Vec::with_capacity(num_layers);
+        let mut h_mlp_per_layer = Vec::with_capacity(num_layers);
+        let mut h_all_bf16 = vec![0u16; rows * d];
+
+        for idx in start_layer..self.blocks.len() {
+            self.blocks[idx].forward_in_place_gpu(gpu, rows, 0, &mut caches[idx], ws)?;
+            ws.d_h_bf16.copy_to_u16_slice(&mut h_all_bf16)?;
+            let h_sel: Vec<f32> = h_all_bf16[row_start * d..]
+                .iter()
+                .map(|&bits| bf16_to_f32(bits))
+                .collect();
+            layer_indices.push(idx);
+            h_mlp_per_layer.push(h_sel);
+        }
+
+        let mut x_all = vec![0.0f32; rows * d];
+        ws.d_x.copy_to_f32_slice(&mut x_all)?;
+        let x_out = x_all[row_start * d..].to_vec();
+
+        let mut final_norm_w = vec![0.0f32; d];
+        self.final_norm_gpu.copy_to_f32_slice(&mut final_norm_w)?;
+
+        let mut logits = Vec::with_capacity(sel_rows * vocab);
+        let mut row = row_start;
+        while row < rows {
+            let chunk = (rows - row).min(LM_HEAD_BATCH_CHUNK);
+            let row_ptr = unsafe { ws.d_x.ptr.cast::<f32>().add(row * d) };
+            check_hip(
+                unsafe {
+                    tc_rms_norm_f32_to_bf16(
+                        row_ptr,
+                        self.final_norm_gpu.ptr.cast::<f32>(),
+                        ws.d_h_bf16.ptr.cast::<u16>(),
+                        chunk as c_int,
+                        d as c_int,
+                        self.config.rms_norm_eps,
+                        ptr::null_mut(),
+                    )
+                },
+                "tc_rms_norm_f32_to_bf16(topk_final)",
+            )?;
+            gpu.linear_dev(
+                ws.d_h_bf16.ptr as *const c_void,
+                &self.lm_head_gpu,
+                ws.d_logits_batch.ptr,
+                chunk,
+                ptr::null_mut(),
+            )?;
+            let start = logits.len();
+            logits.resize(start + chunk * vocab, 0.0);
+            ws.d_logits_batch.copy_to_f32_slice(&mut logits[start..])?;
+            row += chunk;
+        }
+
+        Ok(TopKLayerActivations {
+            layer_indices,
+            h_mlp_per_layer,
+            rows: sel_rows,
+            hidden_size: d,
+            vocab_size: vocab,
+            x_out,
+            final_norm_w,
+            logits,
+        })
+    }
+
+    /// Snapshots `(A, B)` of the active (last) `mlp_experts` slot across the top `top_k` layers.
+    pub fn snapshot_top_k_mlp_slots_ab(&self, top_k: usize) -> Option<Vec<(Vec<f32>, Vec<f32>)>> {
+        if top_k == 0 || top_k > self.blocks.len() {
+            return None;
+        }
+        let start = self.blocks.len() - top_k;
+        let mut out = Vec::with_capacity(top_k);
+        for block in &self.blocks[start..] {
+            let exp = block.mlp_experts.experts.last()?;
+            out.push((exp.a.data.clone(), exp.b.data.clone()));
+        }
+        Some(out)
+    }
+
+    /// Atomically restores `(A, B)` of the active `mlp_experts` slot across the top `top_k` layers.
+    pub fn restore_top_k_mlp_slots_ab(
+        &mut self,
+        top_k: usize,
+        snap: &[(Vec<f32>, Vec<f32>)],
+    ) -> Result<(), String> {
+        if top_k == 0 || top_k > self.blocks.len() || snap.len() != top_k {
+            return Err("Top-K LoRA snapshot count mismatch.".to_string());
+        }
+        let start = self.blocks.len() - top_k;
+        for (block, (a, b)) in self.blocks[start..].iter_mut().zip(snap.iter()) {
+            let exp = block
+                .mlp_experts
+                .experts
+                .last_mut()
+                .ok_or_else(|| format!("Layer {} has no active mlp_experts slot.", block.layer_idx))?;
+            if exp.a.data.len() != a.len() || exp.b.data.len() != b.len() {
+                return Err(format!("Layer {} LoRA snapshot length mismatch.", block.layer_idx));
+            }
+            exp.a.data.copy_from_slice(a);
+            exp.b.data.copy_from_slice(b);
+            block.mlp_experts.bump_revision();
+            block.gpu_experts.mlp = None;
+        }
+        Ok(())
+    }
 }
 
 /// Captured final-layer activations and logits over answer-token rows for analytical LoRA backprop.
@@ -2874,6 +3050,19 @@ pub struct FinalLayerActivations {
     pub hidden_size: usize,
     pub vocab_size: usize,
     pub h_mlp: Vec<f32>,
+    pub x_out: Vec<f32>,
+    pub final_norm_w: Vec<f32>,
+    pub logits: Vec<f32>,
+}
+
+/// Captured top-K layer `h_mlp` activations, final `x_out`, and LM-head logits for multi-layer LoRA.
+#[derive(Debug, Clone)]
+pub struct TopKLayerActivations {
+    pub layer_indices: Vec<usize>,
+    pub h_mlp_per_layer: Vec<Vec<f32>>,
+    pub rows: usize,
+    pub hidden_size: usize,
+    pub vocab_size: usize,
     pub x_out: Vec<f32>,
     pub final_norm_w: Vec<f32>,
     pub logits: Vec<f32>,

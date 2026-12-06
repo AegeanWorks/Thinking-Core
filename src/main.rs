@@ -1692,13 +1692,18 @@ fn main() -> ExitCode {
             let mut quant_str = "q4".to_string();
             let mut experts_path: Option<PathBuf> = None;
             let mut baseline_path: Option<PathBuf> = None;
+            let mut load_traces_path: Option<PathBuf> = None;
             let mut save_traces_path: Option<PathBuf> = None;
             let mut save_cand_path: Option<PathBuf> = None;
             let mut train_math = 8usize;
             let mut train_code = 4usize;
             let mut samples = 2usize;
-            let mut steps = 4usize;
+            let mut steps = 8usize;
+            let mut train_layers = 6usize;
             let mut lr = 5e-4f32;
+            let mut cpo_beta = 2.0f32;
+            let mut cpo_gamma = 0.5f32;
+            let mut sft_weight = 1.0f32;
             let mut eval_math = 30usize;
             let mut eval_pairs = 10usize;
             let mut eval_code = 15usize;
@@ -1742,7 +1747,8 @@ fn main() -> ExitCode {
                         }
                         i += 2;
                     }
-                    "--experts" | "--baseline" | "--save-traces" | "--save-candidate" => {
+                    "--experts" | "--baseline" | "--load-traces" | "--save-traces"
+                    | "--save-candidate" => {
                         let Some(v) = args.get(i + 1) else {
                             eprintln!("Error: missing path for '{flag}'.\nWhy: '{flag}' requires a file path argument.\nFix: pass '{flag} <path>'.");
                             return ExitCode::from(2);
@@ -1751,16 +1757,19 @@ fn main() -> ExitCode {
                         match flag {
                             "--experts" => experts_path = Some(p),
                             "--baseline" => baseline_path = Some(p),
+                            "--load-traces" => load_traces_path = Some(p),
                             "--save-traces" => save_traces_path = Some(p),
                             "--save-candidate" => save_cand_path = Some(p),
                             _ => {}
                         }
                         i += 2;
                     }
-                    "--train-math" | "--train-code" | "--samples" | "--steps" | "--eval-math"
-                    | "--eval-pairs" | "--eval-code" | "--max-tokens" | "--comparisons" => {
+                    "--train-math" | "--train-code" | "--samples" | "--steps" | "--train-layers"
+                    | "--eval-math" | "--eval-pairs" | "--eval-code" | "--max-tokens"
+                    | "--comparisons" => {
                         let min = match flag {
-                            "--samples" | "--steps" | "--max-tokens" | "--comparisons" => 1,
+                            "--samples" | "--steps" | "--train-layers" | "--max-tokens"
+                            | "--comparisons" => 1,
                             _ => 0,
                         };
                         let val = match parse_usize(flag, args.get(i + 1), min) {
@@ -1775,6 +1784,7 @@ fn main() -> ExitCode {
                             "--train-code" => train_code = val,
                             "--samples" => samples = val,
                             "--steps" => steps = val,
+                            "--train-layers" => train_layers = val,
                             "--eval-math" => eval_math = val,
                             "--eval-pairs" => eval_pairs = val,
                             "--eval-code" => eval_code = val,
@@ -1784,20 +1794,27 @@ fn main() -> ExitCode {
                         }
                         i += 2;
                     }
-                    "--lr" | "--kl-budget" => {
+                    "--lr" | "--kl-budget" | "--cpo-beta" | "--cpo-gamma" | "--sft-weight" => {
                         let Some(raw) = args.get(i + 1) else {
-                            eprintln!("Error: missing value for '{flag}'.\nWhy: expected a positive finite float.\nFix: pass e.g. '{flag} 0.0005'.");
+                            eprintln!("Error: missing value for '{flag}'.\nWhy: expected a finite non-negative float.\nFix: pass e.g. '{flag} 0.5'.");
                             return ExitCode::from(2);
                         };
-                        let parsed = raw.parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0);
+                        let allow_zero = matches!(flag, "--cpo-gamma" | "--sft-weight");
+                        let parsed = raw
+                            .parse::<f32>()
+                            .ok()
+                            .filter(|v| v.is_finite() && if allow_zero { *v >= 0.0 } else { *v > 0.0 });
                         let Some(v) = parsed else {
-                            eprintln!("Error: invalid float '{raw}' for '{flag}'.\nWhy: expected a positive finite float.\nFix: pass e.g. '{flag} 0.0005'.");
+                            eprintln!("Error: invalid float '{raw}' for '{flag}'.\nWhy: expected a finite float.\nFix: pass e.g. '{flag} 0.5'.");
                             return ExitCode::from(2);
                         };
-                        if flag == "--lr" {
-                            lr = v;
-                        } else {
-                            kl_budget = v;
+                        match flag {
+                            "--lr" => lr = v,
+                            "--kl-budget" => kl_budget = v,
+                            "--cpo-beta" => cpo_beta = v,
+                            "--cpo-gamma" => cpo_gamma = v,
+                            "--sft-weight" => sft_weight = v,
+                            _ => {}
                         }
                         i += 2;
                     }
@@ -1865,6 +1882,10 @@ fn main() -> ExitCode {
                         lora: LoraTrainOptions {
                             steps,
                             lr,
+                            train_layers,
+                            cpo_beta,
+                            cpo_gamma,
+                            sft_weight,
                             ..LoraTrainOptions::default()
                         },
                         eval_math,
@@ -1881,6 +1902,7 @@ fn main() -> ExitCode {
                         &tok,
                         &opts,
                         baseline_path.as_deref(),
+                        load_traces_path.as_deref(),
                         save_traces_path.as_deref(),
                         save_cand_path.as_deref(),
                         experts_path.as_deref(),
@@ -1888,30 +1910,44 @@ fn main() -> ExitCode {
                 })();
                 match run {
                     Ok(rep) => {
-                        let (init_nll, fin_nll, ans_toks) = rep
+                        let (init_nll, fin_nll, ans_toks, layers_used, paired, init_m, fin_m) = rep
                             .train_report
                             .as_ref()
-                            .map_or((0.0, 0.0, 0), |t| (t.initial_nll, t.final_nll, t.total_answer_tokens));
+                            .map_or((0.0, 0.0, 0, 0, 0, 0.0, 0.0), |t| {
+                                (
+                                    t.initial_nll,
+                                    t.final_nll,
+                                    t.total_answer_tokens,
+                                    t.train_layers,
+                                    t.paired_count,
+                                    t.initial_margin,
+                                    t.final_margin,
+                                )
+                            });
                         if json_mode {
                             let mc_json = rep
                                 .mcnemar
                                 .as_ref()
                                 .map_or_else(|| "null".to_string(), |m| m.to_json());
                             println!(
-                                "{{\"promoted\":{},\"traces_collected\":{},\"answer_tokens\":{},\"initial_nll\":{:.6},\"final_nll\":{:.6},\"canary_kl\":{:.6},\"mcnemar\":{},\"reason\":\"{}\"}}",
+                                "{{\"promoted\":{},\"traces_collected\":{},\"paired_traces\":{},\"train_layers\":{},\"answer_tokens\":{},\"initial_nll\":{:.6},\"final_nll\":{:.6},\"initial_margin\":{:.6},\"final_margin\":{:.6},\"canary_kl\":{:.6},\"mcnemar\":{},\"reason\":\"{}\"}}",
                                 rep.promoted,
                                 rep.traces_collected,
+                                paired,
+                                layers_used,
                                 ans_toks,
                                 init_nll,
                                 fin_nll,
+                                init_m,
+                                fin_m,
                                 rep.canary_kl,
                                 mc_json,
                                 json_escape(&rep.reason)
                             );
                         } else {
                             println!(
-                                "SelfImprove promoted={} traces={} answer_tokens={} nll={:.4}->{:.4} canary_kl={:.6} reason={}",
-                                rep.promoted, rep.traces_collected, ans_toks, init_nll, fin_nll, rep.canary_kl, rep.reason
+                                "SelfImprove promoted={} traces={} (pairs={}) layers={} answer_tokens={} nll={:.4}->{:.4} margin={:.4}->{:.4} canary_kl={:.6} reason={}",
+                                rep.promoted, rep.traces_collected, paired, layers_used, ans_toks, init_nll, fin_nll, init_m, fin_m, rep.canary_kl, rep.reason
                             );
                         }
                         ExitCode::SUCCESS
@@ -1925,9 +1961,10 @@ fn main() -> ExitCode {
             #[cfg(not(feature = "rocm"))]
             {
                 let _ = (
-                    dir_str, quant_str, experts_path, baseline_path, save_traces_path, save_cand_path,
-                    train_math, train_code, samples, steps, lr, eval_math, eval_pairs, eval_code,
-                    max_tokens, alpha, comparisons, kl_budget, think,
+                    dir_str, quant_str, experts_path, baseline_path, load_traces_path,
+                    save_traces_path, save_cand_path, train_math, train_code, samples, steps,
+                    train_layers, lr, cpo_beta, cpo_gamma, sft_weight, eval_math, eval_pairs,
+                    eval_code, max_tokens, alpha, comparisons, kl_budget, think,
                 );
                 eprintln!("Error: 'self-improve' requires a ROCm-enabled build.\nWhy: self-play trace collection and GPU LoRA training run on AMD ROCm.\nFix: build and run in WSL2 Ubuntu 24.04 with 'cargo build --release --features rocm'.");
                 ExitCode::from(2)

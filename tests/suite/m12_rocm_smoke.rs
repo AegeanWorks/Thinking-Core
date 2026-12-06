@@ -1059,6 +1059,7 @@ fn rocm_final_layer_analytical_lora_decreases_nll() {
         weight_decay: 0.0,
         max_grad_norm: 1.0,
         max_seq_len: 64,
+        ..LoraTrainOptions::default()
     };
     let rep = train_final_layer_lora_token_sequences(&mut model, &gpu, &seqs, &opts)
         .expect("analytical GPU LoRA training failed");
@@ -1080,6 +1081,81 @@ fn rocm_final_layer_analytical_lora_decreases_nll() {
         train_final_layer_lora_token_sequences(&mut model, &gpu, &seqs, &opts).is_err(),
         "multi-slot bank must be rejected by ungated analytical LoRA trainer"
     );
+}
+
+#[test]
+fn rocm_multilayer_cpo_simpo_lora_and_frozen_prefix_parity() {
+    let gpu = lock_shared_gpu();
+    use thinking_core::backend_rocm::GpuWorkspace;
+    use thinking_core::shell::gpu_lora_train::{train_top_k_lora_pairs, LoraTrainOptions};
+
+    let mut model = build_gpu_micro_model();
+    let seq = [1u32, 2, 3, 4, 5];
+    let mut c1 = model.new_gpu_kv_caches(16).unwrap();
+    let mut c2 = model.new_gpu_kv_caches(16).unwrap();
+    let mut ws = GpuWorkspace::allocate(&model.config, 8).unwrap();
+
+    // 1. Frozen-prefix + top-K forward must match full-model forward identically (< 1e-4).
+    let full = model
+        .forward_final_layer_activations_gpu(&gpu, &seq, 2, &mut c1, &mut ws)
+        .unwrap();
+    let start_layer = model.blocks.len() - 1;
+    let prefix = model
+        .forward_frozen_prefix_gpu(&gpu, &seq, start_layer, &mut c2, &mut ws)
+        .unwrap();
+    let topk = model
+        .forward_top_k_from_prefix_gpu(&gpu, &prefix, seq.len(), 2, start_layer, &mut c2, &mut ws)
+        .unwrap();
+    let max_logit_diff = full
+        .logits
+        .iter()
+        .zip(topk.logits.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_logit_diff < 1e-4,
+        "frozen-prefix + top-K logits diverged from full forward: max_diff={max_logit_diff}"
+    );
+
+    // 2. Multi-layer CPO-SimPO + SFT must improve preference margin & decrease winning NLL.
+    let pairs = vec![
+        (vec![1u32, 2, 3], vec![4u32, 5, 6], Some(vec![7u32, 8, 9])),
+        (vec![10u32, 11], vec![12u32, 13], Some(vec![14u32, 15])),
+    ];
+    let base_logits = model.forward_last_logits_gpu(&gpu, &seq, 0, &mut c1, &mut ws).unwrap();
+    let opts = LoraTrainOptions {
+        steps: 6,
+        lr: 2e-2,
+        train_layers: 2,
+        cpo_beta: 2.0,
+        cpo_gamma: 0.5,
+        sft_weight: 1.0,
+        ..LoraTrainOptions::default()
+    };
+    let rep = train_top_k_lora_pairs(&mut model, &gpu, &pairs, &opts)
+        .expect("multi-layer CPO-SimPO GPU LoRA training failed");
+    assert_eq!(rep.paired_count, 2);
+    assert!(
+        rep.final_nll < rep.initial_nll,
+        "multi-layer CPO-SimPO must reduce winning NLL: {} -> {}",
+        rep.initial_nll,
+        rep.final_nll
+    );
+    assert!(
+        rep.final_margin > rep.initial_margin,
+        "multi-layer CPO-SimPO must increase preference margin: {} -> {}",
+        rep.initial_margin,
+        rep.final_margin
+    );
+
+    // 3. Snapshot + restore across top-K layers restores bit-for-bit identical logits.
+    let snap = model.snapshot_top_k_mlp_slots_ab(rep.train_layers).unwrap();
+    let trained_logits = model.forward_last_logits_gpu(&gpu, &seq, 0, &mut c1, &mut ws).unwrap();
+    assert_ne!(trained_logits, base_logits);
+    model.reset_top_half_experts_to_zero();
+    model.restore_top_k_mlp_slots_ab(rep.train_layers, &snap).unwrap();
+    let restored_logits = model.forward_last_logits_gpu(&gpu, &seq, 0, &mut c1, &mut ws).unwrap();
+    assert_eq!(restored_logits, trained_logits);
 }
 
 /// Manual live 3B verified-task wave (`--ignored`): proves the full GPU loop and persistence.
