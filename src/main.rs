@@ -1720,10 +1720,12 @@ fn main() -> ExitCode {
             let mut save_cand_path: Option<PathBuf> = None;
             let mut cycles = 1usize;
             let mut train_math = 8usize;
+            let mut train_offset = 0usize;
             let mut train_code = 4usize;
             let mut samples = 2usize;
             let mut steps = 12usize;
             let mut train_layers = 1usize;
+            let mut rank = 8usize;
             let mut lr = 1.2e-4f32;
             let mut cpo_beta = 1.0f32;
             let mut cpo_gamma = 0.5f32;
@@ -1790,11 +1792,11 @@ fn main() -> ExitCode {
                         }
                         i += 2;
                     }
-                    "--cycles" | "--train-math" | "--train-code" | "--samples" | "--steps"
-                    | "--train-layers" | "--eval-math" | "--eval-pairs" | "--eval-code"
-                    | "--eval-anvil" | "--max-tokens" | "--comparisons" => {
+                    "--cycles" | "--train-math" | "--train-offset" | "--train-code" | "--samples"
+                    | "--steps" | "--train-layers" | "--rank" | "--eval-math" | "--eval-pairs"
+                    | "--eval-code" | "--eval-anvil" | "--max-tokens" | "--comparisons" => {
                         let min = match flag {
-                            "--cycles" | "--samples" | "--steps" | "--train-layers"
+                            "--cycles" | "--samples" | "--steps" | "--train-layers" | "--rank"
                             | "--max-tokens" | "--comparisons" => 1,
                             _ => 0,
                         };
@@ -1808,10 +1810,12 @@ fn main() -> ExitCode {
                         match flag {
                             "--cycles" => cycles = val,
                             "--train-math" => train_math = val,
+                            "--train-offset" => train_offset = val,
                             "--train-code" => train_code = val,
                             "--samples" => samples = val,
                             "--steps" => steps = val,
                             "--train-layers" => train_layers = val,
+                            "--rank" => rank = val.clamp(1, 64),
                             "--eval-math" => eval_math = val,
                             "--eval-pairs" => eval_pairs = val,
                             "--eval-code" => eval_code = val,
@@ -1901,6 +1905,7 @@ fn main() -> ExitCode {
                         quant,
                         self_play: SelfPlayOptions {
                             math_tasks: train_math,
+                            train_math_offset: train_offset,
                             rust_tasks: train_code,
                             samples_per_task: samples,
                             max_tokens,
@@ -1911,6 +1916,7 @@ fn main() -> ExitCode {
                             steps,
                             lr,
                             train_layers,
+                            rank,
                             cpo_beta,
                             cpo_gamma,
                             sft_weight,
@@ -1999,10 +2005,10 @@ fn main() -> ExitCode {
             {
                 let _ = (
                     dir_str, quant_str, experts_path, baseline_path, suite_path, load_traces_path,
-                    save_traces_path, save_cand_path, cycles, train_math, train_code, samples,
-                    steps, train_layers, lr, cpo_beta, cpo_gamma, sft_weight, eval_math,
-                    eval_pairs, eval_code, eval_anvil, max_tokens, alpha, comparisons, kl_budget,
-                    think,
+                    save_traces_path, save_cand_path, cycles, train_math, train_offset, train_code,
+                    samples, steps, train_layers, rank, lr, cpo_beta, cpo_gamma, sft_weight,
+                    eval_math, eval_pairs, eval_code, eval_anvil, max_tokens, alpha, comparisons,
+                    kl_budget, think,
                 );
                 eprintln!("Error: 'self-improve' requires a ROCm-enabled build.\nWhy: self-play trace collection and GPU LoRA training run on AMD ROCm.\nFix: build and run in WSL2 Ubuntu 24.04 with 'cargo build --release --features rocm'.");
                 ExitCode::from(2)

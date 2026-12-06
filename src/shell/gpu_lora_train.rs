@@ -40,6 +40,7 @@ pub struct LoraTrainOptions {
     pub max_grad_norm: f32,
     pub max_seq_len: usize,
     pub train_layers: usize,
+    pub rank: usize,
     pub cpo_beta: f32,
     pub cpo_gamma: f32,
     pub sft_weight: f32,
@@ -54,6 +55,7 @@ impl Default for LoraTrainOptions {
             max_grad_norm: 1.0,
             max_seq_len: 512,
             train_layers: 1,
+            rank: 8,
             cpo_beta: 1.0,
             cpo_gamma: 0.5,
             sft_weight: 0.10,
@@ -254,7 +256,7 @@ pub fn train_top_k_lora_pairs(
 
     // Enforce single unmasked expert slot across all trainable top-K layers.
     if model.top_half_expert_slots() == 0 {
-        model.spawn_zero_init_expert_slot_top_half("self_improve_lora", 8)?;
+        model.spawn_zero_init_expert_slot_top_half("self_improve_lora", opts.rank.clamp(1, 64))?;
     }
     for block in &model.blocks[start_layer..] {
         if block.mlp_experts.experts.len() != 1 || block.mlp_experts.masked_slot.is_some() {
@@ -670,7 +672,7 @@ pub fn run_self_improve_cycle(
     let (num_layers, _) = clamp_train_layers(model, opts.lora.train_layers)?;
     let prev_slots = model.top_half_expert_slots();
     if prev_slots == 0 {
-        model.spawn_zero_init_expert_slot_top_half("self_improve_lora", 8)?;
+        model.spawn_zero_init_expert_slot_top_half("self_improve_lora", opts.lora.rank.clamp(1, 64))?;
     }
     let snapshot_ab = match model.snapshot_top_k_mlp_slots_ab(num_layers) {
         Some(s) => s,
@@ -909,7 +911,7 @@ pub fn run_continuous_self_improve(
 
         let prev_slots = model.top_half_expert_slots();
         if prev_slots == 0 {
-            model.spawn_zero_init_expert_slot_top_half("self_improve_lora", 8)?;
+            model.spawn_zero_init_expert_slot_top_half("self_improve_lora", opts.lora.rank.clamp(1, 64))?;
         }
         let snapshot_ab = match model.snapshot_top_k_mlp_slots_ab(num_layers) {
             Some(s) => s,

@@ -184,14 +184,10 @@ pub mod rocm_self_play {
                     model, gpu, tok, &mut caches, &mut ws, &mut graph, &formatted, opts.max_tokens, &params, eos,
                 )?;
                 if verify_math_response(&reply, puzzle.exact_answer).passed {
-                    if win.is_none() {
-                        win = Some(reply);
-                    }
+                    win = Some(reply);
+                    break;
                 } else if lose.is_none() {
                     lose = Some(reply);
-                }
-                if win.is_some() && lose.is_some() {
-                    break;
                 }
             }
             if let Some(winning_reply) = win {
@@ -232,14 +228,10 @@ pub mod rocm_self_play {
                     model, gpu, tok, &mut caches, &mut ws, &mut graph, &formatted, opts.max_tokens, &params, eos,
                 )?;
                 if verify_rust_code_sandboxed(&reply, task.test_harness).passed {
-                    if win.is_none() {
-                        win = Some(reply);
-                    }
+                    win = Some(reply);
+                    break;
                 } else if lose.is_none() {
                     lose = Some(reply);
-                }
-                if win.is_some() && lose.is_some() {
-                    break;
                 }
             }
             if let Some(winning_reply) = win {
