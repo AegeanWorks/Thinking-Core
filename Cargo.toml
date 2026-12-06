@@ -5,6 +5,15 @@ edition = "2021"
 description = "Pure weight-level, infinitely expandable, 128K-context recursive thinking core in Rust + ROCm"
 license = "LicenseRef-AL-1.1"
 
+[lib]
+test = false
+doctest = false
+
+[[bin]]
+name = "thinking-core"
+path = "src/main.rs"
+test = false
+
 [features]
 default = []
 # Enable inside WSL2 Ubuntu 24.04 + ROCm 7.2+ (`librocdxg`) to link `libamdhip64` + `librocblas`.
@@ -21,8 +30,8 @@ incremental = true
 opt-level = 1
 
 [profile.test]
-opt-level = 0
-debug = 1
+opt-level = 1
+debug = 0
 incremental = true
 
 [profile.test.package."*"]

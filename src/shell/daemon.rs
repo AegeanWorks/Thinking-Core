@@ -13,6 +13,7 @@ use crate::engine::live_session::LiveCoreSession;
 use crate::engine::wave_chain::VerificationTier;
 
 pub const MAX_REQUEST_BYTES: u64 = 4 * 1024 * 1024;
+const CONNECT_TIMEOUT: Duration = Duration::from_millis(200);
 const SOCKET_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Events forwarded from `LocalDaemon` to an attached hot-resident GPU model.
@@ -346,7 +347,7 @@ pub fn send_command_with_timeout(
     command: &str,
     timeout: Duration,
 ) -> Result<String, String> {
-    let mut stream = TcpStream::connect_timeout(&addr, SOCKET_TIMEOUT)
+    let mut stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)
         .map_err(|e| format!("Failed connecting to daemon at {addr}: {e}"))?;
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(SOCKET_TIMEOUT));
@@ -420,7 +421,7 @@ pub fn send_stream_command<F>(
 where
     F: FnMut(&[u8]),
 {
-    let mut stream = TcpStream::connect_timeout(&addr, SOCKET_TIMEOUT)
+    let mut stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)
         .map_err(|e| format!("Failed connecting to daemon at {addr}: {e}"))?;
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(SOCKET_TIMEOUT));

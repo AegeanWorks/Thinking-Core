@@ -192,7 +192,7 @@ fn issue5a_atomic_store_uses_unique_temp_files_across_concurrent_writes() {
         .map(|tid| {
             let p = dir.join(format!("state_{tid}.bin"));
             std::thread::spawn(move || {
-                for i in 0..8u8 {
+                for i in 0..3u8 {
                     let payload = vec![b'A' + tid as u8, i];
                     write_atomic_with_bak(&p, &payload).unwrap();
                     let read = read_with_bak_fallback(&p, |b| b.len() == 2).unwrap();

@@ -77,11 +77,13 @@ fn sandboxed_rust_verifier_passes_valid_solution_and_rejects_buggy_code() {
     use thinking_core::shell::eval_runner::verify_rust_code_sandboxed;
     let task = &held_out_rust_tasks()[0]; // rust-dedup-preserve-order
     let good = "```rust\npub fn dedup_preserve(nums: &[i32]) -> Vec<i32> {\n    let mut out = Vec::new();\n    for &x in nums {\n        if !out.contains(&x) { out.push(x); }\n    }\n    out\n}\n```";
-    let res_ok = verify_rust_code_sandboxed(good, task.test_harness);
-    assert!(res_ok.passed, "expected valid solution to pass: {}", res_ok.diagnostics);
-
     let bad = "```rust\npub fn dedup_preserve(nums: &[i32]) -> Vec<i32> { nums.to_vec() }\n```";
-    let res_bad = verify_rust_code_sandboxed(bad, task.test_harness);
+    let (res_ok, res_bad) = std::thread::scope(|s| {
+        let h_ok = s.spawn(|| verify_rust_code_sandboxed(good, task.test_harness));
+        let h_bad = s.spawn(|| verify_rust_code_sandboxed(bad, task.test_harness));
+        (h_ok.join().unwrap(), h_bad.join().unwrap())
+    });
+    assert!(res_ok.passed, "expected valid solution to pass: {}", res_ok.diagnostics);
     assert!(!res_bad.passed, "expected buggy solution to fail");
 }
 

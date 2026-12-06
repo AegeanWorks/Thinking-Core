@@ -18,9 +18,36 @@ use thinking_core::model::loader::{bf16_to_f32, f32_to_bf16};
 use thinking_core::model::parts::ThinkingCoreModel;
 use thinking_core::types::{ModelConfig, PreferencePair};
 
-/// Serializes live GPU tests so parallel `cargo test` threads never race on HIP stream capture
-/// or concurrent `rocblas_destroy_handle` teardown.
+/// Process-wide `RocmBackend` initialized once and serialized via `GPU_TEST_LOCK`.
+/// Avoids repeating `rocblas_create_handle` + Tensile library loads 15x across smoke tests
+/// while preserving identical GPU serialization and every assertion.
+struct SharedGpu(RocmBackend);
+// SAFETY: Access to `SharedGpu` is strictly serialized behind `SHARED_GPU` mutex.
+unsafe impl Send for SharedGpu {}
+
 static GPU_TEST_LOCK: Mutex<()> = Mutex::new(());
+static SHARED_GPU: Mutex<Option<SharedGpu>> = Mutex::new(None);
+
+struct SharedGpuGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+    inner: std::sync::MutexGuard<'static, Option<SharedGpu>>,
+}
+
+impl std::ops::Deref for SharedGpuGuard {
+    type Target = RocmBackend;
+    fn deref(&self) -> &Self::Target {
+        &self.inner.as_ref().unwrap().0
+    }
+}
+
+fn lock_shared_gpu() -> SharedGpuGuard {
+    let lock = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut inner = SHARED_GPU.lock().unwrap_or_else(|e| e.into_inner());
+    if inner.is_none() {
+        *inner = Some(SharedGpu(RocmBackend::new().expect("RocmBackend::new failed")));
+    }
+    SharedGpuGuard { _lock: lock, inner }
+}
 
 #[test]
 fn rocm_detects_gpu_and_vram() {
@@ -45,8 +72,7 @@ fn rocm_detects_gpu_and_vram() {
 
 #[test]
 fn rocm_sgemm_matches_cpu_matmul_within_tolerance() {
-    let _g = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let gpu = RocmBackend::new().expect("RocmBackend::new failed");
+    let gpu = lock_shared_gpu();
     assert_eq!(gpu.name(), "rocm-rocblas-gpu");
 
     // Non-square sizes catch row-major/column-major stride bugs immediately.
@@ -65,8 +91,7 @@ fn rocm_sgemm_matches_cpu_matmul_within_tolerance() {
 
 #[test]
 fn rocm_runs_live_micro_wave_commit_and_rollback() {
-    let _g = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let gpu = RocmBackend::new().expect("RocmBackend::new failed");
+    let gpu = lock_shared_gpu();
     let cfg = ModelConfig::micro_test();
     let mut model = ThinkingCoreModel::new_seeded(cfg.clone(), 4, 2);
 
@@ -74,7 +99,7 @@ fn rocm_runs_live_micro_wave_commit_and_rollback() {
         "rocm-anchor-1".to_string(),
         Tensor2D::seeded(4, cfg.hidden_size, 77, 0.5),
     )];
-    let gate = Tier1KlGate::build(&gpu, &mut model, &anchors, 0.05, 3).unwrap();
+    let gate = Tier1KlGate::build(&*gpu, &mut model, &anchors, 0.05, 3).unwrap();
     let mut session = LiveCoreSession::new(model, gate, LiveInvariantGuard::default_v10(), 32);
 
     session.enqueue_verified_work(PreferencePair {
@@ -87,7 +112,7 @@ fn rocm_runs_live_micro_wave_commit_and_rollback() {
 
     let kv_epoch_before = session.kv_epoch;
     let outcome = session
-        .run_live_micro_wave(&gpu, 0.02, |m, opt| {
+        .run_live_micro_wave(&*gpu, 0.02, |m, opt| {
             let top = m.blocks.len() - 1;
             m.blocks[top].mlp_experts.experts[0].b.data[0] += 0.001;
             opt.step += 1;
@@ -111,8 +136,7 @@ fn rocm_runs_live_micro_wave_commit_and_rollback() {
 
 #[test]
 fn rocm_bf16_gemm_ex_matches_cpu_reference() {
-    let _g = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let gpu = RocmBackend::new().expect("RocmBackend::new failed");
+    let gpu = lock_shared_gpu();
     // X [7, 64] * W^T where W is [32, 64] in HuggingFace BF16 row-major layout.
     let x = Tensor2D::seeded(7, 64, 303, 0.5);
     let w_f32 = Tensor2D::seeded(32, 64, 404, 0.5);
@@ -145,8 +169,7 @@ fn rocm_bf16_gemm_ex_matches_cpu_reference() {
 
 #[test]
 fn rocm_fused_hip_kernels_match_cpu_reference() {
-    let _g = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let gpu = RocmBackend::new().expect("RocmBackend::new failed");
+    let gpu = lock_shared_gpu();
 
     // 1. RMSNorm -> BF16
     let x = Tensor2D::seeded(5, 128, 501, 1.0);
@@ -190,13 +213,11 @@ fn rocm_fused_hip_kernels_match_cpu_reference() {
 
 #[test]
 fn rocm_gpu_expert_delta_kv_reset_and_hip_graph_parity() {
-    let _g = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let gpu = lock_shared_gpu();
     use thinking_core::backend_rocm::{
         DeviceBuf, GpuLayerKvCache, GpuResidentModel, GpuTransformerBlock, GpuWorkspace,
     };
     use thinking_core::model::gated_experts::GatedExpertBank;
-
-    let gpu = RocmBackend::new().expect("RocmBackend::new failed");
     let cfg = ModelConfig::micro_test(); // d=32, 4 Q / 2 KV, head_dim=8, inter=64, vocab=64
     let d = cfg.hidden_size;
     let q_dim = cfg.num_attention_heads * cfg.head_dim;
@@ -352,15 +373,13 @@ fn rocm_gpu_expert_delta_kv_reset_and_hip_graph_parity() {
 
 #[test]
 fn rocm_q4_gemm_and_hip_graph_parity() {
-    let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let gpu = lock_shared_gpu();
     use thinking_core::backend_rocm::{
         DeviceBuf, GpuQ4Matrix, GpuResidentModel, GpuTransformerBlock, GpuWorkspace,
     };
     use thinking_core::model::gated_experts::GatedExpertBank;
     use thinking_core::model::loader::{bf16_to_f32, f32_to_bf16};
     use thinking_core::model::quant::Q4Matrix;
-
-    let gpu = RocmBackend::new().expect("RocmBackend::new failed");
 
     // 1. Standalone Q4_0 GEMV (M=1) and GEMM (M=5) parity with non-multiple-of-4 out_features=19.
     let (out_f, in_f) = (19, 128);
@@ -605,7 +624,7 @@ fn rocm_q4_gemm_and_hip_graph_parity() {
 
 #[test]
 fn rocm_q4_v2_disk_cache_hit_corruption_and_invalidation() {
-    let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let gpu = lock_shared_gpu();
     use std::fs;
     use thinking_core::backend_rocm::GpuWorkspace;
     use thinking_core::model::loader::f32_to_bf16;
@@ -691,7 +710,6 @@ fn rocm_q4_v2_disk_cache_hit_corruption_and_invalidation() {
     let shard_path = dir.join("model.safetensors");
     write_safetensors(&shard_path, 1.0);
     let cache_path = dir.join(Q4_CACHE_FILENAME);
-    let gpu = RocmBackend::new().expect("RocmBackend::new failed");
 
     // 1. Cold Q4 load creates .thinking-core-q4-v2.tc atomically (zero .tmp.* left behind).
     let mut m1 = load_gpu_resident(&dir, 4, 1, None, GpuQuantMode::Q4).unwrap();
@@ -920,10 +938,9 @@ fn build_gpu_micro_model() -> thinking_core::backend_rocm::GpuResidentModel {
 
 #[test]
 fn rocm_forward_all_logits_matches_sequential_decode_rows() {
-    let _g = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let gpu = lock_shared_gpu();
     use thinking_core::backend_rocm::GpuWorkspace;
 
-    let gpu = RocmBackend::new().expect("RocmBackend::new failed");
     let mut model = build_gpu_micro_model();
     let seq = [1u32, 5, 9, 3, 7];
     let mut caches_batch = model.new_gpu_kv_caches(16).unwrap();
@@ -954,7 +971,7 @@ fn rocm_forward_all_logits_matches_sequential_decode_rows() {
 
 #[test]
 fn rocm_expert_bank_checkpoint_perturb_and_restore_roundtrip() {
-    let _g = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let gpu = lock_shared_gpu();
     use thinking_core::model::expert_checkpoint::{
         decode_expert_checkpoint, encode_expert_checkpoint,
     };
@@ -967,7 +984,6 @@ fn rocm_expert_bank_checkpoint_perturb_and_restore_roundtrip() {
 
     let seq = [1u32, 5, 9];
     let probe = |m: &mut thinking_core::backend_rocm::GpuResidentModel| {
-        let gpu = RocmBackend::new().unwrap();
         let mut caches = m.new_gpu_kv_caches(16).unwrap();
         let mut ws = thinking_core::backend_rocm::GpuWorkspace::allocate(&m.config, 4).unwrap();
         m.forward_step_gpu_argmax(&gpu, &seq, 0, &mut caches, &mut ws)
@@ -992,7 +1008,6 @@ fn rocm_expert_bank_checkpoint_perturb_and_restore_roundtrip() {
 
     // Verify GPU single-slot mirror refreshes on successive perturbations (bank.revision bump).
     let probe_logits = |m: &mut thinking_core::backend_rocm::GpuResidentModel| {
-        let gpu = RocmBackend::new().unwrap();
         let mut caches = m.new_gpu_kv_caches(16).unwrap();
         let mut ws = thinking_core::backend_rocm::GpuWorkspace::allocate(&m.config, 4).unwrap();
         m.forward_last_logits_gpu(&gpu, &seq, 0, &mut caches, &mut ws)
@@ -1028,12 +1043,11 @@ fn rocm_expert_bank_checkpoint_perturb_and_restore_roundtrip() {
 
 #[test]
 fn rocm_final_layer_analytical_lora_decreases_nll() {
-    let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let gpu = lock_shared_gpu();
     use thinking_core::shell::gpu_lora_train::{
         train_final_layer_lora_token_sequences, LoraTrainOptions,
     };
 
-    let gpu = RocmBackend::new().expect("RocmBackend::new failed");
     let mut model = build_gpu_micro_model();
     let seqs = vec![
         (vec![1u32, 2, 3], vec![4u32, 5, 6]),

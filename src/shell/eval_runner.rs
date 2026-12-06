@@ -127,8 +127,13 @@ pub fn verify_rust_code_sandboxed(response: &str, harness: &str) -> Verification
 
     let mut compile = Command::new("rustc");
     compile
+        .current_dir(&tmp.0)
         .arg("--edition=2021")
         .arg("--test")
+        .arg("-C")
+        .arg("debuginfo=0")
+        .arg("-C")
+        .arg("opt-level=0")
         .arg(&src_path)
         .arg("-o")
         .arg(&bin_path);
@@ -146,7 +151,7 @@ pub fn verify_rust_code_sandboxed(response: &str, harness: &str) -> Verification
     }
 
     let mut test_cmd = Command::new(&bin_path);
-    test_cmd.arg("--quiet");
+    test_cmd.current_dir(&tmp.0).arg("--quiet");
     match run_command_with_timeout(&mut test_cmd, Duration::from_secs(3)) {
         Ok(out) if out.status.success() => VerificationResult {
             passed: true,
