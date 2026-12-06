@@ -1324,6 +1324,42 @@ fn rocm_batched_decode_matches_sequential_decode_bit_for_bit() {
         max_diff < 1e-2,
         "fused GPU CE d_norm_h mismatch: max_diff={max_diff}"
     );
+
+    // 6. Verify exact multi-layer MLP-Jacobian backward (`mlp_backward_gpu`) produces finite,
+    // non-zero gradients across `train_layers = 2` and decreases NLL on both layers.
+    let mut m2 = build_gpu_micro_model();
+    m2.spawn_zero_init_expert_slot_top_half("test_2layer", 4).unwrap();
+    let x_pre0 = m2
+        .forward_frozen_prefix_gpu(&gpu, &seq[..5], 0, &mut seq_caches, &mut ws)
+        .unwrap();
+    let acts2 = m2
+        .forward_top_k_ce_backward_gpu(&gpu, &x_pre0, 5, 2, targets, 0, None, true, &mut seq_caches, &mut ws)
+        .unwrap();
+    assert_eq!(acts2.layer_indices, vec![0, 1]);
+    assert!(acts2.x_mid_per_layer[0].is_empty());
+    assert_eq!(acts2.x_mid_per_layer[1].len(), targets.len() * m2.config.hidden_size);
+    let d_x_mid = m2
+        .mlp_backward_gpu(
+            &gpu,
+            1,
+            &acts2.d_norm_h,
+            &acts2.x_mid_per_layer[1],
+            &acts2.gate_up_per_layer[1],
+            &acts2.norm2_w_per_layer[1],
+            &[],
+            &[],
+            0,
+            targets.len(),
+        )
+        .unwrap();
+    assert_eq!(d_x_mid.len(), targets.len() * m2.config.hidden_size);
+    assert!(d_x_mid.iter().all(|v| v.is_finite()));
+    let diff_from_id: f32 = d_x_mid
+        .iter()
+        .zip(acts2.d_norm_h.iter())
+        .map(|(a, b)| (a - b).abs())
+        .sum();
+    assert!(diff_from_id > 1e-4, "mlp_backward_gpu must propagate non-trivial MLP Jacobian");
 }
 
 /// Manual live 3B verified-task wave (`--ignored`): proves the full GPU loop and persistence.

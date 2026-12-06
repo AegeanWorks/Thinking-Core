@@ -939,6 +939,95 @@ impl RocmBackend {
         }
     }
 
+    /// Computes exact backward transpose projection `d_x[M, in_features] = d_y[M, out_features] @ W[out_features, in_features]`
+    /// on GPU via `rocblas_gemm_ex` (BF16 inputs, F32 accumulation).
+    pub fn linear_transpose_bf16_gpu(
+        &self,
+        d_y: &[f32],
+        w: &GpuLinearWeight,
+        num_rows: usize,
+    ) -> Result<Vec<f32>, String> {
+        let out_f = w.out_features();
+        let in_f = w.in_features();
+        if num_rows == 0 || d_y.len() != num_rows * out_f {
+            return Err(format!(
+                "linear_transpose_bf16_gpu shape mismatch: len={}, rows={num_rows}, out={out_f}.",
+                d_y.len()
+            ));
+        }
+        let d_y_bf16: Vec<u16> = d_y.iter().map(|&v| f32_to_bf16(v)).collect();
+        let d_y_buf = DeviceBuf::alloc_bytes(d_y_bf16.len() * std::mem::size_of::<u16>())?;
+        d_y_buf.upload_u16_slice(&d_y_bf16)?;
+        let d_x_buf = DeviceBuf::alloc_bytes(num_rows * in_f * std::mem::size_of::<f32>())?;
+
+        let alpha: f32 = 1.0;
+        let beta: f32 = 0.0;
+        let launch_gemm = |d_w_bf16: *const c_void| -> Result<(), String> {
+            check_rocblas(
+                unsafe {
+                    rocblas_gemm_ex(
+                        self.handle,
+                        ROCBLAS_OPERATION_NONE,
+                        ROCBLAS_OPERATION_NONE,
+                        in_f as c_int,
+                        num_rows as c_int,
+                        out_f as c_int,
+                        (&alpha as *const f32).cast::<c_void>(),
+                        d_w_bf16,
+                        ROCBLAS_DATATYPE_BF16_R,
+                        in_f as c_int,
+                        d_y_buf.ptr as *const c_void,
+                        ROCBLAS_DATATYPE_BF16_R,
+                        out_f as c_int,
+                        (&beta as *const f32).cast::<c_void>(),
+                        d_x_buf.ptr as *const c_void,
+                        ROCBLAS_DATATYPE_F32_R,
+                        in_f as c_int,
+                        d_x_buf.ptr,
+                        ROCBLAS_DATATYPE_F32_R,
+                        in_f as c_int,
+                        ROCBLAS_DATATYPE_F32_R,
+                        ROCBLAS_GEMM_ALGO_STANDARD,
+                        0,
+                        0,
+                    )
+                },
+                "rocblas_gemm_ex(linear_transpose_bf16)",
+            )
+        };
+
+        match w {
+            GpuLinearWeight::Bf16(mat) => launch_gemm(mat.buf.ptr as *const c_void)?,
+            GpuLinearWeight::Q4(mat) => {
+                let w_bytes = out_f * in_f * 2;
+                Self::ensure_scratch(&self.scratch_dequant_bf16, w_bytes)?;
+                let w_guard = self.scratch_dequant_bf16.borrow();
+                let d_w = w_guard.as_ref().unwrap();
+                check_hip(
+                    unsafe {
+                        tc_dequant_q4_to_bf16(
+                            mat.qdata_buf.ptr.cast::<u8>(),
+                            mat.scales_buf.ptr.cast::<u16>(),
+                            d_w.ptr.cast::<u16>(),
+                            out_f as c_int,
+                            in_f as c_int,
+                            ptr::null_mut(),
+                        )
+                    },
+                    "tc_dequant_q4_to_bf16(linear_transpose)",
+                )?;
+                launch_gemm(d_w.ptr as *const c_void)?;
+            }
+        }
+        check_hip(
+            unsafe { hipDeviceSynchronize() },
+            "hipDeviceSynchronize(linear_transpose)",
+        )?;
+        let mut out = vec![0.0f32; num_rows * in_f];
+        d_x_buf.copy_to_f32_slice(&mut out)?;
+        Ok(out)
+    }
+
     pub fn linear_q4(&self, x: &Tensor2D, w: &GpuQ4Matrix) -> Result<Tensor2D, String> {
         if x.cols != w.in_features {
             return Err(format!(
@@ -3156,10 +3245,29 @@ impl GpuResidentModel {
         ws.d_x.upload_f32_slice(x_prefix)?;
 
         let num_layers = self.blocks.len() - start_layer;
+        let inter = self.config.intermediate_size;
         let mut layer_indices = Vec::with_capacity(num_layers);
         let mut h_mlp_per_layer = Vec::with_capacity(num_layers);
+        let mut x_mid_per_layer = Vec::with_capacity(num_layers);
+        let mut gate_up_per_layer = Vec::with_capacity(num_layers);
+        let mut norm2_w_per_layer = Vec::with_capacity(num_layers);
         let mut h_all_bf16 = if compute_backward {
             vec![0u16; rows * d]
+        } else {
+            Vec::new()
+        };
+        let mut x_tmp = if compute_backward && num_layers > 1 {
+            vec![0.0f32; rows * d]
+        } else {
+            Vec::new()
+        };
+        let mut mlp_tmp = if compute_backward && num_layers > 1 {
+            vec![0.0f32; rows * d]
+        } else {
+            Vec::new()
+        };
+        let mut gu_tmp = if compute_backward && num_layers > 1 {
+            vec![0.0f32; rows * 2 * inter]
         } else {
             Vec::new()
         };
@@ -3174,6 +3282,26 @@ impl GpuResidentModel {
                     .collect();
                 layer_indices.push(idx);
                 h_mlp_per_layer.push(h_sel);
+                if num_layers > 1 && idx > start_layer {
+                    ws.d_x.copy_to_f32_slice(&mut x_tmp)?;
+                    ws.d_mlp.copy_to_f32_slice(&mut mlp_tmp)?;
+                    let x_mid: Vec<f32> = x_tmp[row_start * d..]
+                        .iter()
+                        .zip(mlp_tmp[row_start * d..].iter())
+                        .map(|(&xo, &m)| xo - m)
+                        .collect();
+                    ws.d_gate_up.copy_to_f32_slice(&mut gu_tmp)?;
+                    let gu_sel = gu_tmp[row_start * 2 * inter..].to_vec();
+                    let mut n2w = vec![0.0f32; d];
+                    self.blocks[idx].norm2_gpu.copy_to_f32_slice(&mut n2w)?;
+                    x_mid_per_layer.push(x_mid);
+                    gate_up_per_layer.push(gu_sel);
+                    norm2_w_per_layer.push(n2w);
+                } else {
+                    x_mid_per_layer.push(Vec::new());
+                    gate_up_per_layer.push(Vec::new());
+                    norm2_w_per_layer.push(Vec::new());
+                }
             }
         }
 
@@ -3355,6 +3483,9 @@ impl GpuResidentModel {
         Ok(TopKBackwardActivations {
             layer_indices,
             h_mlp_per_layer,
+            x_mid_per_layer,
+            gate_up_per_layer,
+            norm2_w_per_layer,
             rows: sel_rows,
             hidden_size: d,
             x_out,
@@ -3362,6 +3493,101 @@ impl GpuResidentModel {
             nll_sum,
             d_norm_h,
         })
+    }
+
+    /// Exact backward propagation through a transformer block's MLP + LoRA + Norm2 + Residual branch:
+    /// `d_x_mid = d_x_out + rms_norm_backward(d_h_mlp, x_mid, norm2_w, eps)` where
+    /// `d_h_mlp = SwiGLU_bwd(d_x_out @ W_down) @ W_gate_up + (d_x_out @ B^T) @ A^T`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mlp_backward_gpu(
+        &self,
+        gpu: &RocmBackend,
+        layer_idx: usize,
+        d_x_out: &[f32],
+        x_mid: &[f32],
+        gate_up: &[f32],
+        norm2_w: &[f32],
+        a_l: &[f32],
+        b_l: &[f32],
+        rank: usize,
+        num_rows: usize,
+    ) -> Result<Vec<f32>, String> {
+        let block = self
+            .blocks
+            .get(layer_idx)
+            .ok_or_else(|| format!("mlp_backward_gpu invalid layer_idx={layer_idx}."))?;
+        let d = self.config.hidden_size;
+        let inter = self.config.intermediate_size;
+        if num_rows == 0
+            || d_x_out.len() != num_rows * d
+            || x_mid.len() != num_rows * d
+            || gate_up.len() != num_rows * 2 * inter
+            || norm2_w.len() != d
+        {
+            return Err("mlp_backward_gpu input shape mismatch.".to_string());
+        }
+
+        // 1. d_act = d_x_out @ W_down ([M, inter])
+        let d_act = gpu.linear_transpose_bf16_gpu(d_x_out, &block.w_down, num_rows)?;
+
+        // 2. Exact SwiGLU derivative: d_gate = d_act * up * silu'(gate), d_up = d_act * silu(gate)
+        let mut d_gate_up = vec![0.0f32; num_rows * 2 * inter];
+        for r in 0..num_rows {
+            let gu_off = r * 2 * inter;
+            let da_off = r * inter;
+            for j in 0..inter {
+                let g = gate_up[gu_off + j];
+                let u = gate_up[gu_off + inter + j];
+                let sig = 1.0 / (1.0 + (-g).exp());
+                let silu = g * sig;
+                let d_silu = sig * (1.0 + g * (1.0 - sig));
+                let da = d_act[da_off + j];
+                d_gate_up[gu_off + j] = da * u * d_silu;
+                d_gate_up[gu_off + inter + j] = da * silu;
+            }
+        }
+
+        // 3. d_h_mlp = d_gate_up @ W_gate_up ([M, d]) + LoRA_mlp backward
+        let mut d_h_mlp = gpu.linear_transpose_bf16_gpu(&d_gate_up, &block.w_gate_up, num_rows)?;
+        if rank > 0 && a_l.len() == d * rank && b_l.len() == rank * d {
+            let mut d_z = vec![0.0f32; rank];
+            for r in 0..num_rows {
+                let dy = &d_x_out[r * d..(r + 1) * d];
+                for k in 0..rank {
+                    let b_row = &b_l[k * d..(k + 1) * d];
+                    let mut sum = 0.0f32;
+                    for j in 0..d {
+                        sum += dy[j] * b_row[j];
+                    }
+                    d_z[k] = sum;
+                }
+                let dh = &mut d_h_mlp[r * d..(r + 1) * d];
+                for i in 0..d {
+                    let a_row = &a_l[i * rank..(i + 1) * rank];
+                    let mut acc = 0.0f32;
+                    for k in 0..rank {
+                        acc += a_row[k] * d_z[k];
+                    }
+                    dh[i] += acc;
+                }
+            }
+        }
+
+        // 4. Residual + Norm2 backward: d_x_mid = d_x_out + rms_norm_backward(d_h_mlp, x_mid, norm2_w, eps)
+        let mut d_x_mid = d_x_out.to_vec();
+        for r in 0..num_rows {
+            let d_x_norm = crate::engine::lora_grad::rms_norm_backward(
+                &d_h_mlp[r * d..(r + 1) * d],
+                &x_mid[r * d..(r + 1) * d],
+                norm2_w,
+                block.rms_norm_eps,
+            )?;
+            let dst = &mut d_x_mid[r * d..(r + 1) * d];
+            for (v, dxn) in dst.iter_mut().zip(d_x_norm.iter()) {
+                *v += dxn;
+            }
+        }
+        Ok(d_x_mid)
     }
 
     /// Allocates batched KV caches `[batch_size, max_seq, kv_dim]` for all transformer layers.
@@ -3795,6 +4021,9 @@ pub struct TopKLayerActivations {
 pub struct TopKBackwardActivations {
     pub layer_indices: Vec<usize>,
     pub h_mlp_per_layer: Vec<Vec<f32>>,
+    pub x_mid_per_layer: Vec<Vec<f32>>,
+    pub gate_up_per_layer: Vec<Vec<f32>>,
+    pub norm2_w_per_layer: Vec<Vec<f32>>,
     pub rows: usize,
     pub hidden_size: usize,
     pub x_out: Vec<f32>,

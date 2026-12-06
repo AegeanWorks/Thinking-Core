@@ -179,6 +179,7 @@ fn evaluate_pairs_metrics(
 #[allow(clippy::too_many_arguments)]
 fn backprop_acts_into_top_k(
     model: &GpuResidentModel,
+    gpu: &RocmBackend,
     acts: &TopKBackwardActivations,
     token_scale: f32,
     ab_cur: &[(Vec<f32>, Vec<f32>)],
@@ -190,30 +191,52 @@ fn backprop_acts_into_top_k(
         return Ok(());
     }
     let d = acts.hidden_size;
+    let num_layers = acts.h_mlp_per_layer.len();
     let mut d_normed_row = vec![0.0f32; d];
+    let mut d_x = vec![0.0f32; acts.rows * d];
     for row in 0..acts.rows {
         let src = &acts.d_norm_h[row * d..(row + 1) * d];
         for (dst, &v) in d_normed_row.iter_mut().zip(src.iter()) {
             *dst = v * token_scale;
         }
         let x_row = &acts.x_out[row * d..(row + 1) * d];
-        let d_x_out = rms_norm_backward(
+        let d_x_row = rms_norm_backward(
             &d_normed_row,
             x_row,
             &acts.final_norm_w,
             model.config.rms_norm_eps,
         )?;
-        for (li, h_layer) in acts.h_mlp_per_layer.iter().enumerate() {
-            let h_row = &h_layer[row * d..(row + 1) * d];
+        d_x[row * d..(row + 1) * d].copy_from_slice(&d_x_row);
+    }
+
+    // Walk top-down through layers L-1..L-K, propagating exact MLP + SwiGLU + Norm2 + Residual
+    // gradients between adjacent trainable layers.
+    for li in (0..num_layers).rev() {
+        let h_layer = &acts.h_mlp_per_layer[li];
+        for row in 0..acts.rows {
             accumulate_lora_ab_grads(
-                h_row,
-                &d_x_out,
+                &h_layer[row * d..(row + 1) * d],
+                &d_x[row * d..(row + 1) * d],
                 &ab_cur[li].0,
                 &ab_cur[li].1,
                 d,
                 rank,
                 &mut grad_a_all[li],
                 &mut grad_b_all[li],
+            )?;
+        }
+        if li > 0 {
+            d_x = model.mlp_backward_gpu(
+                gpu,
+                acts.layer_indices[li],
+                &d_x,
+                &acts.x_mid_per_layer[li],
+                &acts.gate_up_per_layer[li],
+                &acts.norm2_w_per_layer[li],
+                &ab_cur[li].0,
+                &ab_cur[li].1,
+                rank,
+                acts.rows,
             )?;
         }
     }
@@ -384,6 +407,7 @@ pub fn train_top_k_lora_pairs(
                 );
                 backprop_acts_into_top_k(
                     model,
+                    gpu,
                     &w_acts,
                     scale_w,
                     &ab_cur,
@@ -393,6 +417,7 @@ pub fn train_top_k_lora_pairs(
                 )?;
                 backprop_acts_into_top_k(
                     model,
+                    gpu,
                     &l_acts,
                     scale_l,
                     &ab_cur,
@@ -404,6 +429,7 @@ pub fn train_top_k_lora_pairs(
                 let scale_w = opts.sft_weight / (w_acts.rows.max(1) as f32);
                 backprop_acts_into_top_k(
                     model,
+                    gpu,
                     &w_acts,
                     scale_w,
                     &ab_cur,
