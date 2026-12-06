@@ -254,6 +254,15 @@ extern "C" {
         head_dim: c_int,
         stream: *mut c_void,
     ) -> HipError;
+    fn tc_cross_entropy_grad_f32_to_bf16(
+        logits: *const f32,
+        targets: *const i32,
+        grad_bf16: *mut u16,
+        out_nll: *mut f32,
+        rows: c_int,
+        vocab: c_int,
+        stream: *mut c_void,
+    ) -> HipError;
 }
 
 fn check_hip(code: HipError, op: &str) -> Result<(), String> {
@@ -759,6 +768,14 @@ impl RocmBackend {
 
     pub fn device_info(&self) -> &RocmDeviceInfo {
         &self.device_info
+    }
+
+    /// Releases cached GPU scratch buffers (e.g. ~525 MiB Q4 dequant scratch) to reclaim VRAM
+    /// between training and evaluation phases.
+    pub fn release_scratch(&self) {
+        *self.scratch_in.borrow_mut() = None;
+        *self.scratch_out.borrow_mut() = None;
+        *self.scratch_dequant_bf16.borrow_mut() = None;
     }
 
     fn ensure_scratch(slot: &RefCell<Option<DeviceBuf>>, min_bytes: usize) -> Result<(), String> {
@@ -3100,6 +3117,253 @@ impl GpuResidentModel {
         })
     }
 
+    /// Fused top-K forward + GPU softmax/CE NLL + LM-head backward (`d_norm_h = d_logits @ W_lm`).
+    /// Keeps all `[chunk, vocab]` logits and BF16 gradients strictly in GPU VRAM (only `2 MiB`
+    /// scratch per chunk) — eliminates D2H logit copies, CPU `exp()` loops, and H2D grad uploads.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_top_k_ce_backward_gpu(
+        &mut self,
+        gpu: &RocmBackend,
+        x_prefix: &[f32],
+        rows: usize,
+        row_start: usize,
+        targets: &[u32],
+        start_layer: usize,
+        cached_lm_head_bf16: Option<&DeviceBuf>,
+        compute_backward: bool,
+        caches: &mut [GpuLayerKvCache],
+        ws: &mut GpuWorkspace,
+    ) -> Result<TopKBackwardActivations, String> {
+        let d = self.config.hidden_size;
+        let vocab = self.config.vocab_size;
+        if rows == 0 || row_start >= rows || x_prefix.len() != rows * d {
+            return Err("Invalid x_prefix/rows/row_start for top-K CE backward.".to_string());
+        }
+        let sel_rows = rows - row_start;
+        if targets.len() != sel_rows {
+            return Err(format!(
+                "Target count mismatch: got {}, expected {sel_rows}.",
+                targets.len()
+            ));
+        }
+        if start_layer >= self.blocks.len() || caches.len() != self.blocks.len() {
+            return Err(format!(
+                "Invalid start_layer={start_layer} for {} blocks.",
+                self.blocks.len()
+            ));
+        }
+        ws.ensure_rows(&self.config, rows)?;
+        ws.d_x.upload_f32_slice(x_prefix)?;
+
+        let num_layers = self.blocks.len() - start_layer;
+        let mut layer_indices = Vec::with_capacity(num_layers);
+        let mut h_mlp_per_layer = Vec::with_capacity(num_layers);
+        let mut h_all_bf16 = if compute_backward {
+            vec![0u16; rows * d]
+        } else {
+            Vec::new()
+        };
+
+        for idx in start_layer..self.blocks.len() {
+            self.blocks[idx].forward_in_place_gpu(gpu, rows, 0, &mut caches[idx], ws)?;
+            if compute_backward {
+                ws.d_h_bf16.copy_to_u16_slice(&mut h_all_bf16)?;
+                let h_sel: Vec<f32> = h_all_bf16[row_start * d..]
+                    .iter()
+                    .map(|&bits| bf16_to_f32(bits))
+                    .collect();
+                layer_indices.push(idx);
+                h_mlp_per_layer.push(h_sel);
+            }
+        }
+
+        let x_out = if compute_backward {
+            let mut x_all = vec![0.0f32; rows * d];
+            ws.d_x.copy_to_f32_slice(&mut x_all)?;
+            x_all[row_start * d..].to_vec()
+        } else {
+            Vec::new()
+        };
+        let final_norm_w = if compute_backward {
+            let mut w = vec![0.0f32; d];
+            self.final_norm_gpu.copy_to_f32_slice(&mut w)?;
+            w
+        } else {
+            Vec::new()
+        };
+
+        // Pre-resolve BF16 lm_head pointer ONCE for all chunks if backward is requested.
+        let need_w_bytes = vocab
+            .checked_mul(d)
+            .and_then(|n| n.checked_mul(2))
+            .ok_or_else(|| "LM head byte size overflow.".to_string())?;
+        if compute_backward {
+            if let Some(buf) = cached_lm_head_bf16 {
+                if buf.bytes < need_w_bytes {
+                    return Err(format!(
+                        "Cached LM head buffer too small: have {} bytes, need {need_w_bytes} bytes.",
+                        buf.bytes
+                    ));
+                }
+            } else if let GpuLinearWeight::Q4(mat) = &self.lm_head_gpu {
+                RocmBackend::ensure_scratch(&gpu.scratch_dequant_bf16, need_w_bytes)?;
+                let w_guard = gpu.scratch_dequant_bf16.borrow();
+                let d_w = w_guard.as_ref().unwrap();
+                check_hip(
+                    unsafe {
+                        tc_dequant_q4_to_bf16(
+                            mat.qdata_buf.ptr.cast::<u8>(),
+                            mat.scales_buf.ptr.cast::<u16>(),
+                            d_w.ptr.cast::<u16>(),
+                            mat.out_features as c_int,
+                            mat.in_features as c_int,
+                            ptr::null_mut(),
+                        )
+                    },
+                    "tc_dequant_q4_to_bf16(fused_ce_backward)",
+                )?;
+            }
+        }
+
+        let max_chunk = sel_rows.min(LM_HEAD_BATCH_CHUNK);
+        let d_grad_bf16 = DeviceBuf::alloc_bytes(max_chunk * vocab * std::mem::size_of::<u16>())?;
+        let d_targets = DeviceBuf::alloc_bytes(max_chunk * std::mem::size_of::<i32>())?;
+        let d_nll = DeviceBuf::alloc_bytes(max_chunk * std::mem::size_of::<f32>())?;
+        let d_out_chunk = if compute_backward {
+            Some(DeviceBuf::alloc_bytes(max_chunk * d * std::mem::size_of::<f32>())?)
+        } else {
+            None
+        };
+
+        let mut d_norm_h = if compute_backward {
+            vec![0.0f32; sel_rows * d]
+        } else {
+            Vec::new()
+        };
+        let mut nll_sum = 0.0f64;
+        let mut host_targets = vec![0i32; max_chunk];
+        let mut host_nll = vec![0.0f32; max_chunk];
+        let alpha: f32 = 1.0;
+        let beta: f32 = 0.0;
+
+        let mut offset = 0usize;
+        while offset < sel_rows {
+            let chunk = (sel_rows - offset).min(max_chunk);
+            let row = row_start + offset;
+            let row_ptr = unsafe { ws.d_x.ptr.cast::<f32>().add(row * d) };
+            check_hip(
+                unsafe {
+                    tc_rms_norm_f32_to_bf16(
+                        row_ptr,
+                        self.final_norm_gpu.ptr.cast::<f32>(),
+                        ws.d_h_bf16.ptr.cast::<u16>(),
+                        chunk as c_int,
+                        d as c_int,
+                        self.config.rms_norm_eps,
+                        ptr::null_mut(),
+                    )
+                },
+                "tc_rms_norm_f32_to_bf16(fused_ce)",
+            )?;
+            gpu.linear_dev(
+                ws.d_h_bf16.ptr as *const c_void,
+                &self.lm_head_gpu,
+                ws.d_logits_batch.ptr,
+                chunk,
+                ptr::null_mut(),
+            )?;
+            for (k, &t) in targets[offset..offset + chunk].iter().enumerate() {
+                if (t as usize) >= vocab {
+                    return Err(format!("Target token {t} out of bounds for vocab={vocab}."));
+                }
+                host_targets[k] = t as i32;
+            }
+            d_targets.upload_i32_slice(&host_targets[..chunk])?;
+            check_hip(
+                unsafe {
+                    tc_cross_entropy_grad_f32_to_bf16(
+                        ws.d_logits_batch.ptr.cast::<f32>(),
+                        d_targets.ptr.cast::<i32>(),
+                        d_grad_bf16.ptr.cast::<u16>(),
+                        d_nll.ptr.cast::<f32>(),
+                        chunk as c_int,
+                        vocab as c_int,
+                        ptr::null_mut(),
+                    )
+                },
+                "tc_cross_entropy_grad_f32_to_bf16",
+            )?;
+            if let Some(ref d_out_buf) = d_out_chunk {
+                let w_guard = gpu.scratch_dequant_bf16.borrow();
+                let d_w_ptr = if let Some(buf) = cached_lm_head_bf16 {
+                    buf.ptr as *const c_void
+                } else {
+                    match &self.lm_head_gpu {
+                        GpuLinearWeight::Bf16(mat) => mat.buf.ptr as *const c_void,
+                        GpuLinearWeight::Q4(_) => w_guard.as_ref().unwrap().ptr as *const c_void,
+                    }
+                };
+                check_rocblas(
+                    unsafe {
+                        rocblas_gemm_ex(
+                            gpu.handle,
+                            ROCBLAS_OPERATION_NONE,
+                            ROCBLAS_OPERATION_NONE,
+                            d as c_int,
+                            chunk as c_int,
+                            vocab as c_int,
+                            (&alpha as *const f32).cast::<c_void>(),
+                            d_w_ptr,
+                            ROCBLAS_DATATYPE_BF16_R,
+                            d as c_int,
+                            d_grad_bf16.ptr as *const c_void,
+                            ROCBLAS_DATATYPE_BF16_R,
+                            vocab as c_int,
+                            (&beta as *const f32).cast::<c_void>(),
+                            d_out_buf.ptr as *const c_void,
+                            ROCBLAS_DATATYPE_F32_R,
+                            d as c_int,
+                            d_out_buf.ptr,
+                            ROCBLAS_DATATYPE_F32_R,
+                            d as c_int,
+                            ROCBLAS_DATATYPE_F32_R,
+                            ROCBLAS_GEMM_ALGO_STANDARD,
+                            0,
+                            0,
+                        )
+                    },
+                    "rocblas_gemm_ex(fused_ce_lm_head_backward)",
+                )?;
+                check_hip(
+                    unsafe { hipDeviceSynchronize() },
+                    "hipDeviceSynchronize(fused_ce_backward)",
+                )?;
+                d_out_buf.copy_to_f32_slice(&mut d_norm_h[offset * d..(offset + chunk) * d])?;
+            } else {
+                check_hip(
+                    unsafe { hipDeviceSynchronize() },
+                    "hipDeviceSynchronize(fused_ce_nll)",
+                )?;
+            }
+            d_nll.copy_to_f32_slice(&mut host_nll[..chunk])?;
+            for &v in &host_nll[..chunk] {
+                nll_sum += v as f64;
+            }
+            offset += chunk;
+        }
+
+        Ok(TopKBackwardActivations {
+            layer_indices,
+            h_mlp_per_layer,
+            rows: sel_rows,
+            hidden_size: d,
+            x_out,
+            final_norm_w,
+            nll_sum,
+            d_norm_h,
+        })
+    }
+
     /// Allocates batched KV caches `[batch_size, max_seq, kv_dim]` for all transformer layers.
     pub fn new_gpu_batched_kv_caches(
         &self,
@@ -3524,6 +3788,19 @@ pub struct TopKLayerActivations {
     pub x_out: Vec<f32>,
     pub final_norm_w: Vec<f32>,
     pub logits: Vec<f32>,
+}
+
+/// Fused GPU top-K forward + cross-entropy NLL + LM-head backward output (zero D2H logit copies!).
+#[derive(Debug, Clone)]
+pub struct TopKBackwardActivations {
+    pub layer_indices: Vec<usize>,
+    pub h_mlp_per_layer: Vec<Vec<f32>>,
+    pub rows: usize,
+    pub hidden_size: usize,
+    pub x_out: Vec<f32>,
+    pub final_norm_w: Vec<f32>,
+    pub nll_sum: f64,
+    pub d_norm_h: Vec<f32>,
 }
 
 /// `SpecDecodeBackend` adapter over one hot-resident GPU model and KV cache set.

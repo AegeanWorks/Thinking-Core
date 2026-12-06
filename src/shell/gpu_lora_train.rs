@@ -12,12 +12,11 @@
 use std::path::Path;
 
 use crate::backend_rocm::{
-    DeviceBuf, GpuLayerKvCache, GpuResidentModel, GpuWorkspace, RocmBackend, TopKLayerActivations,
+    GpuLayerKvCache, GpuResidentModel, GpuWorkspace, RocmBackend, TopKBackwardActivations,
 };
 use crate::engine::cpo_simpo::cpo_simpo_grad_scales;
 use crate::engine::lora_grad::{
-    accumulate_lora_ab_grads, adamw_step_clipped, cross_entropy_grad_row, next_cycle_lr,
-    rms_norm_backward,
+    accumulate_lora_ab_grads, adamw_step_clipped, next_cycle_lr, rms_norm_backward,
 };
 use crate::engine::self_improve::kl_divergence_logits;
 use crate::engine::trace_buffer::{TraceBuffer, VerifiedTrace};
@@ -49,15 +48,15 @@ pub struct LoraTrainOptions {
 impl Default for LoraTrainOptions {
     fn default() -> Self {
         Self {
-            steps: 8,
-            lr: 5e-4,
+            steps: 12,
+            lr: 1.2e-4,
             weight_decay: 0.0,
             max_grad_norm: 1.0,
             max_seq_len: 512,
-            train_layers: 6,
-            cpo_beta: 2.0,
+            train_layers: 1,
+            cpo_beta: 1.0,
             cpo_gamma: 0.5,
-            sft_weight: 1.0,
+            sft_weight: 0.10,
         }
     }
 }
@@ -126,23 +125,20 @@ fn eval_seq_nll(
 ) -> Result<(f32, usize), String> {
     let rows = seq.full.len() - 1;
     let row_start = seq.prompt_len - 1;
-    let acts = model.forward_top_k_from_prefix_gpu(
+    let targets = &seq.full[seq.prompt_len..];
+    let acts = model.forward_top_k_ce_backward_gpu(
         gpu,
         &seq.x_prefix,
         rows,
         row_start,
+        targets,
         start_layer,
+        None,
+        false,
         caches,
         ws,
     )?;
-    let mut sum_nll = 0.0f64;
-    for k in 0..acts.rows {
-        let target = seq.full[seq.prompt_len + k] as usize;
-        let logits = &acts.logits[k * acts.vocab_size..(k + 1) * acts.vocab_size];
-        let (nll, _) = cross_entropy_grad_row(logits, target, 1.0)?;
-        sum_nll += nll as f64;
-    }
-    Ok((sum_nll as f32, acts.rows))
+    Ok((acts.nll_sum as f32, acts.rows))
 }
 
 fn evaluate_pairs_metrics(
@@ -181,13 +177,10 @@ fn evaluate_pairs_metrics(
 #[allow(clippy::too_many_arguments)]
 fn backprop_acts_into_top_k(
     model: &GpuResidentModel,
-    gpu: &RocmBackend,
-    acts: &TopKLayerActivations,
-    d_logits_unscaled: &[f32],
+    acts: &TopKBackwardActivations,
     token_scale: f32,
     ab_cur: &[(Vec<f32>, Vec<f32>)],
     rank: usize,
-    cached_lm_head: Option<&DeviceBuf>,
     grad_a_all: &mut [Vec<f32>],
     grad_b_all: &mut [Vec<f32>],
 ) -> Result<(), String> {
@@ -195,21 +188,19 @@ fn backprop_acts_into_top_k(
         return Ok(());
     }
     let d = acts.hidden_size;
-    // Pass unscaled `(softmax - one_hot)` into BF16 GEMM for full dynamic range, then scale in F32.
-    let mut d_normed_all = model.lm_head_backward_rows_gpu_cached(
-        gpu,
-        d_logits_unscaled,
-        acts.rows,
-        cached_lm_head,
-    )?;
-    for v in &mut d_normed_all {
-        *v *= token_scale;
-    }
+    let mut d_normed_row = vec![0.0f32; d];
     for row in 0..acts.rows {
-        let d_normed = &d_normed_all[row * d..(row + 1) * d];
+        let src = &acts.d_norm_h[row * d..(row + 1) * d];
+        for (dst, &v) in d_normed_row.iter_mut().zip(src.iter()) {
+            *dst = v * token_scale;
+        }
         let x_row = &acts.x_out[row * d..(row + 1) * d];
-        let d_x_out =
-            rms_norm_backward(d_normed, x_row, &acts.final_norm_w, model.config.rms_norm_eps)?;
+        let d_x_out = rms_norm_backward(
+            &d_normed_row,
+            x_row,
+            &acts.final_norm_w,
+            model.config.rms_norm_eps,
+        )?;
         for (li, h_layer) in acts.h_mlp_per_layer.iter().enumerate() {
             let h_row = &h_layer[row * d..(row + 1) * d];
             accumulate_lora_ab_grads(
@@ -319,8 +310,19 @@ pub fn train_top_k_lora_pairs(
     let (initial_nll, initial_margin) =
         evaluate_pairs_metrics(model, gpu, &pairs, start_layer, &mut caches, &mut ws)?;
 
-    // Pre-dequantize Q4 lm_head ONCE for the entire AdamW loop (eliminates ~500MB dequant/trace).
-    let cached_lm_head = model.cache_lm_head_bf16_gpu()?;
+    // Pre-dequantize Q4 lm_head ONCE when VRAM headroom allows (eliminates ~500MB dequant/trace).
+    let lm_head_bytes = model
+        .config
+        .vocab_size
+        .saturating_mul(d)
+        .saturating_mul(2);
+    let free_vram = crate::backend_rocm::rocm_device_info()
+        .map_or(0, |info| info.free_vram_bytes);
+    let cached_lm_head = if free_vram >= lm_head_bytes.saturating_add(512 * 1024 * 1024) {
+        model.cache_lm_head_bf16_gpu().ok().flatten()
+    } else {
+        None
+    };
 
     let mut ma_all = vec![vec![0.0f32; d * rank]; num_layers];
     let mut va_all = vec![vec![0.0f32; d * rank]; num_layers];
@@ -340,49 +342,39 @@ pub fn train_top_k_lora_pairs(
 
         for pair in &pairs {
             let w_rows = pair.win.full.len() - 1;
-            let w_acts = model.forward_top_k_from_prefix_gpu(
+            let w_targets = &pair.win.full[pair.win.prompt_len..];
+            let w_acts = model.forward_top_k_ce_backward_gpu(
                 gpu,
                 &pair.win.x_prefix,
                 w_rows,
                 pair.win.prompt_len - 1,
+                w_targets,
                 start_layer,
+                cached_lm_head.as_ref(),
+                true,
                 &mut caches,
                 &mut ws,
             )?;
-            let mut d_logits_w = Vec::with_capacity(w_acts.rows * w_acts.vocab_size);
-            let mut win_nll_sum = 0.0f64;
-            for k in 0..w_acts.rows {
-                let target = pair.win.full[pair.win.prompt_len + k] as usize;
-                let logits = &w_acts.logits[k * w_acts.vocab_size..(k + 1) * w_acts.vocab_size];
-                let (nll, d_row) = cross_entropy_grad_row(logits, target, 1.0)?;
-                d_logits_w.extend_from_slice(&d_row);
-                win_nll_sum += nll as f64;
-            }
 
             if let Some(lose) = &pair.lose {
                 let l_rows = lose.full.len() - 1;
-                let l_acts = model.forward_top_k_from_prefix_gpu(
+                let l_targets = &lose.full[lose.prompt_len..];
+                let l_acts = model.forward_top_k_ce_backward_gpu(
                     gpu,
                     &lose.x_prefix,
                     l_rows,
                     lose.prompt_len - 1,
+                    l_targets,
                     start_layer,
+                    cached_lm_head.as_ref(),
+                    true,
                     &mut caches,
                     &mut ws,
                 )?;
-                let mut d_logits_l = Vec::with_capacity(l_acts.rows * l_acts.vocab_size);
-                let mut lose_nll_sum = 0.0f64;
-                for k in 0..l_acts.rows {
-                    let target = lose.full[lose.prompt_len + k] as usize;
-                    let logits = &l_acts.logits[k * l_acts.vocab_size..(k + 1) * l_acts.vocab_size];
-                    let (nll, d_row) = cross_entropy_grad_row(logits, target, 1.0)?;
-                    d_logits_l.extend_from_slice(&d_row);
-                    lose_nll_sum += nll as f64;
-                }
                 let (_cpo_loss, scale_w, scale_l) = cpo_simpo_grad_scales(
-                    -(win_nll_sum as f32),
+                    -(w_acts.nll_sum as f32),
                     w_acts.rows,
-                    -(lose_nll_sum as f32),
+                    -(l_acts.nll_sum as f32),
                     l_acts.rows,
                     opts.cpo_beta,
                     opts.cpo_gamma,
@@ -390,25 +382,19 @@ pub fn train_top_k_lora_pairs(
                 );
                 backprop_acts_into_top_k(
                     model,
-                    gpu,
                     &w_acts,
-                    &d_logits_w,
                     scale_w,
                     &ab_cur,
                     rank,
-                    cached_lm_head.as_ref(),
                     &mut grad_a_all,
                     &mut grad_b_all,
                 )?;
                 backprop_acts_into_top_k(
                     model,
-                    gpu,
                     &l_acts,
-                    &d_logits_l,
                     scale_l,
                     &ab_cur,
                     rank,
-                    cached_lm_head.as_ref(),
                     &mut grad_a_all,
                     &mut grad_b_all,
                 )?;
@@ -416,13 +402,10 @@ pub fn train_top_k_lora_pairs(
                 let scale_w = opts.sft_weight / (w_acts.rows.max(1) as f32);
                 backprop_acts_into_top_k(
                     model,
-                    gpu,
                     &w_acts,
-                    &d_logits_w,
                     scale_w,
                     &ab_cur,
                     rank,
-                    cached_lm_head.as_ref(),
                     &mut grad_a_all,
                     &mut grad_b_all,
                 )?;
@@ -475,6 +458,8 @@ pub fn train_top_k_lora_pairs(
         final_grad_norm_b = norm_b_sq.sqrt() as f32;
     }
 
+    drop(cached_lm_head);
+    gpu.release_scratch();
     let (final_nll, final_margin) =
         evaluate_pairs_metrics(model, gpu, &pairs, start_layer, &mut caches, &mut ws)?;
     Ok(LoraTrainReport {
@@ -517,12 +502,19 @@ pub fn train_final_layer_lora_traces(
     traces: &[VerifiedTrace],
     opts: &LoraTrainOptions,
 ) -> Result<LoraTrainReport, String> {
+    let eos_id = tok
+        .token_to_id("<|im_end|>")
+        .unwrap_or(model.config.eos_token_id);
     let pairs: Vec<TokenizedPair> = traces
         .iter()
         .map(|t| {
+            let mut win_ids = tok.encode(&t.winning_reply);
+            if !win_ids.is_empty() && win_ids.last().copied() != Some(eos_id) {
+                win_ids.push(eos_id);
+            }
             (
                 tok.encode(&t.prompt),
-                tok.encode(&t.winning_reply),
+                win_ids,
                 t.losing_reply.as_deref().map(|l| tok.encode(l)),
             )
         })

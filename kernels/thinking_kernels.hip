@@ -1194,3 +1194,90 @@ int tc_gqa_sdpa_f32_to_bf16_batched(
 }
 
 } // extern "C"
+
+// 14. Fused GPU Softmax + Cross-Entropy NLL + BF16 Gradient:
+//     grad_bf16[row, j] = f32_to_bf16(softmax(logits[row])[j] - (j == targets[row] ? 1 : 0))
+//     out_nll[row]      = -log(softmax(logits[row])[targets[row]])
+// Eliminates D2H logit copies, CPU exp() loops, and H2D grad uploads (~60x faster LoRA backward).
+__global__ void k_cross_entropy_grad_f32_to_bf16(
+    const float* __restrict__ logits,
+    const int32_t* __restrict__ targets,
+    uint16_t* __restrict__ grad_bf16,
+    float* __restrict__ out_nll,
+    int vocab
+) {
+    __shared__ float smem[256];
+    int row = blockIdx.x;
+    int tid = threadIdx.x;
+    const float* l_row = logits + static_cast<size_t>(row) * vocab;
+    uint16_t* g_row = grad_bf16 + static_cast<size_t>(row) * vocab;
+
+    float max_val = -1e30f;
+    for (int j = tid; j < vocab; j += blockDim.x) {
+        float v = l_row[j];
+        if (v > max_val) max_val = v;
+    }
+    smem[tid] = max_val;
+    __syncthreads();
+    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (tid < stride && smem[tid + stride] > smem[tid]) {
+            smem[tid] = smem[tid + stride];
+        }
+        __syncthreads();
+    }
+    max_val = smem[0];
+    __syncthreads();
+
+    float sum_exp = 0.0f;
+    for (int j = tid; j < vocab; j += blockDim.x) {
+        sum_exp += expf(l_row[j] - max_val);
+    }
+    smem[tid] = sum_exp;
+    __syncthreads();
+    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            smem[tid] += smem[tid + stride];
+        }
+        __syncthreads();
+    }
+    sum_exp = fmaxf(smem[0], 1e-30f);
+    float inv_sum = 1.0f / sum_exp;
+    int tgt = targets[row];
+    if (tid == 0) {
+        float t_logit = (tgt >= 0 && tgt < vocab) ? l_row[tgt] : max_val;
+        out_nll[row] = -(t_logit - max_val - logf(sum_exp));
+    }
+
+    for (int j = tid; j < vocab; j += blockDim.x) {
+        float p = expf(l_row[j] - max_val) * inv_sum;
+        float g = (j == tgt) ? (p - 1.0f) : p;
+        g_row[j] = f32_to_bf16_rn(g);
+    }
+}
+
+extern "C" {
+
+int tc_cross_entropy_grad_f32_to_bf16(
+    const float* logits,
+    const int32_t* targets,
+    uint16_t* grad_bf16,
+    float* out_nll,
+    int rows,
+    int vocab,
+    void* stream_ptr
+) {
+    if (rows <= 0) return 0;
+    if (vocab <= 0) return static_cast<int>(hipErrorInvalidValue);
+    hipStream_t s = static_cast<hipStream_t>(stream_ptr);
+    hipLaunchKernelGGL(
+        k_cross_entropy_grad_f32_to_bf16,
+        dim3(rows),
+        dim3(256),
+        0,
+        s,
+        logits, targets, grad_bf16, out_nll, vocab
+    );
+    return static_cast<int>(hipGetLastError());
+}
+
+} // extern "C"

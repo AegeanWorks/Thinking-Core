@@ -1722,12 +1722,12 @@ fn main() -> ExitCode {
             let mut train_math = 8usize;
             let mut train_code = 4usize;
             let mut samples = 2usize;
-            let mut steps = 8usize;
-            let mut train_layers = 6usize;
-            let mut lr = 5e-4f32;
-            let mut cpo_beta = 2.0f32;
+            let mut steps = 12usize;
+            let mut train_layers = 1usize;
+            let mut lr = 1.2e-4f32;
+            let mut cpo_beta = 1.0f32;
             let mut cpo_gamma = 0.5f32;
-            let mut sft_weight = 1.0f32;
+            let mut sft_weight = 0.10f32;
             let mut eval_math = 30usize;
             let mut eval_pairs = 10usize;
             let mut eval_code = 15usize;

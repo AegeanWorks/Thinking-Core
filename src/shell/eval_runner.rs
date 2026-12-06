@@ -534,7 +534,9 @@ pub mod rocm_eval {
         let max_seq = (max_ext_prompt + opts.max_tokens + 64)
             .max(opts.max_tokens + 512)
             .max(1024);
+        gpu.release_scratch();
         let mut caches = model.new_gpu_kv_caches(max_seq)?;
+        let mut ws = GpuWorkspace::allocate(&model.config, 512)?;
         let max_batch = [
             opts.math_count,
             opts.pair_count.saturating_mul(2),
@@ -546,13 +548,29 @@ pub mod rocm_eval {
         .unwrap_or(0)
         .min(8);
         let batched_max_seq = (opts.max_tokens + 768).min(1536);
-        let batched_caches = if max_batch >= 2 && opts.max_tokens + 2 < batched_max_seq {
-            model.new_gpu_batched_kv_caches(max_batch, batched_max_seq)?
+        let per_slot_bytes = model.config.num_hidden_layers
+            * 2
+            * batched_max_seq
+            * model.config.num_key_value_heads
+            * model.config.head_dim
+            * std::mem::size_of::<f32>();
+        let headroom_bytes: usize = 384 * 1024 * 1024;
+        let free_vram = crate::backend_rocm::rocm_device_info()
+            .map_or(0, |info| info.free_vram_bytes);
+        let fit_batch = free_vram
+            .saturating_sub(headroom_bytes)
+            .checked_div(per_slot_bytes)
+            .unwrap_or(0)
+            .min(max_batch);
+        let batched_caches = if fit_batch >= 2 && opts.max_tokens + 2 < batched_max_seq {
+            model
+                .new_gpu_batched_kv_caches(fit_batch, batched_max_seq)
+                .unwrap_or_default()
         } else {
             Vec::new()
         };
-        let d_batch_pos = DeviceBuf::alloc_bytes(max_batch.max(1) * std::mem::size_of::<i32>())?;
-        let mut ws = GpuWorkspace::allocate(&model.config, 512)?;
+        let d_batch_pos =
+            DeviceBuf::alloc_bytes(batched_caches.first().map_or(1, |c| c.batch_size) * std::mem::size_of::<i32>())?;
         let mut graph: Option<GpuDecodeGraph> = None;
         let eos = tok
             .token_to_id("<|im_end|>")

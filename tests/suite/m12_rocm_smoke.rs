@@ -1272,6 +1272,58 @@ fn rocm_batched_decode_matches_sequential_decode_bit_for_bit() {
         batched_caches[0].copy_slot_from(0, &small_seq[0], 8).is_err(),
         "copy_slot_from with seq_len > src.max_seq must fail"
     );
+
+    // 5. Verify fused GPU CE + LM-head backward matches CPU cross-entropy + lm_head_backward_rows_gpu.
+    use thinking_core::engine::lora_grad::cross_entropy_grad_row;
+    let seq = [1u32, 2, 3, 4, 5, 6];
+    let x_prefix = model
+        .forward_frozen_prefix_gpu(&gpu, &seq[..5], 1, &mut seq_caches, &mut ws)
+        .unwrap();
+    let ref_acts = model
+        .forward_top_k_from_prefix_gpu(&gpu, &x_prefix, 5, 2, 1, &mut seq_caches, &mut ws)
+        .unwrap();
+    let targets = &seq[3..6];
+    let mut ref_d_logits = Vec::new();
+    let mut ref_nll = 0.0f64;
+    for (k, &t) in targets.iter().enumerate() {
+        let l = &ref_acts.logits[k * ref_acts.vocab_size..(k + 1) * ref_acts.vocab_size];
+        let (nll, d_row) = cross_entropy_grad_row(l, t as usize, 1.0).unwrap();
+        ref_nll += nll as f64;
+        ref_d_logits.extend_from_slice(&d_row);
+    }
+    let ref_d_norm_h = model
+        .lm_head_backward_rows_gpu_cached(&gpu, &ref_d_logits, targets.len(), None)
+        .unwrap();
+    let fused = model
+        .forward_top_k_ce_backward_gpu(
+            &gpu,
+            &x_prefix,
+            5,
+            2,
+            targets,
+            1,
+            None,
+            true,
+            &mut seq_caches,
+            &mut ws,
+        )
+        .unwrap();
+    assert!(
+        (fused.nll_sum - ref_nll).abs() < 1e-4,
+        "fused GPU CE NLL mismatch: got {} vs ref {}",
+        fused.nll_sum,
+        ref_nll
+    );
+    let max_diff = fused
+        .d_norm_h
+        .iter()
+        .zip(ref_d_norm_h.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_diff < 1e-2,
+        "fused GPU CE d_norm_h mismatch: max_diff={max_diff}"
+    );
 }
 
 /// Manual live 3B verified-task wave (`--ignored`): proves the full GPU loop and persistence.
