@@ -31,7 +31,9 @@ pub mod rocm_self_play {
     use crate::engine::sampler::{sample_next_token, SamplingParams};
     use crate::engine::spec_decode::run_greedy_speculative_streaming;
     use crate::engine::trace_buffer::{TraceBuffer, VerifiedTrace};
-    use crate::eval::benchmark::{math_puzzles_for_split, verify_math_response, EvalSplit};
+    use crate::eval::benchmark::{
+        math_puzzles_for_train_offset, verify_math_response, EvalSplit,
+    };
     use crate::model::tokenizer::{format_smollm3_chat, BpeTokenizer};
     use crate::shell::eval_runner::verify_rust_code_sandboxed;
     use crate::verify::rust_code::rust_tasks_for_split;
@@ -39,6 +41,7 @@ pub mod rocm_self_play {
     #[derive(Debug, Clone)]
     pub struct SelfPlayOptions {
         pub math_tasks: usize,
+        pub train_math_offset: usize,
         pub rust_tasks: usize,
         pub samples_per_task: usize,
         pub max_tokens: usize,
@@ -52,6 +55,7 @@ pub mod rocm_self_play {
         fn default() -> Self {
             Self {
                 math_tasks: 12,
+                train_math_offset: 0,
                 rust_tasks: 8,
                 samples_per_task: 4,
                 max_tokens: 256,
@@ -106,6 +110,13 @@ pub mod rocm_self_play {
             return Ok(tok.decode(&spec.tokens, true));
         }
         let logits = model.forward_last_logits_gpu(gpu, &prompt_ids, 0, caches, ws)?;
+        let need_recapture = model.can_graph_decode()
+            && graph
+                .as_ref()
+                .is_none_or(|g| !g.matches_model(ws, caches, model));
+        if need_recapture {
+            *graph = model.capture_decode_graph(gpu, caches, ws).ok();
+        }
         let mut next = sample_next_token(&logits, params, 0)?;
         let mut generated = Vec::with_capacity(max_tokens);
         let mut pos = prompt_ids.len();
@@ -115,7 +126,12 @@ pub mod rocm_self_play {
             }
             generated.push(next);
             if step + 1 < max_tokens {
-                let row = model.forward_last_logits_gpu(gpu, &[next], pos, caches, ws)?;
+                let row = match graph.as_ref() {
+                    Some(g) if g.matches_model(ws, caches, model) => {
+                        model.forward_decode_graphed_logits(next, pos, caches, ws, g)?
+                    }
+                    _ => model.forward_last_logits_gpu(gpu, &[next], pos, caches, ws)?,
+                };
                 next = sample_next_token(&row, params, step + 1)?;
                 pos += 1;
             }
@@ -141,8 +157,8 @@ pub mod rocm_self_play {
         let k = opts.samples_per_task.max(1);
         let mut buffer = TraceBuffer::new();
 
-        // 1. Train-split procedural math tasks.
-        for (ti, puzzle) in math_puzzles_for_split(EvalSplit::Train, opts.math_tasks)
+        // 1. Train-split procedural math tasks (rotated offset stays strictly inside Train band).
+        for (ti, puzzle) in math_puzzles_for_train_offset(opts.train_math_offset, opts.math_tasks)
             .into_iter()
             .enumerate()
         {

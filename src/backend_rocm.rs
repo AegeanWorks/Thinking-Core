@@ -32,6 +32,7 @@ type HipGraphExec = *mut c_void;
 const HIP_SUCCESS: HipError = 0;
 const HIP_MEMCPY_HOST_TO_DEVICE: c_int = 1;
 const HIP_MEMCPY_DEVICE_TO_HOST: c_int = 2;
+const HIP_MEMCPY_DEVICE_TO_DEVICE: c_int = 3;
 const HIP_STREAM_CAPTURE_MODE_THREAD_LOCAL: c_int = 1;
 
 const ROCBLAS_STATUS_SUCCESS: RocblasStatus = 0;
@@ -223,6 +224,34 @@ extern "C" {
         out_bf16: *mut u16,
         out_features: c_int,
         in_features: c_int,
+        stream: *mut c_void,
+    ) -> HipError;
+    fn tc_split_qkv_rope_append_kv_batched(
+        qkv: *const f32,
+        q_out: *mut f32,
+        k_cache: *mut f32,
+        v_cache: *mut f32,
+        batch: c_int,
+        max_seq: c_int,
+        num_q_heads: c_int,
+        num_kv_heads: c_int,
+        head_dim: c_int,
+        d_batch_pos: *const i32,
+        use_rope: c_int,
+        theta: f32,
+        stream: *mut c_void,
+    ) -> HipError;
+    fn tc_gqa_sdpa_f32_to_bf16_batched(
+        q: *const f32,
+        k_cache: *const f32,
+        v_cache: *const f32,
+        out_bf16: *mut u16,
+        batch: c_int,
+        max_seq: c_int,
+        d_batch_pos: *const i32,
+        num_q_heads: c_int,
+        num_kv_heads: c_int,
+        head_dim: c_int,
         stream: *mut c_void,
     ) -> HipError;
 }
@@ -2577,6 +2606,22 @@ impl GpuResidentModel {
         Ok(idx)
     }
 
+    /// Executes one `M=1` decode step via a captured static HIP Graph and returns the full
+    /// `[vocab_size]` F32 logits (`ws.d_logits`) for fast temperature/top-p sampling (`~75 tok/s`).
+    pub fn forward_decode_graphed_logits(
+        &self,
+        token_id: u32,
+        start_pos: usize,
+        caches: &mut [GpuLayerKvCache],
+        ws: &GpuWorkspace,
+        graph: &GpuDecodeGraph,
+    ) -> Result<Vec<f32>, String> {
+        let _ = self.forward_decode_graphed(token_id, start_pos, caches, ws, graph)?;
+        let mut logits = vec![0.0f32; self.config.vocab_size];
+        ws.d_logits.copy_to_f32_slice(&mut logits)?;
+        Ok(logits)
+    }
+
     /// Eager 100% GPU-resident step returning the greedy next token ID via 4-byte D2H argmax.
     pub fn forward_step_gpu_argmax(
         &mut self,
@@ -2752,13 +2797,42 @@ impl GpuResidentModel {
         })
     }
 
-    /// Exact batched backward projection through the LM head on GPU:
-    /// `d_norm_h[M, D] = d_logits[M, V] @ W_lm[V, D]` (BF16 Tensor Cores -> F32 output).
-    pub fn lm_head_backward_rows_gpu(
+    /// Pre-dequantizes a Q4 `lm_head_gpu` ONCE into a reusable BF16 VRAM buffer so multi-step
+    /// LoRA backprop never re-dequantizes 500 MiB of Q4 weights on every trace.
+    /// Returns `Ok(None)` when `lm_head_gpu` is already BF16.
+    pub fn cache_lm_head_bf16_gpu(&self) -> Result<Option<DeviceBuf>, String> {
+        match &self.lm_head_gpu {
+            GpuLinearWeight::Bf16(_) => Ok(None),
+            GpuLinearWeight::Q4(mat) => {
+                let w_bytes = mat.out_features * mat.in_features * 2;
+                let buf = DeviceBuf::alloc_bytes(w_bytes)?;
+                check_hip(
+                    unsafe {
+                        tc_dequant_q4_to_bf16(
+                            mat.qdata_buf.ptr.cast::<u8>(),
+                            mat.scales_buf.ptr.cast::<u16>(),
+                            buf.ptr.cast::<u16>(),
+                            mat.out_features as c_int,
+                            mat.in_features as c_int,
+                            ptr::null_mut(),
+                        )
+                    },
+                    "tc_dequant_q4_to_bf16(cache_lm_head)",
+                )?;
+                check_hip(unsafe { hipDeviceSynchronize() }, "hipDeviceSynchronize(cache_lm_head)")?;
+                Ok(Some(buf))
+            }
+        }
+    }
+
+    /// Exact batched backward projection through the LM head on GPU using an optional pre-dequantized
+    /// BF16 `lm_head` cache: `d_norm_h[M, D] = d_logits[M, V] @ W_lm[V, D]`.
+    pub fn lm_head_backward_rows_gpu_cached(
         &self,
         gpu: &RocmBackend,
         d_logits: &[f32],
         num_rows: usize,
+        cached_lm_head_bf16: Option<&DeviceBuf>,
     ) -> Result<Vec<f32>, String> {
         let d = self.config.hidden_size;
         let vocab = self.config.vocab_size;
@@ -2809,33 +2883,58 @@ impl GpuResidentModel {
             )
         };
 
-        match &self.lm_head_gpu {
-            GpuLinearWeight::Bf16(mat) => launch_gemm(mat.buf.ptr as *const c_void)?,
-            GpuLinearWeight::Q4(mat) => {
-                let w_bytes = mat.out_features * mat.in_features * 2;
-                RocmBackend::ensure_scratch(&gpu.scratch_dequant_bf16, w_bytes)?;
-                let w_guard = gpu.scratch_dequant_bf16.borrow();
-                let d_w = w_guard.as_ref().unwrap();
-                check_hip(
-                    unsafe {
-                        tc_dequant_q4_to_bf16(
-                            mat.qdata_buf.ptr.cast::<u8>(),
-                            mat.scales_buf.ptr.cast::<u16>(),
-                            d_w.ptr.cast::<u16>(),
-                            mat.out_features as c_int,
-                            mat.in_features as c_int,
-                            ptr::null_mut(),
-                        )
-                    },
-                    "tc_dequant_q4_to_bf16(lm_head_backward)",
-                )?;
-                launch_gemm(d_w.ptr as *const c_void)?;
+        if let Some(buf) = cached_lm_head_bf16 {
+            let need_bytes = vocab
+                .checked_mul(d)
+                .and_then(|n| n.checked_mul(2))
+                .ok_or_else(|| "Cached LM head byte size overflow.".to_string())?;
+            if buf.bytes < need_bytes {
+                return Err(format!(
+                    "Cached LM head buffer too small: have {} bytes, need {need_bytes} bytes.",
+                    buf.bytes
+                ));
+            }
+            launch_gemm(buf.ptr as *const c_void)?;
+        } else {
+            match &self.lm_head_gpu {
+                GpuLinearWeight::Bf16(mat) => launch_gemm(mat.buf.ptr as *const c_void)?,
+                GpuLinearWeight::Q4(mat) => {
+                    let w_bytes = mat.out_features * mat.in_features * 2;
+                    RocmBackend::ensure_scratch(&gpu.scratch_dequant_bf16, w_bytes)?;
+                    let w_guard = gpu.scratch_dequant_bf16.borrow();
+                    let d_w = w_guard.as_ref().unwrap();
+                    check_hip(
+                        unsafe {
+                            tc_dequant_q4_to_bf16(
+                                mat.qdata_buf.ptr.cast::<u8>(),
+                                mat.scales_buf.ptr.cast::<u16>(),
+                                d_w.ptr.cast::<u16>(),
+                                mat.out_features as c_int,
+                                mat.in_features as c_int,
+                                ptr::null_mut(),
+                            )
+                        },
+                        "tc_dequant_q4_to_bf16(lm_head_backward)",
+                    )?;
+                    launch_gemm(d_w.ptr as *const c_void)?;
+                }
             }
         }
         check_hip(unsafe { hipDeviceSynchronize() }, "hipDeviceSynchronize(lm_head_backward)")?;
         let mut out = vec![0.0f32; num_rows * d];
         d_out_buf.copy_to_f32_slice(&mut out)?;
         Ok(out)
+    }
+
+    /// Exact batched backward projection through the LM head on GPU:
+    /// `d_norm_h[M, D] = d_logits[M, V] @ W_lm[V, D]` (BF16 Tensor Cores -> F32 output).
+    pub fn lm_head_backward_rows_gpu(
+        &self,
+        gpu: &RocmBackend,
+        d_logits: &[f32],
+        num_rows: usize,
+    ) -> Result<Vec<f32>, String> {
+        self.lm_head_backward_rows_gpu_cached(gpu, d_logits, num_rows, None)
     }
 
     /// Snapshots `(A, B)` of the active (last) expert slot on the final layer's `mlp_experts`.
@@ -3001,6 +3100,295 @@ impl GpuResidentModel {
         })
     }
 
+    /// Allocates batched KV caches `[batch_size, max_seq, kv_dim]` for all transformer layers.
+    pub fn new_gpu_batched_kv_caches(
+        &self,
+        batch_size: usize,
+        max_seq: usize,
+    ) -> Result<Vec<GpuBatchedLayerKvCache>, String> {
+        let kv_dim = self.config.num_key_value_heads * self.config.head_dim;
+        (0..self.blocks.len())
+            .map(|_| GpuBatchedLayerKvCache::allocate(batch_size, max_seq, kv_dim))
+            .collect()
+    }
+
+    /// Steps `B` (`1..=8`) independent sequences forward by 1 decode token in ONE shared weight pass
+    /// (hitting `tc_q4_gemm_multirow_bf16_in_f32_out` for Q4 models) and returns `B` greedy argmax IDs.
+    pub fn forward_batched_decode_argmax_gpu(
+        &mut self,
+        gpu: &RocmBackend,
+        token_ids: &[u32],
+        positions: &[i32],
+        batched_caches: &[GpuBatchedLayerKvCache],
+        d_batch_pos: &DeviceBuf,
+        ws: &mut GpuWorkspace,
+    ) -> Result<Vec<u32>, String> {
+        let batch = token_ids.len();
+        if batch == 0 || batch > LM_HEAD_BATCH_CHUNK || positions.len() != batch {
+            return Err(format!(
+                "Invalid batched decode size: tokens={batch}, positions={}, max={LM_HEAD_BATCH_CHUNK}.",
+                positions.len()
+            ));
+        }
+        if batched_caches.len() != self.blocks.len() {
+            return Err("Batched KV cache layer count mismatch.".to_string());
+        }
+        for (layer_idx, (block, bcache)) in self.blocks.iter().zip(batched_caches.iter()).enumerate() {
+            let expected_kv_dim = block.num_kv_heads * block.head_dim;
+            if bcache.batch_size < batch {
+                return Err(format!(
+                    "Batched KV cache layer {layer_idx} batch_size {} < batch {batch}.",
+                    bcache.batch_size
+                ));
+            }
+            if bcache.kv_dim != expected_kv_dim {
+                return Err(format!(
+                    "Batched KV cache layer {layer_idx} kv_dim {} != expected {expected_kv_dim}.",
+                    bcache.kv_dim
+                ));
+            }
+            for (slot, &pos) in positions.iter().enumerate() {
+                if pos >= 0 && (pos as usize) >= bcache.max_seq {
+                    return Err(format!(
+                        "Batched KV cache overflow at layer {layer_idx}, slot {slot}: pos={pos} >= max_seq={}.",
+                        bcache.max_seq
+                    ));
+                }
+            }
+        }
+        let d = self.config.hidden_size;
+        let q_dim = self.config.num_attention_heads * self.config.head_dim;
+        let inter = self.config.intermediate_size;
+        let vocab = self.config.vocab_size;
+
+        ws.ensure_rows(&self.config, batch)?;
+        let emb = self.embed_token_ids(token_ids)?;
+        ws.d_x.upload_f32_slice(&emb)?;
+        d_batch_pos.upload_i32_slice(positions)?;
+        let stream: HipStream = ptr::null_mut();
+
+        for (block, bcache) in self.blocks.iter_mut().zip(batched_caches.iter()) {
+            // 1. Norm1 -> QKV GEMM (multi-row Q4 reads weights ONCE for all B sequences!)
+            check_hip(
+                unsafe {
+                    tc_rms_norm_f32_to_bf16(
+                        ws.d_x.ptr.cast::<f32>(),
+                        block.norm1_gpu.ptr.cast::<f32>(),
+                        ws.d_h_bf16.ptr.cast::<u16>(),
+                        batch as c_int,
+                        d as c_int,
+                        block.rms_norm_eps,
+                        stream,
+                    )
+                },
+                "tc_rms_norm_f32_to_bf16(batched_n1)",
+            )?;
+            gpu.linear_dev(
+                ws.d_h_bf16.ptr as *const c_void,
+                &block.w_qkv,
+                ws.d_qkv.ptr,
+                batch,
+                stream,
+            )?;
+            let q_target = ExpertDeltaTarget {
+                d_in_bf16: &ws.d_h_bf16,
+                d_target_f32: &ws.d_qkv,
+                target_stride: q_dim + 2 * bcache.kv_dim,
+                dims: ExpertDeltaDims { rows: batch, in_dim: d, out_dim: q_dim },
+            };
+            apply_gpu_expert_delta(
+                &mut block.q_experts,
+                &mut block.gpu_experts.q,
+                gpu,
+                q_target,
+                ws,
+                stream,
+            )?;
+            // 2. Batched SplitQKV + per-sequence RoPE + per-slot KV append
+            check_hip(
+                unsafe {
+                    tc_split_qkv_rope_append_kv_batched(
+                        ws.d_qkv.ptr.cast::<f32>(),
+                        ws.d_q.ptr.cast::<f32>(),
+                        bcache.k_buf.ptr.cast::<f32>(),
+                        bcache.v_buf.ptr.cast::<f32>(),
+                        batch as c_int,
+                        bcache.max_seq as c_int,
+                        block.num_q_heads as c_int,
+                        block.num_kv_heads as c_int,
+                        block.head_dim as c_int,
+                        d_batch_pos.ptr.cast::<i32>(),
+                        i32::from(block.use_rope),
+                        block.rope_theta,
+                        stream,
+                    )
+                },
+                "tc_split_qkv_rope_append_kv_batched",
+            )?;
+            // 3. Batched GQA-SDPA -> BF16
+            check_hip(
+                unsafe {
+                    tc_gqa_sdpa_f32_to_bf16_batched(
+                        ws.d_q.ptr.cast::<f32>(),
+                        bcache.k_buf.ptr.cast::<f32>(),
+                        bcache.v_buf.ptr.cast::<f32>(),
+                        ws.d_attn_bf16.ptr.cast::<u16>(),
+                        batch as c_int,
+                        bcache.max_seq as c_int,
+                        d_batch_pos.ptr.cast::<i32>(),
+                        block.num_q_heads as c_int,
+                        block.num_kv_heads as c_int,
+                        block.head_dim as c_int,
+                        stream,
+                    )
+                },
+                "tc_gqa_sdpa_f32_to_bf16_batched",
+            )?;
+            // 4. O projection + o_experts + residual
+            gpu.linear_dev(
+                ws.d_attn_bf16.ptr as *const c_void,
+                &block.w_o,
+                ws.d_o.ptr,
+                batch,
+                stream,
+            )?;
+            let o_target = ExpertDeltaTarget {
+                d_in_bf16: &ws.d_attn_bf16,
+                d_target_f32: &ws.d_o,
+                target_stride: d,
+                dims: ExpertDeltaDims { rows: batch, in_dim: q_dim, out_dim: d },
+            };
+            apply_gpu_expert_delta(
+                &mut block.o_experts,
+                &mut block.gpu_experts.o,
+                gpu,
+                o_target,
+                ws,
+                stream,
+            )?;
+            check_hip(
+                unsafe {
+                    tc_add_residual_f32(
+                        ws.d_x.ptr.cast::<f32>(),
+                        ws.d_o.ptr.cast::<f32>(),
+                        (batch * d) as c_int,
+                        stream,
+                    )
+                },
+                "tc_add_residual_f32(batched_attn)",
+            )?;
+            // 5. Norm2 -> GateUp -> SwiGLU -> Down -> mlp_experts -> residual
+            check_hip(
+                unsafe {
+                    tc_rms_norm_f32_to_bf16(
+                        ws.d_x.ptr.cast::<f32>(),
+                        block.norm2_gpu.ptr.cast::<f32>(),
+                        ws.d_h_bf16.ptr.cast::<u16>(),
+                        batch as c_int,
+                        d as c_int,
+                        block.rms_norm_eps,
+                        stream,
+                    )
+                },
+                "tc_rms_norm_f32_to_bf16(batched_n2)",
+            )?;
+            gpu.linear_dev(
+                ws.d_h_bf16.ptr as *const c_void,
+                &block.w_gate_up,
+                ws.d_gate_up.ptr,
+                batch,
+                stream,
+            )?;
+            check_hip(
+                unsafe {
+                    tc_swiglu_fused_bf16(
+                        ws.d_gate_up.ptr.cast::<f32>(),
+                        ws.d_swiglu_bf16.ptr.cast::<u16>(),
+                        batch as c_int,
+                        inter as c_int,
+                        stream,
+                    )
+                },
+                "tc_swiglu_fused_bf16(batched)",
+            )?;
+            gpu.linear_dev(
+                ws.d_swiglu_bf16.ptr as *const c_void,
+                &block.w_down,
+                ws.d_mlp.ptr,
+                batch,
+                stream,
+            )?;
+            let mlp_target = ExpertDeltaTarget {
+                d_in_bf16: &ws.d_h_bf16,
+                d_target_f32: &ws.d_mlp,
+                target_stride: d,
+                dims: ExpertDeltaDims { rows: batch, in_dim: d, out_dim: d },
+            };
+            apply_gpu_expert_delta(
+                &mut block.mlp_experts,
+                &mut block.gpu_experts.mlp,
+                gpu,
+                mlp_target,
+                ws,
+                stream,
+            )?;
+            check_hip(
+                unsafe {
+                    tc_add_residual_f32(
+                        ws.d_x.ptr.cast::<f32>(),
+                        ws.d_mlp.ptr.cast::<f32>(),
+                        (batch * d) as c_int,
+                        stream,
+                    )
+                },
+                "tc_add_residual_f32(batched_mlp)",
+            )?;
+        }
+
+        // 6. Final RMSNorm -> LM head -> batched row argmax
+        check_hip(
+            unsafe {
+                tc_rms_norm_f32_to_bf16(
+                    ws.d_x.ptr.cast::<f32>(),
+                    self.final_norm_gpu.ptr.cast::<f32>(),
+                    ws.d_h_bf16.ptr.cast::<u16>(),
+                    batch as c_int,
+                    d as c_int,
+                    self.config.rms_norm_eps,
+                    stream,
+                )
+            },
+            "tc_rms_norm_f32_to_bf16(batched_final)",
+        )?;
+        gpu.linear_dev(
+            ws.d_h_bf16.ptr as *const c_void,
+            &self.lm_head_gpu,
+            ws.d_logits_batch.ptr,
+            batch,
+            stream,
+        )?;
+        check_hip(
+            unsafe {
+                tc_argmax_f32_rows(
+                    ws.d_logits_batch.ptr.cast::<f32>(),
+                    batch as c_int,
+                    vocab as c_int,
+                    ws.d_argmax_batch.ptr.cast::<u32>(),
+                    stream,
+                )
+            },
+            "tc_argmax_f32_rows(batched)",
+        )?;
+        let mut out = vec![0u32; batch];
+        ws.d_argmax_batch.copy_to_u32_slice(&mut out)?;
+        for &id in &out {
+            if id == u32::MAX {
+                return Err("NaN logit detected on GPU batched decode argmax.".to_string());
+            }
+        }
+        Ok(out)
+    }
+
     /// Snapshots `(A, B)` of the active (last) `mlp_experts` slot across the top `top_k` layers.
     pub fn snapshot_top_k_mlp_slots_ab(&self, top_k: usize) -> Option<Vec<(Vec<f32>, Vec<f32>)>> {
         if top_k == 0 || top_k > self.blocks.len() {
@@ -3053,6 +3441,76 @@ pub struct FinalLayerActivations {
     pub x_out: Vec<f32>,
     pub final_norm_w: Vec<f32>,
     pub logits: Vec<f32>,
+}
+
+/// Batched GPU-resident per-layer KV cache (`[batch_size, max_seq, kv_dim]` f32 for K and V).
+/// Enables `B <= 8` independent prompts to share ONE Q4 weight pass per decode step (~5x faster eval).
+pub struct GpuBatchedLayerKvCache {
+    k_buf: DeviceBuf,
+    v_buf: DeviceBuf,
+    pub batch_size: usize,
+    pub max_seq: usize,
+    pub kv_dim: usize,
+}
+
+impl GpuBatchedLayerKvCache {
+    pub fn allocate(batch_size: usize, max_seq: usize, kv_dim: usize) -> Result<Self, String> {
+        let bytes = batch_size
+            .checked_mul(max_seq)
+            .and_then(|n| n.checked_mul(kv_dim))
+            .and_then(|n| n.checked_mul(std::mem::size_of::<f32>()))
+            .ok_or_else(|| "GpuBatchedLayerKvCache size overflow.".to_string())?;
+        Ok(Self {
+            k_buf: DeviceBuf::alloc_bytes(bytes)?,
+            v_buf: DeviceBuf::alloc_bytes(bytes)?,
+            batch_size,
+            max_seq,
+            kv_dim,
+        })
+    }
+
+    /// Copies a prefilled single-sequence KV cache `[0..seq_len]` into batch slot `slot` via D2D copy.
+    pub fn copy_slot_from(
+        &self,
+        slot: usize,
+        src: &GpuLayerKvCache,
+        seq_len: usize,
+    ) -> Result<(), String> {
+        if slot >= self.batch_size
+            || seq_len > self.max_seq
+            || seq_len > src.max_seq
+            || self.kv_dim != src.kv_dim
+        {
+            return Err(format!(
+                "Batched KV slot copy out of bounds: slot={slot}/{}, seq={seq_len}/(dst={}, src={}), kv_dim={}/{}",
+                self.batch_size, self.max_seq, src.max_seq, self.kv_dim, src.kv_dim
+            ));
+        }
+        let bytes = seq_len
+            .checked_mul(self.kv_dim)
+            .and_then(|n| n.checked_mul(std::mem::size_of::<f32>()))
+            .ok_or_else(|| "Batched KV slot copy byte size overflow.".to_string())?;
+        if bytes == 0 {
+            return Ok(());
+        }
+        let dst_offset_elems = slot
+            .checked_mul(self.max_seq)
+            .and_then(|n| n.checked_mul(self.kv_dim))
+            .ok_or_else(|| "Batched KV slot offset overflow.".to_string())?;
+        unsafe {
+            let k_dst = self.k_buf.ptr.cast::<f32>().add(dst_offset_elems).cast::<c_void>();
+            let v_dst = self.v_buf.ptr.cast::<f32>().add(dst_offset_elems).cast::<c_void>();
+            check_hip(
+                hipMemcpy(k_dst, src.k_buf.ptr as *const c_void, bytes, HIP_MEMCPY_DEVICE_TO_DEVICE),
+                "hipMemcpy(D2D batched K)",
+            )?;
+            check_hip(
+                hipMemcpy(v_dst, src.v_buf.ptr as *const c_void, bytes, HIP_MEMCPY_DEVICE_TO_DEVICE),
+                "hipMemcpy(D2D batched V)",
+            )?;
+        }
+        Ok(())
+    }
 }
 
 /// Captured top-K layer `h_mlp` activations, final `x_out`, and LM-head logits for multi-layer LoRA.

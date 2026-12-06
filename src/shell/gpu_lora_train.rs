@@ -12,11 +12,12 @@
 use std::path::Path;
 
 use crate::backend_rocm::{
-    GpuLayerKvCache, GpuResidentModel, GpuWorkspace, RocmBackend, TopKLayerActivations,
+    DeviceBuf, GpuLayerKvCache, GpuResidentModel, GpuWorkspace, RocmBackend, TopKLayerActivations,
 };
 use crate::engine::cpo_simpo::cpo_simpo_grad_scales;
 use crate::engine::lora_grad::{
-    accumulate_lora_ab_grads, adamw_step_clipped, cross_entropy_grad_row, rms_norm_backward,
+    accumulate_lora_ab_grads, adamw_step_clipped, cross_entropy_grad_row, next_cycle_lr,
+    rms_norm_backward,
 };
 use crate::engine::self_improve::kl_divergence_logits;
 use crate::engine::trace_buffer::{TraceBuffer, VerifiedTrace};
@@ -186,6 +187,7 @@ fn backprop_acts_into_top_k(
     token_scale: f32,
     ab_cur: &[(Vec<f32>, Vec<f32>)],
     rank: usize,
+    cached_lm_head: Option<&DeviceBuf>,
     grad_a_all: &mut [Vec<f32>],
     grad_b_all: &mut [Vec<f32>],
 ) -> Result<(), String> {
@@ -194,7 +196,12 @@ fn backprop_acts_into_top_k(
     }
     let d = acts.hidden_size;
     // Pass unscaled `(softmax - one_hot)` into BF16 GEMM for full dynamic range, then scale in F32.
-    let mut d_normed_all = model.lm_head_backward_rows_gpu(gpu, d_logits_unscaled, acts.rows)?;
+    let mut d_normed_all = model.lm_head_backward_rows_gpu_cached(
+        gpu,
+        d_logits_unscaled,
+        acts.rows,
+        cached_lm_head,
+    )?;
     for v in &mut d_normed_all {
         *v *= token_scale;
     }
@@ -312,6 +319,9 @@ pub fn train_top_k_lora_pairs(
     let (initial_nll, initial_margin) =
         evaluate_pairs_metrics(model, gpu, &pairs, start_layer, &mut caches, &mut ws)?;
 
+    // Pre-dequantize Q4 lm_head ONCE for the entire AdamW loop (eliminates ~500MB dequant/trace).
+    let cached_lm_head = model.cache_lm_head_bf16_gpu()?;
+
     let mut ma_all = vec![vec![0.0f32; d * rank]; num_layers];
     let mut va_all = vec![vec![0.0f32; d * rank]; num_layers];
     let mut mb_all = vec![vec![0.0f32; rank * d]; num_layers];
@@ -386,6 +396,7 @@ pub fn train_top_k_lora_pairs(
                     scale_w,
                     &ab_cur,
                     rank,
+                    cached_lm_head.as_ref(),
                     &mut grad_a_all,
                     &mut grad_b_all,
                 )?;
@@ -397,6 +408,7 @@ pub fn train_top_k_lora_pairs(
                     scale_l,
                     &ab_cur,
                     rank,
+                    cached_lm_head.as_ref(),
                     &mut grad_a_all,
                     &mut grad_b_all,
                 )?;
@@ -410,6 +422,7 @@ pub fn train_top_k_lora_pairs(
                     scale_w,
                     &ab_cur,
                     rank,
+                    cached_lm_head.as_ref(),
                     &mut grad_a_all,
                     &mut grad_b_all,
                 )?;
@@ -525,10 +538,13 @@ pub struct SelfImproveCycleOptions {
     pub eval_math: usize,
     pub eval_pairs: usize,
     pub eval_code: usize,
+    pub eval_anvil: usize,
+    pub suite_path: Option<std::path::PathBuf>,
     pub eval_max_tokens: usize,
     pub alpha: f64,
     pub num_comparisons: usize,
     pub kl_budget: f32,
+    pub max_replay_traces: usize,
 }
 
 impl Default for SelfImproveCycleOptions {
@@ -540,10 +556,13 @@ impl Default for SelfImproveCycleOptions {
             eval_math: 30,
             eval_pairs: 10,
             eval_code: 15,
+            eval_anvil: 68,
+            suite_path: None,
             eval_max_tokens: 256,
             alpha: 0.05,
             num_comparisons: 1,
             kl_budget: 0.05,
+            max_replay_traces: 64,
         }
     }
 }
@@ -558,6 +577,15 @@ pub struct SelfImproveCycleReport {
     pub reason: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct ContinuousImproveReport {
+    pub cycles_run: usize,
+    pub promotions: usize,
+    pub final_lr: f32,
+    pub replay_traces: usize,
+    pub last_cycle: SelfImproveCycleReport,
+}
+
 fn anchor_logits_gpu(
     model: &mut GpuResidentModel,
     gpu: &RocmBackend,
@@ -567,6 +595,23 @@ fn anchor_logits_gpu(
     let mut caches = model.new_gpu_kv_caches(ids.len() + 8)?;
     let mut ws = GpuWorkspace::allocate(&model.config, ids.len() + 8)?;
     model.forward_last_logits_gpu(gpu, &ids, 0, &mut caches, &mut ws)
+}
+
+/// Captures the true immutable Wave-0 anchor logits even if `model` already has loaded experts.
+fn wave0_anchor_logits_gpu(
+    model: &mut GpuResidentModel,
+    gpu: &RocmBackend,
+    tok: &BpeTokenizer,
+) -> Result<Vec<f32>, String> {
+    if !model.has_any_nonzero_experts() {
+        return anchor_logits_gpu(model, gpu, tok);
+    }
+    let saved = model.export_top_half_expert_banks(0, 0);
+    model.reset_top_half_experts_to_zero();
+    let res = anchor_logits_gpu(model, gpu, tok);
+    let restore = model.restore_top_half_expert_banks(&saved);
+    restore?;
+    res
 }
 
 /// Runs a complete, statistically gated self-improvement cycle:
@@ -591,12 +636,14 @@ pub fn run_self_improve_cycle(
     let val_eval_opts = EvalOptions {
         quant: opts.quant,
         experts_path: None,
-        suite_path: None,
+        suite_path: opts.suite_path.clone(),
         split: EvalSplit::Validation,
         think: opts.self_play.think,
         math_count: opts.eval_math,
         pair_count: opts.eval_pairs,
         code_count: opts.eval_code,
+        anvil_count: opts.eval_anvil,
+        max_anvil_prompt_chars: Some(8192),
         max_tokens: opts.eval_max_tokens,
     };
 
@@ -606,7 +653,7 @@ pub fn run_self_improve_cycle(
         run_gpu_eval_on_loaded(model, gpu, tok, &val_eval_opts)?.outcomes
     };
 
-    let wave0_anchor = anchor_logits_gpu(model, gpu, tok)?;
+    let wave0_anchor = wave0_anchor_logits_gpu(model, gpu, tok)?;
 
     let traces: TraceBuffer = if let Some(lp) = load_traces_path {
         load_traces(lp)?
@@ -639,7 +686,10 @@ pub fn run_self_improve_cycle(
             if prev_slots == 0 {
                 model.trim_top_half_expert_slots(0);
             }
-            return Err("Failed to snapshot top-K LoRA weights.".to_string());
+            return Err(
+                "Failed to snapshot top-K LoRA weights.\nWhy: expected an initialized expert slot in the top-K layers.\nFix: retry with a valid model or '--train-layers 1..=N'."
+                    .to_string(),
+            );
         }
     };
 
@@ -675,6 +725,13 @@ pub fn run_self_improve_cycle(
         }
 
         let cand_eval = run_gpu_eval_on_loaded(model, gpu, tok, &val_eval_opts)?;
+        if baseline_outcomes.len() != cand_eval.outcomes.len() {
+            eprintln!(
+                "[self-improve] note: baseline has {} tasks, candidate eval has {} tasks (McNemar aligns on common task IDs).",
+                baseline_outcomes.len(),
+                cand_eval.outcomes.len()
+            );
+        }
         if let Some(p) = save_candidate_tsv {
             save_eval_outcomes(p, &cand_eval.outcomes)?;
         }
@@ -725,4 +782,274 @@ pub fn run_self_improve_cycle(
         let _ = rollback(model, &snapshot_ab);
     }
     cycle_res
+}
+
+/// Runs an unattended multi-cycle continuous self-improvement loop (`cycles >= 1`):
+/// - Keeps Wave-0 anchor logits immutable across all cycles (bounds cumulative KL drift).
+/// - Rotates `Train` math seeds inside `[7_000, 16_999]` and merges new traces into a bounded replay buffer.
+/// - Ratchets `Validation` baseline forward ONLY on Bonferroni-adjusted exact McNemar promotion.
+/// - Automatically backs off `lr` (`× 0.7`, floor `1e-5`) on KL overflow or `SIGNIFICANT_REGRESSION`.
+#[allow(clippy::too_many_arguments)]
+pub fn run_continuous_self_improve(
+    model: &mut GpuResidentModel,
+    gpu: &RocmBackend,
+    tok: &BpeTokenizer,
+    opts: &SelfImproveCycleOptions,
+    cycles: usize,
+    baseline_tsv: Option<&Path>,
+    load_traces_path: Option<&Path>,
+    save_traces_path: Option<&Path>,
+    save_candidate_tsv: Option<&Path>,
+    experts_path: Option<&Path>,
+) -> Result<ContinuousImproveReport, String> {
+    if cycles == 0 {
+        return Ok(ContinuousImproveReport {
+            cycles_run: 0,
+            promotions: 0,
+            final_lr: opts.lora.lr,
+            replay_traces: 0,
+            last_cycle: SelfImproveCycleReport {
+                traces_collected: 0,
+                train_report: None,
+                canary_kl: 0.0,
+                mcnemar: None,
+                promoted: false,
+                reason: "No cycles requested (cycles=0).".to_string(),
+            },
+        });
+    }
+    let total_cycles = cycles;
+    if total_cycles == 1 {
+        let rep = run_self_improve_cycle(
+            model,
+            gpu,
+            tok,
+            opts,
+            baseline_tsv,
+            load_traces_path,
+            save_traces_path,
+            save_candidate_tsv,
+            experts_path,
+        )?;
+        let promotions = usize::from(rep.promoted);
+        let kl_exceeded = rep.canary_kl > opts.kl_budget;
+        let regressed = rep
+            .mcnemar
+            .as_ref()
+            .is_some_and(|m| m.verdict == McNemarVerdict::SignificantRegression);
+        return Ok(ContinuousImproveReport {
+            cycles_run: 1,
+            promotions,
+            final_lr: next_cycle_lr(opts.lora.lr, kl_exceeded, regressed),
+            replay_traces: rep.traces_collected,
+            last_cycle: rep,
+        });
+    }
+
+    let val_eval_opts = EvalOptions {
+        quant: opts.quant,
+        experts_path: None,
+        suite_path: opts.suite_path.clone(),
+        split: EvalSplit::Validation,
+        think: opts.self_play.think,
+        math_count: opts.eval_math,
+        pair_count: opts.eval_pairs,
+        code_count: opts.eval_code,
+        anvil_count: opts.eval_anvil,
+        max_anvil_prompt_chars: Some(8192),
+        max_tokens: opts.eval_max_tokens,
+    };
+
+    let mut baseline_outcomes = if let Some(path) = baseline_tsv {
+        load_eval_outcomes(path)?
+    } else {
+        run_gpu_eval_on_loaded(model, gpu, tok, &val_eval_opts)?.outcomes
+    };
+
+    let wave0_anchor = wave0_anchor_logits_gpu(model, gpu, tok)?;
+
+    let mut replay_buffer = if let Some(lp) = load_traces_path {
+        load_traces(lp)?
+    } else {
+        TraceBuffer::new()
+    };
+
+    let (num_layers, _) = clamp_train_layers(model, opts.lora.train_layers)?;
+    let eff_comparisons = opts.num_comparisons.max(total_cycles);
+    let mut cur_lr = opts.lora.lr;
+    let mut promotions = 0usize;
+    let mut last_cycle = SelfImproveCycleReport {
+        traces_collected: replay_buffer.len(),
+        train_report: None,
+        canary_kl: 0.0,
+        mcnemar: None,
+        promoted: false,
+        reason: "No cycles executed.".to_string(),
+    };
+
+    for cycle in 1..=total_cycles {
+        if opts.self_play.math_tasks > 0 || opts.self_play.rust_tasks > 0 {
+            let mut sp_opts = opts.self_play.clone();
+            sp_opts.train_math_offset = opts
+                .self_play
+                .train_math_offset
+                .wrapping_add((cycle - 1) * opts.self_play.math_tasks.max(1));
+            sp_opts.seed = opts.self_play.seed.wrapping_add((cycle as u64) * 7919);
+            let fresh = collect_train_traces(model, gpu, tok, &sp_opts)?;
+            let _ = replay_buffer.merge(fresh);
+            replay_buffer.trim_keep_recent(opts.max_replay_traces.max(1));
+            if let Some(p) = save_traces_path {
+                save_traces(p, &replay_buffer)?;
+            }
+        }
+        if replay_buffer.is_empty() {
+            last_cycle = SelfImproveCycleReport {
+                traces_collected: 0,
+                train_report: None,
+                canary_kl: 0.0,
+                mcnemar: None,
+                promoted: false,
+                reason: format!("Cycle {cycle}/{total_cycles}: replay buffer empty; skipped."),
+            };
+            eprintln!("[cycle {cycle}/{total_cycles}] skipped (0 traces)");
+            continue;
+        }
+
+        let prev_slots = model.top_half_expert_slots();
+        if prev_slots == 0 {
+            model.spawn_zero_init_expert_slot_top_half("self_improve_lora", 8)?;
+        }
+        let snapshot_ab = match model.snapshot_top_k_mlp_slots_ab(num_layers) {
+            Some(s) => s,
+            None => {
+                if prev_slots == 0 {
+                    model.trim_top_half_expert_slots(0);
+                }
+                return Err(
+                "Failed to snapshot top-K LoRA weights.\nWhy: expected an initialized expert slot in the top-K layers.\nFix: retry with a valid model or '--train-layers 1..=N'."
+                    .to_string(),
+            );
+            }
+        };
+        let rollback = |m: &mut GpuResidentModel, snap: &[(Vec<f32>, Vec<f32>)]| -> Result<(), String> {
+            if prev_slots == 0 {
+                m.trim_top_half_expert_slots(0);
+                Ok(())
+            } else {
+                m.restore_top_k_mlp_slots_ab(num_layers, snap)
+            }
+        };
+
+        let mut lora_opts = opts.lora.clone();
+        lora_opts.lr = cur_lr;
+
+        type CycleStepOutcome = (SelfImproveCycleReport, bool, bool, Option<Vec<(String, bool)>>);
+        let step_res = (|| -> Result<CycleStepOutcome, String> {
+            let train_report =
+                train_final_layer_lora_traces(model, gpu, tok, replay_buffer.traces(), &lora_opts)?;
+            let post_anchor = anchor_logits_gpu(model, gpu, tok)?;
+            let canary_kl = kl_divergence_logits(&wave0_anchor, &post_anchor)?;
+            if canary_kl > opts.kl_budget {
+                rollback(model, &snapshot_ab)?;
+                let rep = SelfImproveCycleReport {
+                    traces_collected: replay_buffer.len(),
+                    train_report: Some(train_report),
+                    canary_kl,
+                    mcnemar: None,
+                    promoted: false,
+                    reason: format!(
+                        "Fast-fail rolled back: canary KL {:.6} > {:.6}.",
+                        canary_kl, opts.kl_budget
+                    ),
+                };
+                return Ok((rep, true, false, None));
+            }
+
+            let cand_eval = run_gpu_eval_on_loaded(model, gpu, tok, &val_eval_opts)?;
+            if let Some(p) = save_candidate_tsv {
+                save_eval_outcomes(p, &cand_eval.outcomes)?;
+            }
+            let mc = mcnemar_by_task_id_adjusted(
+                &baseline_outcomes,
+                &cand_eval.outcomes,
+                opts.alpha,
+                eff_comparisons,
+            )?;
+            if mc.verdict == McNemarVerdict::SignificantImprovement {
+                let next_promos = promotions + 1;
+                if let Some(p) = experts_path {
+                    let ckpt = model.export_top_half_expert_banks(cycle as u64, next_promos as u64);
+                    save_expert_checkpoint(p, &ckpt)?;
+                }
+                let rep = SelfImproveCycleReport {
+                    traces_collected: replay_buffer.len(),
+                    train_report: Some(train_report),
+                    canary_kl,
+                    mcnemar: Some(mc),
+                    promoted: true,
+                    reason: format!(
+                        "Promoted wave {next_promos}: improve={}, regress={}, p_one={:.4}.",
+                        mc.counts.improvements, mc.counts.regressions, mc.p_one_sided_improve
+                    ),
+                };
+                Ok((rep, false, false, Some(cand_eval.outcomes)))
+            } else {
+                rollback(model, &snapshot_ab)?;
+                let regressed = mc.verdict == McNemarVerdict::SignificantRegression;
+                let rep = SelfImproveCycleReport {
+                    traces_collected: replay_buffer.len(),
+                    train_report: Some(train_report),
+                    canary_kl,
+                    mcnemar: Some(mc),
+                    promoted: false,
+                    reason: format!(
+                        "Rolled back: Validation McNemar {} (improve={}, regress={}, p_one={:.4}, alpha_adj={:.4}).",
+                        mc.verdict.as_str(),
+                        mc.counts.improvements,
+                        mc.counts.regressions,
+                        mc.p_one_sided_improve,
+                        opts.alpha / (eff_comparisons as f64)
+                    ),
+                };
+                Ok((rep, false, regressed, None))
+            }
+        })();
+
+        match step_res {
+            Ok((rep, kl_exceeded, regressed, promoted_outcomes)) => {
+                if let Some(new_base) = promoted_outcomes {
+                    baseline_outcomes = new_base;
+                    promotions += 1;
+                }
+                let (i_nll, f_nll) = rep
+                    .train_report
+                    .as_ref()
+                    .map_or((0.0, 0.0), |t| (t.initial_nll, t.final_nll));
+                eprintln!(
+                    "[cycle {cycle}/{total_cycles}] promoted={} replay={} lr={:.5} nll={:.4}->{:.4} kl={:.6} {}",
+                    rep.promoted,
+                    replay_buffer.len(),
+                    cur_lr,
+                    i_nll,
+                    f_nll,
+                    rep.canary_kl,
+                    rep.reason
+                );
+                cur_lr = next_cycle_lr(cur_lr, kl_exceeded, regressed);
+                last_cycle = rep;
+            }
+            Err(e) => {
+                let _ = rollback(model, &snapshot_ab);
+                return Err(e);
+            }
+        }
+    }
+
+    Ok(ContinuousImproveReport {
+        cycles_run: total_cycles,
+        promotions,
+        final_lr: cur_lr,
+        replay_traces: replay_buffer.len(),
+        last_cycle,
+    })
 }

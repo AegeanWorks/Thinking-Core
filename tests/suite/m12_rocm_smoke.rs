@@ -1158,6 +1158,122 @@ fn rocm_multilayer_cpo_simpo_lora_and_frozen_prefix_parity() {
     assert_eq!(restored_logits, trained_logits);
 }
 
+#[test]
+fn rocm_batched_decode_matches_sequential_decode_bit_for_bit() {
+    let gpu = lock_shared_gpu();
+    use thinking_core::backend_rocm::{DeviceBuf, GpuWorkspace};
+
+    let mut model = build_gpu_micro_model();
+    let prompts: [&[u32]; 4] = [&[1, 2, 3], &[4, 5], &[6, 7, 8, 9], &[10]];
+    let steps = 5usize;
+
+    // 1. Sequential reference decode for each prompt.
+    let mut seq_caches = model.new_gpu_kv_caches(32).unwrap();
+    let mut ws = GpuWorkspace::allocate(&model.config, 8).unwrap();
+    let mut expected: Vec<Vec<u32>> = Vec::new();
+    for p in prompts {
+        let mut next = model
+            .forward_step_gpu_argmax(&gpu, p, 0, &mut seq_caches, &mut ws)
+            .unwrap();
+        let mut out = vec![next];
+        for s in 0..steps {
+            next = model
+                .forward_step_gpu_argmax(&gpu, &[next], p.len() + s, &mut seq_caches, &mut ws)
+                .unwrap();
+            out.push(next);
+        }
+        expected.push(out);
+    }
+
+    // 2. Batched B=4 decode with different prompt lengths in parallel.
+    let batched_caches = model.new_gpu_batched_kv_caches(4, 32).unwrap();
+    let d_batch_pos = DeviceBuf::alloc_bytes(4 * std::mem::size_of::<i32>()).unwrap();
+    let mut cur_toks = [0u32; 4];
+    let mut positions = [0i32; 4];
+    let mut actual: Vec<Vec<u32>> = vec![Vec::new(); 4];
+    for (slot, p) in prompts.iter().enumerate() {
+        let first = model
+            .forward_step_gpu_argmax(&gpu, p, 0, &mut seq_caches, &mut ws)
+            .unwrap();
+        for (bc, sc) in batched_caches.iter().zip(seq_caches.iter()) {
+            bc.copy_slot_from(slot, sc, p.len()).unwrap();
+        }
+        cur_toks[slot] = first;
+        positions[slot] = p.len() as i32;
+        actual[slot].push(first);
+    }
+    for _ in 0..steps {
+        let nexts = model
+            .forward_batched_decode_argmax_gpu(
+                &gpu,
+                &cur_toks,
+                &positions,
+                &batched_caches,
+                &d_batch_pos,
+                &mut ws,
+            )
+            .unwrap();
+        for slot in 0..4 {
+            cur_toks[slot] = nexts[slot];
+            positions[slot] += 1;
+            actual[slot].push(nexts[slot]);
+        }
+    }
+    assert_eq!(actual, expected, "Batched B=4 decode diverged from sequential decode!");
+
+    // 3. Verify inactive slots (pos == -1) do not corrupt remaining active slots.
+    let mut mixed_pos = positions;
+    mixed_pos[0] = -1;
+    mixed_pos[2] = -1;
+    let next_mixed = model
+        .forward_batched_decode_argmax_gpu(
+            &gpu,
+            &cur_toks,
+            &mixed_pos,
+            &batched_caches,
+            &d_batch_pos,
+            &mut ws,
+        )
+        .unwrap();
+    for &slot in &[1usize, 3usize] {
+        let mut ref_caches = model.new_gpu_kv_caches(32).unwrap();
+        let mut tok = model
+            .forward_step_gpu_argmax(&gpu, prompts[slot], 0, &mut ref_caches, &mut ws)
+            .unwrap();
+        for s in 0..=steps {
+            tok = model
+                .forward_step_gpu_argmax(&gpu, &[tok], prompts[slot].len() + s, &mut ref_caches, &mut ws)
+                .unwrap();
+        }
+        assert_eq!(next_mixed[slot], tok, "Active slot {slot} diverged with inactive peers!");
+    }
+
+    // 4. Verify bounds checks reject oversized batch, KV overflow, and src.max_seq overflow.
+    let err_batch = model.forward_batched_decode_argmax_gpu(
+        &gpu,
+        &[1, 2, 3, 4, 5],
+        &[1, 1, 1, 1, 1],
+        &batched_caches,
+        &DeviceBuf::alloc_bytes(5 * std::mem::size_of::<i32>()).unwrap(),
+        &mut ws,
+    );
+    assert!(err_batch.is_err(), "batch > bcache.batch_size must fail");
+    let err_overflow = model.forward_batched_decode_argmax_gpu(
+        &gpu,
+        &cur_toks,
+        &[32, 1, 1, 1],
+        &batched_caches,
+        &d_batch_pos,
+        &mut ws,
+    );
+    assert!(err_overflow.is_err(), "pos >= bcache.max_seq must fail");
+    let small_seq = model.new_gpu_kv_caches(4).unwrap();
+    assert!(
+        batched_caches[0].copy_slot_from(0, &small_seq[0], 8).is_err(),
+        "copy_slot_from with seq_len > src.max_seq must fail"
+    );
+}
+
 /// Manual live 3B verified-task wave (`--ignored`): proves the full GPU loop and persistence.
 #[test]
 #[ignore = "live 3B training wave; run manually in WSL2 with --ignored"]

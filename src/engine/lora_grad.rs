@@ -170,3 +170,18 @@ pub fn adamw_step_clipped(
     }
     norm
 }
+
+/// Adaptive learning-rate backoff policy for continuous multi-cycle self-improvement:
+/// multiplies `current_lr` by `0.7` (with floor `1e-5`) after a KL budget overflow or
+/// statistically significant Validation regression; preserves `current_lr` otherwise.
+pub fn next_cycle_lr(current_lr: f32, kl_exceeded: bool, regressed: bool) -> f32 {
+    const LR_FLOOR: f32 = 1e-5;
+    if !current_lr.is_finite() || current_lr <= 0.0 {
+        return LR_FLOOR;
+    }
+    if kl_exceeded || regressed {
+        (current_lr * 0.7).max(LR_FLOOR.min(current_lr))
+    } else {
+        current_lr
+    }
+}

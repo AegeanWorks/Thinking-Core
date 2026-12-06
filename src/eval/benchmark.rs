@@ -116,6 +116,41 @@ pub fn perturbation_pairs_for_split(
         .collect()
 }
 
+/// Generates `count` procedural math puzzles strictly inside the `Train` seed band
+/// `[TRAIN_MATH_BASE_SEED, TRAIN_MATH_BASE_SEED + 10_000)` starting at `offset` (wrapping cleanly),
+/// guaranteeing zero overlap with `Train` pairs (`17_000+`), `Validation` (`50_000+`), or `LockedTest` (`100_000+`).
+pub fn math_puzzles_for_train_offset(offset: usize, count: usize) -> Vec<ProceduralPuzzle> {
+    const TRAIN_BAND: u64 = 10_000;
+    let base = EvalSplit::Train.math_base_seed();
+    (0..count)
+        .map(|i| {
+            let slot = ((offset as u64).wrapping_add(i as u64)) % TRAIN_BAND;
+            generate_procedural_puzzle(base + slot)
+        })
+        .collect()
+}
+
+/// Embedded Anvil validation (`68` tasks) and locked-test (`67` tasks) JSONL suites (Zero-I/O Core).
+const ANVIL_VAL_JSONL: &str = include_str!("../../benchmarks/anvil_val.jsonl");
+const ANVIL_LOCKED_TEST_JSONL: &str = include_str!("../../benchmarks/anvil_locked_test.jsonl");
+
+/// Returns built-in Anvil tasks (code-comprehension, recall, 16K context, reasoning) for `split`.
+/// `Train` always returns empty (zero leakage into self-play).
+pub fn anvil_tasks_for_split(split: EvalSplit) -> Vec<ExternalSuiteTask> {
+    match split {
+        EvalSplit::Train => Vec::new(),
+        EvalSplit::Validation => parse_external_suite_jsonl(ANVIL_VAL_JSONL).unwrap_or_default(),
+        EvalSplit::LockedTest => {
+            parse_external_suite_jsonl(ANVIL_LOCKED_TEST_JSONL).unwrap_or_default()
+        }
+        EvalSplit::AllHeldOut => {
+            let mut out = parse_external_suite_jsonl(ANVIL_VAL_JSONL).unwrap_or_default();
+            out.extend(parse_external_suite_jsonl(ANVIL_LOCKED_TEST_JSONL).unwrap_or_default());
+            out
+        }
+    }
+}
+
 /// Generates `count` held-out procedural math puzzles from `HOLDOUT_MATH_BASE_SEED`.
 pub fn held_out_math_puzzles(count: usize) -> Vec<ProceduralPuzzle> {
     math_puzzles_for_split(EvalSplit::Validation, count)
@@ -139,6 +174,8 @@ pub struct EvalScorecard {
     pub pair_total: usize,
     pub code_passed: usize,
     pub code_total: usize,
+    pub anvil_passed: usize,
+    pub anvil_total: usize,
     pub truncated_thoughts: usize,
     pub canary_kl: f32,
     pub avg_decode_tok_per_sec: f64,
@@ -162,11 +199,20 @@ impl EvalScorecard {
         }
     }
 
+    pub fn anvil_pass_rate(&self) -> f64 {
+        if self.anvil_total == 0 {
+            0.0
+        } else {
+            self.anvil_passed as f64 / self.anvil_total as f64
+        }
+    }
+
     pub fn to_json(&self) -> String {
         let math_ci = wilson_ci_95(self.math_passed, self.math_total);
         let code_ci = wilson_ci_95(self.code_passed, self.code_total);
+        let anvil_ci = wilson_ci_95(self.anvil_passed, self.anvil_total);
         format!(
-            "{{\"model\":\"{}\",\"quant\":\"{}\",\"think\":{},\"active_experts\":{},\"math_passed\":{},\"math_total\":{},\"math_pass_rate\":{:.4},\"math_ci_95\":[{:.4},{:.4}],\"pair_passed\":{},\"pair_total\":{},\"code_passed\":{},\"code_total\":{},\"code_pass_rate\":{:.4},\"code_ci_95\":[{:.4},{:.4}],\"truncated_thoughts\":{},\"canary_kl\":{:.6},\"avg_decode_tok_per_sec\":{:.2},\"pure_no_pld_tok_per_sec\":{:.2}}}",
+            "{{\"model\":\"{}\",\"quant\":\"{}\",\"think\":{},\"active_experts\":{},\"math_passed\":{},\"math_total\":{},\"math_pass_rate\":{:.4},\"math_ci_95\":[{:.4},{:.4}],\"pair_passed\":{},\"pair_total\":{},\"code_passed\":{},\"code_total\":{},\"code_pass_rate\":{:.4},\"code_ci_95\":[{:.4},{:.4}],\"anvil_passed\":{},\"anvil_total\":{},\"anvil_pass_rate\":{:.4},\"anvil_ci_95\":[{:.4},{:.4}],\"truncated_thoughts\":{},\"canary_kl\":{:.6},\"avg_decode_tok_per_sec\":{:.2},\"pure_no_pld_tok_per_sec\":{:.2}}}",
             escape_json_str(&self.model_id),
             escape_json_str(&self.quant),
             self.think_mode,
@@ -183,6 +229,11 @@ impl EvalScorecard {
             self.code_pass_rate(),
             code_ci.0,
             code_ci.1,
+            self.anvil_passed,
+            self.anvil_total,
+            self.anvil_pass_rate(),
+            anvil_ci.0,
+            anvil_ci.1,
             self.truncated_thoughts,
             self.canary_kl,
             self.avg_decode_tok_per_sec,

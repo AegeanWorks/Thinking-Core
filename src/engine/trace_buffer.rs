@@ -57,6 +57,48 @@ impl TraceBuffer {
         self.traces.push(trace);
         true
     }
+
+    /// Merges another `TraceBuffer` into `self` with deduplication and pair upgrades.
+    /// Returns the number of newly inserted traces.
+    pub fn merge(&mut self, other: TraceBuffer) -> usize {
+        let mut added = 0usize;
+        for trace in other.traces {
+            if self.push(trace) {
+                added += 1;
+            }
+        }
+        added
+    }
+
+    /// Caps the replay buffer to `max_len` traces, keeping the most recent paired CPO traces
+    /// first and filling remaining capacity with the most recent unpaired SFT traces.
+    pub fn trim_keep_recent(&mut self, max_len: usize) {
+        if max_len == 0 {
+            self.traces.clear();
+            return;
+        }
+        if self.traces.len() <= max_len {
+            return;
+        }
+        let mut paired: Vec<VerifiedTrace> = Vec::new();
+        let mut unpaired: Vec<VerifiedTrace> = Vec::new();
+        for t in self.traces.drain(..) {
+            if t.losing_reply.is_some() {
+                paired.push(t);
+            } else {
+                unpaired.push(t);
+            }
+        }
+        if paired.len() >= max_len {
+            let start = paired.len() - max_len;
+            self.traces = paired.split_off(start);
+        } else {
+            let rem = max_len - paired.len();
+            let u_start = unpaired.len().saturating_sub(rem);
+            self.traces = unpaired.split_off(u_start);
+            self.traces.extend(paired);
+        }
+    }
 }
 
 fn escape_field(s: &str) -> String {

@@ -61,6 +61,8 @@ fn held_out_suites_are_disjoint_and_scorecard_formats_valid_json() {
         pair_total: 2,
         code_passed: 5,
         code_total: 8,
+        anvil_passed: 10,
+        anvil_total: 20,
         truncated_thoughts: 0,
         canary_kl: 0.0,
         avg_decode_tok_per_sec: 72.5,
@@ -69,7 +71,18 @@ fn held_out_suites_are_disjoint_and_scorecard_formats_valid_json() {
     let json = card.to_json();
     assert!(json.contains("\"math_pass_rate\":0.7500"));
     assert!(json.contains("\"code_pass_rate\":0.6250"));
+    assert!(json.contains("\"anvil_passed\":10"));
+    assert!(json.contains("\"anvil_total\":20"));
+    assert!(json.contains("\"anvil_pass_rate\":0.5000"));
+    assert!(json.contains("\"anvil_ci_95\":["));
     assert!(json.contains("\"pure_no_pld_tok_per_sec\":91.20"));
+    let mut zero_card = card;
+    zero_card.anvil_passed = 0;
+    zero_card.anvil_total = 0;
+    let zero_json = zero_card.to_json();
+    assert!(zero_json.contains("\"anvil_pass_rate\":0.0000"));
+    assert!(zero_json.contains("\"anvil_ci_95\":[0.0000,0.0000]"));
+    assert!(!zero_json.contains("NaN"));
 }
 
 #[test]
@@ -255,15 +268,37 @@ fn audit_regressions_mcnemar_benchmark_and_rust_extraction() {
     assert_eq!(rep_nan.verdict, McNemarVerdict::Inconclusive);
     assert!(!rep_nan.to_json().contains("NaN"));
 
-    // 6. Bundled Anvil validation & locked_test suites parse cleanly and are 100% disjoint.
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("benchmarks");
-    let val_txt = std::fs::read_to_string(root.join("anvil_val.jsonl")).unwrap();
-    let test_txt = std::fs::read_to_string(root.join("anvil_locked_test.jsonl")).unwrap();
-    let anvil_val = parse_external_suite_jsonl(&val_txt).unwrap();
-    let anvil_test = parse_external_suite_jsonl(&test_txt).unwrap();
+    // 6. Embedded Anvil validation & locked_test splits parse cleanly, are 100% disjoint, and Train is empty.
+    use thinking_core::eval::benchmark::{anvil_tasks_for_split, math_puzzles_for_train_offset};
+    assert!(anvil_tasks_for_split(EvalSplit::Train).is_empty());
+    let anvil_val = anvil_tasks_for_split(EvalSplit::Validation);
+    let anvil_test = anvil_tasks_for_split(EvalSplit::LockedTest);
     assert_eq!(anvil_val.len(), 68);
     assert_eq!(anvil_test.len(), 67);
+    assert_eq!(anvil_tasks_for_split(EvalSplit::AllHeldOut).len(), 135);
     let v_ids: HashSet<_> = anvil_val.iter().map(|t| t.id.as_str()).collect();
     let t_ids: HashSet<_> = anvil_test.iter().map(|t| t.id.as_str()).collect();
     assert!(v_ids.is_disjoint(&t_ids), "Anvil val and locked_test suites must be disjoint");
+
+    // 7. Rotating Train math seeds stay strictly disjoint from Validation/LockedTest across 50 cycles.
+    let val_math_ids: HashSet<_> = math_puzzles_for_split(EvalSplit::Validation, 200)
+        .into_iter()
+        .map(|p| p.task.id)
+        .collect();
+    let test_math_ids: HashSet<_> = math_puzzles_for_split(EvalSplit::LockedTest, 200)
+        .into_iter()
+        .map(|p| p.task.id)
+        .collect();
+    for cycle in 0..50usize {
+        let batch = math_puzzles_for_train_offset(cycle * 250, 20);
+        assert_eq!(batch.len(), 20);
+        for p in batch {
+            assert!(!val_math_ids.contains(&p.task.id));
+            assert!(!test_math_ids.contains(&p.task.id));
+            let seed_num: usize = p.task.id.rsplit('-').next().unwrap().parse().unwrap();
+            assert!((7_000..17_000).contains(&seed_num), "Train math seed out of range: {seed_num}");
+        }
+    }
+    let max_off_batch = math_puzzles_for_train_offset(usize::MAX, 5);
+    assert_eq!(max_off_batch.len(), 5);
 }

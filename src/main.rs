@@ -1431,6 +1431,7 @@ fn main() -> ExitCode {
             let mut math_count: usize = 6;
             let mut pair_count: usize = 3;
             let mut code_count: usize = 8;
+            let mut anvil_count: usize = 68;
             let mut max_tokens: usize = 256;
             let mut i = 1;
             while i < args.len() {
@@ -1546,6 +1547,14 @@ fn main() -> ExitCode {
                         code_count = n.min(25);
                         i += 1;
                     }
+                    "--anvil" => {
+                        let Some(n) = args.get(i + 1).and_then(|s| s.parse::<usize>().ok()) else {
+                            eprintln!("Error: '--anvil' requires an integer.\nWhy: invalid Anvil task count.\nFix: pass e.g. '--anvil 68'.");
+                            return ExitCode::from(2);
+                        };
+                        anvil_count = n.min(135);
+                        i += 1;
+                    }
                     "--max-tokens" => {
                         let Some(n) = args.get(i + 1).and_then(|s| s.parse::<usize>().ok()) else {
                             eprintln!("Error: '--max-tokens' requires an integer.\nWhy: invalid token limit.\nFix: pass e.g. '--max-tokens 256'.");
@@ -1555,7 +1564,7 @@ fn main() -> ExitCode {
                         i += 1;
                     }
                     other if other.starts_with("--") => {
-                        eprintln!("Error: unknown flag '{other}' for 'eval'.\nWhy: unrecognized option.\nFix: valid flags are --quant, --experts, --think, --math, --pairs, --code, --max-tokens, --save-outcomes, --compare, --compare-files, --alpha, --json.");
+                        eprintln!("Error: unknown flag '{other}' for 'eval'.\nWhy: unrecognized option.\nFix: valid flags are --quant, --experts, --split, --suite, --think, --math, --pairs, --code, --anvil, --max-tokens, --save-outcomes, --compare, --compare-files, --alpha, --comparisons, --json.");
                         return ExitCode::from(2);
                     }
                     other => dir_arg = Some(other.to_string()),
@@ -1618,6 +1627,8 @@ fn main() -> ExitCode {
                     math_count,
                     pair_count,
                     code_count,
+                    anvil_count,
+                    max_anvil_prompt_chars: None,
                     max_tokens,
                 };
                 match run_gpu_eval(Path::new(&dir_str), &opts) {
@@ -1651,12 +1662,23 @@ fn main() -> ExitCode {
                                 println!("{}", card.to_json());
                             }
                         } else {
+                            let anvil_part = if card.anvil_total > 0 {
+                                format!(
+                                    ", anvil={}/{} ({:.1}%)",
+                                    card.anvil_passed,
+                                    card.anvil_total,
+                                    card.anvil_pass_rate() * 100.0
+                                )
+                            } else {
+                                String::new()
+                            };
                             println!(
-                                "Eval {} ({}, think={}, experts={}): math={}/{} ({:.1}%), pairs={}/{}, rust_code={}/{} ({:.1}%), truncated={}, canary_kl={:.5}, pure_no_pld={:.2} tok/s, avg_decode={:.2} tok/s",
+                                "Eval {} ({}, think={}, experts={}): math={}/{} ({:.1}%), pairs={}/{}, rust_code={}/{} ({:.1}%){}, truncated={}, canary_kl={:.5}, pure_no_pld={:.2} tok/s, avg_decode={:.2} tok/s",
                                 card.model_id, card.quant, card.think_mode, card.active_experts,
                                 card.math_passed, card.math_total, card.math_pass_rate() * 100.0,
                                 card.pair_passed, card.pair_total,
                                 card.code_passed, card.code_total, card.code_pass_rate() * 100.0,
+                                anvil_part,
                                 card.truncated_thoughts, card.canary_kl,
                                 card.pure_no_pld_tok_per_sec, card.avg_decode_tok_per_sec
                             );
@@ -1682,7 +1704,7 @@ fn main() -> ExitCode {
             }
             #[cfg(not(feature = "rocm"))]
             {
-                let _ = (dir_str, quant_str, experts_path, suite_path, split, save_outcomes, compare_path, alpha, comparisons, think, math_count, pair_count, code_count, max_tokens);
+                let _ = (dir_str, quant_str, experts_path, suite_path, split, save_outcomes, compare_path, alpha, comparisons, think, math_count, pair_count, code_count, anvil_count, max_tokens);
                 eprintln!("Error: 'eval' requires a ROCm-enabled build.\nWhy: live 3B held-out evaluation runs on GPU (use '--compare-files <base.tsv> <cand.tsv>' for offline McNemar tests).\nFix: build and run in WSL2 Ubuntu 24.04 with 'cargo build --release --features rocm'.");
                 ExitCode::from(2)
             }
@@ -1692,9 +1714,11 @@ fn main() -> ExitCode {
             let mut quant_str = "q4".to_string();
             let mut experts_path: Option<PathBuf> = None;
             let mut baseline_path: Option<PathBuf> = None;
+            let mut suite_path: Option<PathBuf> = None;
             let mut load_traces_path: Option<PathBuf> = None;
             let mut save_traces_path: Option<PathBuf> = None;
             let mut save_cand_path: Option<PathBuf> = None;
+            let mut cycles = 1usize;
             let mut train_math = 8usize;
             let mut train_code = 4usize;
             let mut samples = 2usize;
@@ -1707,6 +1731,7 @@ fn main() -> ExitCode {
             let mut eval_math = 30usize;
             let mut eval_pairs = 10usize;
             let mut eval_code = 15usize;
+            let mut eval_anvil = 68usize;
             let mut max_tokens = 256usize;
             let mut alpha = 0.05f64;
             let mut comparisons = 1usize;
@@ -1747,7 +1772,7 @@ fn main() -> ExitCode {
                         }
                         i += 2;
                     }
-                    "--experts" | "--baseline" | "--load-traces" | "--save-traces"
+                    "--experts" | "--baseline" | "--suite" | "--load-traces" | "--save-traces"
                     | "--save-candidate" => {
                         let Some(v) = args.get(i + 1) else {
                             eprintln!("Error: missing path for '{flag}'.\nWhy: '{flag}' requires a file path argument.\nFix: pass '{flag} <path>'.");
@@ -1757,6 +1782,7 @@ fn main() -> ExitCode {
                         match flag {
                             "--experts" => experts_path = Some(p),
                             "--baseline" => baseline_path = Some(p),
+                            "--suite" => suite_path = Some(p),
                             "--load-traces" => load_traces_path = Some(p),
                             "--save-traces" => save_traces_path = Some(p),
                             "--save-candidate" => save_cand_path = Some(p),
@@ -1764,12 +1790,12 @@ fn main() -> ExitCode {
                         }
                         i += 2;
                     }
-                    "--train-math" | "--train-code" | "--samples" | "--steps" | "--train-layers"
-                    | "--eval-math" | "--eval-pairs" | "--eval-code" | "--max-tokens"
-                    | "--comparisons" => {
+                    "--cycles" | "--train-math" | "--train-code" | "--samples" | "--steps"
+                    | "--train-layers" | "--eval-math" | "--eval-pairs" | "--eval-code"
+                    | "--eval-anvil" | "--max-tokens" | "--comparisons" => {
                         let min = match flag {
-                            "--samples" | "--steps" | "--train-layers" | "--max-tokens"
-                            | "--comparisons" => 1,
+                            "--cycles" | "--samples" | "--steps" | "--train-layers"
+                            | "--max-tokens" | "--comparisons" => 1,
                             _ => 0,
                         };
                         let val = match parse_usize(flag, args.get(i + 1), min) {
@@ -1780,6 +1806,7 @@ fn main() -> ExitCode {
                             }
                         };
                         match flag {
+                            "--cycles" => cycles = val,
                             "--train-math" => train_math = val,
                             "--train-code" => train_code = val,
                             "--samples" => samples = val,
@@ -1788,6 +1815,7 @@ fn main() -> ExitCode {
                             "--eval-math" => eval_math = val,
                             "--eval-pairs" => eval_pairs = val,
                             "--eval-code" => eval_code = val,
+                            "--eval-anvil" => eval_anvil = val.min(135),
                             "--max-tokens" => max_tokens = val,
                             "--comparisons" => comparisons = val,
                             _ => {}
@@ -1852,7 +1880,7 @@ fn main() -> ExitCode {
             {
                 use thinking_core::backend_rocm::RocmBackend;
                 use thinking_core::shell::gpu_lora_train::{
-                    run_self_improve_cycle, LoraTrainOptions, SelfImproveCycleOptions,
+                    run_continuous_self_improve, LoraTrainOptions, SelfImproveCycleOptions,
                 };
                 use thinking_core::shell::gpu_train::restore_experts;
                 use thinking_core::shell::model_loader::{load_gpu_resident, GpuQuantMode};
@@ -1891,16 +1919,20 @@ fn main() -> ExitCode {
                         eval_math,
                         eval_pairs,
                         eval_code,
+                        eval_anvil,
+                        suite_path,
                         eval_max_tokens: max_tokens,
                         alpha,
                         num_comparisons: comparisons,
                         kl_budget,
+                        ..SelfImproveCycleOptions::default()
                     };
-                    run_self_improve_cycle(
+                    run_continuous_self_improve(
                         &mut model,
                         &gpu,
                         &tok,
                         &opts,
+                        cycles,
                         baseline_path.as_deref(),
                         load_traces_path.as_deref(),
                         save_traces_path.as_deref(),
@@ -1909,7 +1941,8 @@ fn main() -> ExitCode {
                     )
                 })();
                 match run {
-                    Ok(rep) => {
+                    Ok(cont) => {
+                        let rep = &cont.last_cycle;
                         let (init_nll, fin_nll, ans_toks, layers_used, paired, init_m, fin_m) = rep
                             .train_report
                             .as_ref()
@@ -1930,7 +1963,11 @@ fn main() -> ExitCode {
                                 .as_ref()
                                 .map_or_else(|| "null".to_string(), |m| m.to_json());
                             println!(
-                                "{{\"promoted\":{},\"traces_collected\":{},\"paired_traces\":{},\"train_layers\":{},\"answer_tokens\":{},\"initial_nll\":{:.6},\"final_nll\":{:.6},\"initial_margin\":{:.6},\"final_margin\":{:.6},\"canary_kl\":{:.6},\"mcnemar\":{},\"reason\":\"{}\"}}",
+                                "{{\"cycles_run\":{},\"promotions\":{},\"final_lr\":{:.6},\"replay_traces\":{},\"promoted\":{},\"traces_collected\":{},\"paired_traces\":{},\"train_layers\":{},\"answer_tokens\":{},\"initial_nll\":{:.6},\"final_nll\":{:.6},\"initial_margin\":{:.6},\"final_margin\":{:.6},\"canary_kl\":{:.6},\"mcnemar\":{},\"reason\":\"{}\"}}",
+                                cont.cycles_run,
+                                cont.promotions,
+                                cont.final_lr,
+                                cont.replay_traces,
                                 rep.promoted,
                                 rep.traces_collected,
                                 paired,
@@ -1946,8 +1983,8 @@ fn main() -> ExitCode {
                             );
                         } else {
                             println!(
-                                "SelfImprove promoted={} traces={} (pairs={}) layers={} answer_tokens={} nll={:.4}->{:.4} margin={:.4}->{:.4} canary_kl={:.6} reason={}",
-                                rep.promoted, rep.traces_collected, paired, layers_used, ans_toks, init_nll, fin_nll, init_m, fin_m, rep.canary_kl, rep.reason
+                                "SelfImprove cycles={} promotions={} replay={} final_lr={:.5} last_promoted={} layers={} nll={:.4}->{:.4} margin={:.4}->{:.4} canary_kl={:.6} reason={}",
+                                cont.cycles_run, cont.promotions, cont.replay_traces, cont.final_lr, rep.promoted, layers_used, init_nll, fin_nll, init_m, fin_m, rep.canary_kl, rep.reason
                             );
                         }
                         ExitCode::SUCCESS
@@ -1961,10 +1998,11 @@ fn main() -> ExitCode {
             #[cfg(not(feature = "rocm"))]
             {
                 let _ = (
-                    dir_str, quant_str, experts_path, baseline_path, load_traces_path,
-                    save_traces_path, save_cand_path, train_math, train_code, samples, steps,
-                    train_layers, lr, cpo_beta, cpo_gamma, sft_weight, eval_math, eval_pairs,
-                    eval_code, max_tokens, alpha, comparisons, kl_budget, think,
+                    dir_str, quant_str, experts_path, baseline_path, suite_path, load_traces_path,
+                    save_traces_path, save_cand_path, cycles, train_math, train_code, samples,
+                    steps, train_layers, lr, cpo_beta, cpo_gamma, sft_weight, eval_math,
+                    eval_pairs, eval_code, eval_anvil, max_tokens, alpha, comparisons, kl_budget,
+                    think,
                 );
                 eprintln!("Error: 'self-improve' requires a ROCm-enabled build.\nWhy: self-play trace collection and GPU LoRA training run on AMD ROCm.\nFix: build and run in WSL2 Ubuntu 24.04 with 'cargo build --release --features rocm'.");
                 ExitCode::from(2)

@@ -193,12 +193,15 @@ pub mod rocm_eval {
     use std::path::Path;
     use std::time::Instant;
 
-    use crate::backend_rocm::{GpuDecodeGraph, GpuLayerKvCache, GpuResidentModel, GpuWorkspace, RocmBackend};
+    use crate::backend_rocm::{
+        DeviceBuf, GpuBatchedLayerKvCache, GpuDecodeGraph, GpuLayerKvCache, GpuResidentModel,
+        GpuWorkspace, RocmBackend,
+    };
     use crate::engine::self_improve::kl_divergence_logits;
     use crate::eval::benchmark::{
-        math_puzzles_for_split, parse_external_suite_jsonl, perturbation_pairs_for_split,
-        strip_think_block, verify_math_response, EvalScorecard, EvalSplit, ExternalTaskKind,
-        CANARY_PROMPTS,
+        anvil_tasks_for_split, math_puzzles_for_split, parse_external_suite_jsonl,
+        perturbation_pairs_for_split, strip_think_block, verify_math_response, EvalScorecard,
+        EvalSplit, ExternalTaskKind, CANARY_PROMPTS,
     };
     use crate::model::tokenizer::{format_smollm3_chat, BpeTokenizer};
     use crate::shell::gpu_train::restore_experts;
@@ -217,6 +220,8 @@ pub mod rocm_eval {
         pub math_count: usize,
         pub pair_count: usize,
         pub code_count: usize,
+        pub anvil_count: usize,
+        pub max_anvil_prompt_chars: Option<usize>,
         pub max_tokens: usize,
     }
 
@@ -356,6 +361,118 @@ pub mod rocm_eval {
             let text = self.tok.decode(&spec.tokens, true);
             Ok((text, spec.tokens.len(), secs))
         }
+
+        /// Batched greedy decode for up to `B = 8` independent prompts sharing ONE Q4 weight pass
+        /// per decode step (~4x-6x faster aggregate throughput on memory-bandwidth-bound Q4 models).
+        /// Falls back automatically to `self.generate` for any prompt exceeding `batched_caches[0].max_seq`.
+        fn generate_batch(
+            &mut self,
+            prompts: &[String],
+            max_tokens: usize,
+            batched_caches: &[GpuBatchedLayerKvCache],
+            d_batch_pos: &DeviceBuf,
+        ) -> Result<Vec<(String, usize, f64)>, String> {
+            let mut results = vec![(String::new(), 0usize, 0.0f64); prompts.len()];
+            if prompts.is_empty() || max_tokens == 0 {
+                return Ok(results);
+            }
+            let b_cap = batched_caches.first().map_or(0, |c| c.batch_size);
+            let b_max_seq = batched_caches.first().map_or(0, |c| c.max_seq);
+
+            // Split into short prompts (batched B=8) and ultra-long prompts (fallback sequential).
+            let mut short_indices: Vec<(usize, Vec<u32>)> = Vec::new();
+            for (idx, p) in prompts.iter().enumerate() {
+                let ids = self.tok.encode(p);
+                if b_cap >= 2 && !ids.is_empty() && ids.len() + max_tokens + 2 <= b_max_seq {
+                    short_indices.push((idx, ids));
+                } else {
+                    results[idx] = self.generate(p, max_tokens)?;
+                }
+            }
+
+            for chunk in short_indices.chunks(b_cap.max(1)) {
+                if chunk.len() == 1 {
+                    let (idx, _) = &chunk[0];
+                    results[*idx] = self.generate(&prompts[*idx], max_tokens)?;
+                    continue;
+                }
+                let b = chunk.len();
+                let mut cur_toks = vec![0u32; b];
+                let mut positions = vec![0i32; b];
+                let mut active = vec![true; b];
+                let mut generated: Vec<Vec<u32>> =
+                    (0..b).map(|_| Vec::with_capacity(max_tokens)).collect();
+
+                // 1. Prefill each prompt in the batch and copy its KV cache into batch slot `s`.
+                for (s, (_, prompt_ids)) in chunk.iter().enumerate() {
+                    let mut prefill_pos = 0usize;
+                    let mut first_id = 0u32;
+                    for pchunk in prompt_ids.chunks(512) {
+                        first_id = self.model.forward_step_gpu_argmax(
+                            self.gpu,
+                            pchunk,
+                            prefill_pos,
+                            self.caches,
+                            self.ws,
+                        )?;
+                        prefill_pos += pchunk.len();
+                    }
+                    for (bc, sc) in batched_caches.iter().zip(self.caches.iter()) {
+                        bc.copy_slot_from(s, sc, prompt_ids.len())?;
+                    }
+                    cur_toks[s] = first_id;
+                    positions[s] = prompt_ids.len() as i32;
+                }
+
+                // 2. Batched decode loop: ONE Q4 weight pass per step for all `b` prompts!
+                let t0 = Instant::now();
+                let mut decode_steps = 0usize;
+                for step in 0..max_tokens {
+                    let mut any_active = false;
+                    for s in 0..b {
+                        if !active[s] {
+                            continue;
+                        }
+                        if cur_toks[s] == self.eos {
+                            active[s] = false;
+                            positions[s] = -1;
+                        } else {
+                            generated[s].push(cur_toks[s]);
+                            any_active = true;
+                        }
+                    }
+                    if !any_active || step + 1 >= max_tokens {
+                        break;
+                    }
+                    let next_ids = self.model.forward_batched_decode_argmax_gpu(
+                        self.gpu,
+                        &cur_toks,
+                        &positions,
+                        batched_caches,
+                        d_batch_pos,
+                        self.ws,
+                    )?;
+                    decode_steps += 1;
+                    for s in 0..b {
+                        if active[s] {
+                            cur_toks[s] = next_ids[s];
+                            positions[s] += 1;
+                        }
+                    }
+                }
+                let per_item_secs = if decode_steps > 0 {
+                    t0.elapsed().as_secs_f64().max(1e-6) / (b as f64)
+                } else {
+                    0.0
+                };
+                for (s, (orig_idx, _)) in chunk.iter().enumerate() {
+                    let text = self.tok.decode(&generated[s], true);
+                    let counted_toks = if decode_steps > 0 { generated[s].len() } else { 0 };
+                    results[*orig_idx] = (text, counted_toks, per_item_secs);
+                }
+            }
+            Ok(results)
+        }
     }
 
     /// Complete output of one live GPU evaluation run.
@@ -388,15 +505,29 @@ pub mod rocm_eval {
         opts: &EvalOptions,
     ) -> Result<EvalRunOutput, String> {
         let active_experts = model.has_any_nonzero_experts();
+        let anvil_tasks: Vec<_> = anvil_tasks_for_split(opts.split)
+            .into_iter()
+            .filter(|t| {
+                opts.max_anvil_prompt_chars
+                    .is_none_or(|cap| t.prompt.chars().count() <= cap)
+            })
+            .take(opts.anvil_count)
+            .collect();
+        let anvil_ids: std::collections::HashSet<&str> =
+            anvil_tasks.iter().map(|t| t.id.as_str()).collect();
         let external_tasks = if let Some(sp) = opts.suite_path.as_deref() {
             let text = std::fs::read_to_string(sp)
                 .map_err(|e| format!("Failed reading external suite '{}': {e}", sp.display()))?;
             parse_external_suite_jsonl(&text)?
+                .into_iter()
+                .filter(|t| !anvil_ids.contains(t.id.as_str()))
+                .collect()
         } else {
             Vec::new()
         };
-        let max_ext_prompt = external_tasks
+        let max_ext_prompt = anvil_tasks
             .iter()
+            .chain(external_tasks.iter())
             .map(|t| tok.encode(&format_smollm3_chat(None, &t.prompt, opts.think)).len())
             .max()
             .unwrap_or(0);
@@ -404,6 +535,23 @@ pub mod rocm_eval {
             .max(opts.max_tokens + 512)
             .max(1024);
         let mut caches = model.new_gpu_kv_caches(max_seq)?;
+        let max_batch = [
+            opts.math_count,
+            opts.pair_count.saturating_mul(2),
+            opts.code_count,
+            anvil_tasks.len(),
+        ]
+        .into_iter()
+        .max()
+        .unwrap_or(0)
+        .min(8);
+        let batched_max_seq = (opts.max_tokens + 768).min(1536);
+        let batched_caches = if max_batch >= 2 && opts.max_tokens + 2 < batched_max_seq {
+            model.new_gpu_batched_kv_caches(max_batch, batched_max_seq)?
+        } else {
+            Vec::new()
+        };
+        let d_batch_pos = DeviceBuf::alloc_bytes(max_batch.max(1) * std::mem::size_of::<i32>())?;
         let mut ws = GpuWorkspace::allocate(&model.config, 512)?;
         let mut graph: Option<GpuDecodeGraph> = None;
         let eos = tok
@@ -426,6 +574,8 @@ pub mod rocm_eval {
         let mut pair_passed = 0usize;
         let mut code_passed = 0usize;
         let mut code_total = rust_tasks.len();
+        let mut anvil_passed = 0usize;
+        let anvil_total = anvil_tasks.len();
 
         let pure_no_pld_tok_per_sec = {
             let mut ctx = EvalGpuCtx {
@@ -448,10 +598,13 @@ pub mod rocm_eval {
             let (_, probe_toks, probe_secs) = ctx.generate_no_pld(&probe_prompt, 128)?;
             let pure_tps = probe_toks as f64 / probe_secs;
 
-            // 2. Held-out procedural math puzzles.
-            for p in &puzzles {
-                let prompt = format_smollm3_chat(None, &p.task.prompt, opts.think);
-                let (resp, n, s) = ctx.generate(&prompt, opts.max_tokens)?;
+            // 2. Held-out procedural math puzzles (batched B=8 decode).
+            let math_prompts: Vec<String> = puzzles
+                .iter()
+                .map(|p| format_smollm3_chat(None, &p.task.prompt, opts.think))
+                .collect();
+            let math_res = ctx.generate_batch(&math_prompts, opts.max_tokens, &batched_caches, &d_batch_pos)?;
+            for (p, (resp, n, s)) in puzzles.iter().zip(math_res) {
                 total_toks += n;
                 total_secs += s;
                 if strip_think_block(&resp).is_none() {
@@ -470,22 +623,26 @@ pub mod rocm_eval {
                 }
             }
 
-            // 3. Held-out counterfactual boundary pairs (< vs <=).
+            // 3. Held-out counterfactual boundary pairs (< vs <=, batched B=8 decode).
+            let mut pair_prompts = Vec::with_capacity(pairs.len() * 2);
             for (a, b) in &pairs {
-                let pa = format_smollm3_chat(None, &a.task.prompt, opts.think);
-                let (ra, na, sa) = ctx.generate(&pa, opts.max_tokens)?;
-                let pb = format_smollm3_chat(None, &b.task.prompt, opts.think);
-                let (rb, nb, sb) = ctx.generate(&pb, opts.max_tokens)?;
+                pair_prompts.push(format_smollm3_chat(None, &a.task.prompt, opts.think));
+                pair_prompts.push(format_smollm3_chat(None, &b.task.prompt, opts.think));
+            }
+            let pair_res = ctx.generate_batch(&pair_prompts, opts.max_tokens, &batched_caches, &d_batch_pos)?;
+            for ((a, b), pair_chunk) in pairs.iter().zip(pair_res.as_chunks::<2>().0) {
+                let (ref ra, na, sa) = pair_chunk[0];
+                let (ref rb, nb, sb) = pair_chunk[1];
                 total_toks += na + nb;
                 total_secs += sa + sb;
-                if strip_think_block(&ra).is_none() {
+                if strip_think_block(ra).is_none() {
                     truncated_thoughts += 1;
                 }
-                if strip_think_block(&rb).is_none() {
+                if strip_think_block(rb).is_none() {
                     truncated_thoughts += 1;
                 }
-                let va = verify_math_response(&ra, a.exact_answer);
-                let vb = verify_math_response(&rb, b.exact_answer);
+                let va = verify_math_response(ra, a.exact_answer);
+                let vb = verify_math_response(rb, b.exact_answer);
                 let pair_id = format!("pair:{}+{}", a.task.id, b.task.id);
                 let both_ok = va.passed && vb.passed;
                 outcomes.push((pair_id, both_ok));
@@ -500,12 +657,14 @@ pub mod rocm_eval {
                 }
             }
 
-            // 4. Held-out Rust coding tasks: overlap `rustc` compilation on background threads
-            // while the GPU immediately decodes the next task (zero GPU idle time).
+            // 4. Held-out Rust coding tasks: batched B=8 GPU decode + parallel `rustc` verification.
+            let rust_prompts: Vec<String> = rust_tasks
+                .iter()
+                .map(|t| format_smollm3_chat(None, t.prompt, opts.think))
+                .collect();
+            let rust_res = ctx.generate_batch(&rust_prompts, opts.max_tokens, &batched_caches, &d_batch_pos)?;
             let mut rust_jobs = Vec::with_capacity(rust_tasks.len());
-            for task in &rust_tasks {
-                let prompt = format_smollm3_chat(None, task.prompt, opts.think);
-                let (resp, n, s) = ctx.generate(&prompt, opts.max_tokens)?;
+            for (task, (resp, n, s)) in rust_tasks.iter().zip(rust_res) {
                 total_toks += n;
                 total_secs += s;
                 if strip_think_block(&resp).is_none() {
@@ -534,7 +693,54 @@ pub mod rocm_eval {
                 }
             }
 
-            // 4b. External JSONL benchmark suite tasks (--suite <path.jsonl>).
+            // 4b. Built-in Anvil tasks (batched B=8 for short prompts, chunked sequential for 16K).
+            let anvil_max_tok = if opts.think {
+                opts.max_tokens
+            } else {
+                opts.max_tokens.min(64)
+            };
+            let anvil_prompts: Vec<String> = anvil_tasks
+                .iter()
+                .map(|t| format_smollm3_chat(None, &t.prompt, opts.think))
+                .collect();
+            let anvil_res = ctx.generate_batch(&anvil_prompts, anvil_max_tok, &batched_caches, &d_batch_pos)?;
+            for (task, (resp, n, s)) in anvil_tasks.iter().zip(anvil_res) {
+                total_toks += n;
+                total_secs += s;
+                if strip_think_block(&resp).is_none() {
+                    truncated_thoughts += 1;
+                }
+                let (ok, diag) = match task.kind {
+                    ExternalTaskKind::Math => {
+                        let exp = task.expected.trim().parse::<i64>().map_err(|e| {
+                            format!("Anvil math task '{}' bad expected '{}': {e}", task.id, task.expected)
+                        })?;
+                        let ver = verify_math_response(&resp, exp);
+                        (ver.passed, ver.diagnostics)
+                    }
+                    ExternalTaskKind::Exact => {
+                        let passed = strip_think_block(&resp)
+                            .is_some_and(|body| body.trim().eq_ignore_ascii_case(task.expected.trim()));
+                        (passed, format!("Expected '{}'", task.expected.trim()))
+                    }
+                    ExternalTaskKind::Rust => {
+                        let ver = verify_rust_code_sandboxed(&resp, task.harness.as_deref().unwrap_or(""));
+                        (ver.passed, ver.diagnostics)
+                    }
+                };
+                outcomes.push((task.id.clone(), ok));
+                if ok {
+                    anvil_passed += 1;
+                } else {
+                    failures.push(EvalFailure {
+                        task_id: task.id.clone(),
+                        category: "anvil",
+                        diagnostics: diag,
+                    });
+                }
+            }
+
+            // 4c. Optional custom external JSONL benchmark suite tasks (--suite <path.jsonl>).
             for task in &external_tasks {
                 let prompt = format_smollm3_chat(None, &task.prompt, opts.think);
                 let (resp, n, s) = ctx.generate(&prompt, opts.max_tokens)?;
@@ -645,6 +851,8 @@ pub mod rocm_eval {
                 pair_total: pairs.len(),
                 code_passed,
                 code_total,
+                anvil_passed,
+                anvil_total,
                 truncated_thoughts,
                 canary_kl,
                 avg_decode_tok_per_sec,

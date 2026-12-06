@@ -957,3 +957,240 @@ int tc_add_strided_f32(
 }
 
 } // extern "C"
+
+// 10. Batched (B independent sequences) fused SplitQKV + RoPE + KV-cache append.
+// Layout of k_cache/v_cache: [B, max_seq, kv_dim]. Each sequence b uses position d_batch_pos[b].
+__global__ void k_split_qkv_rope_append_kv_batched(
+    const float* __restrict__ qkv,
+    float* __restrict__ q_out,
+    float* __restrict__ k_cache,
+    float* __restrict__ v_cache,
+    int batch,
+    int max_seq,
+    int num_q_heads,
+    int num_kv_heads,
+    int head_dim,
+    const int32_t* __restrict__ d_batch_pos,
+    int use_rope,
+    float theta
+) {
+    int q_dim = num_q_heads * head_dim;
+    int kv_dim = num_kv_heads * head_dim;
+    int total_qkv = q_dim + 2 * kv_dim;
+    int half = head_dim / 2;
+
+    int q_work = batch * num_q_heads * half;
+    int k_work = batch * num_kv_heads * half;
+    int total_work = q_work + 2 * k_work;
+
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total_work) return;
+
+    if (idx < q_work) {
+        int i = idx % half;
+        int tmp = idx / half;
+        int h = tmp % num_q_heads;
+        int b = tmp / num_q_heads;
+        int pos = d_batch_pos[b];
+        if (pos < 0 || pos >= max_seq) return;
+
+        size_t src_base = static_cast<size_t>(b) * total_qkv + static_cast<size_t>(h) * head_dim;
+        size_t dst_base = static_cast<size_t>(b) * q_dim + static_cast<size_t>(h) * head_dim;
+        float x0 = qkv[src_base + i];
+        float x1 = qkv[src_base + i + half];
+        if (use_rope) {
+            float freq = 1.0f / powf(theta, static_cast<float>(2 * i) / static_cast<float>(head_dim));
+            float s, c;
+            __sincosf(static_cast<float>(pos) * freq, &s, &c);
+            q_out[dst_base + i] = x0 * c - x1 * s;
+            q_out[dst_base + i + half] = x0 * s + x1 * c;
+        } else {
+            q_out[dst_base + i] = x0;
+            q_out[dst_base + i + half] = x1;
+        }
+    } else if (idx < q_work + k_work) {
+        int k_idx = idx - q_work;
+        int i = k_idx % half;
+        int tmp = k_idx / half;
+        int h = tmp % num_kv_heads;
+        int b = tmp / num_kv_heads;
+        int pos = d_batch_pos[b];
+        if (pos < 0 || pos >= max_seq) return;
+
+        size_t src_base = static_cast<size_t>(b) * total_qkv + q_dim + static_cast<size_t>(h) * head_dim;
+        size_t slot_base = (static_cast<size_t>(b) * max_seq + static_cast<size_t>(pos)) * kv_dim;
+        size_t dst_base = slot_base + static_cast<size_t>(h) * head_dim;
+        float x0 = qkv[src_base + i];
+        float x1 = qkv[src_base + i + half];
+        if (use_rope) {
+            float freq = 1.0f / powf(theta, static_cast<float>(2 * i) / static_cast<float>(head_dim));
+            float s, c;
+            __sincosf(static_cast<float>(pos) * freq, &s, &c);
+            k_cache[dst_base + i] = x0 * c - x1 * s;
+            k_cache[dst_base + i + half] = x0 * s + x1 * c;
+        } else {
+            k_cache[dst_base + i] = x0;
+            k_cache[dst_base + i + half] = x1;
+        }
+    } else {
+        int v_idx = idx - q_work - k_work;
+        int i = v_idx % half;
+        int tmp = v_idx / half;
+        int h = tmp % num_kv_heads;
+        int b = tmp / num_kv_heads;
+        int pos = d_batch_pos[b];
+        if (pos < 0 || pos >= max_seq) return;
+
+        size_t src_base = static_cast<size_t>(b) * total_qkv + q_dim + kv_dim + static_cast<size_t>(h) * head_dim;
+        size_t slot_base = (static_cast<size_t>(b) * max_seq + static_cast<size_t>(pos)) * kv_dim;
+        size_t dst_base = slot_base + static_cast<size_t>(h) * head_dim;
+        v_cache[dst_base + i] = qkv[src_base + i];
+        v_cache[dst_base + i + half] = qkv[src_base + i + half];
+    }
+}
+
+// 11. Batched (B independent sequences) GQA Online-Softmax SDPA -> BF16 output.
+__global__ void k_gqa_sdpa_f32_to_bf16_batched(
+    const float* __restrict__ q,
+    const float* __restrict__ k_cache,
+    const float* __restrict__ v_cache,
+    uint16_t* __restrict__ out_bf16,
+    int max_seq,
+    const int32_t* __restrict__ d_batch_pos,
+    int num_q_heads,
+    int num_kv_heads,
+    int head_dim
+) {
+    __shared__ float smem[256];
+    int b = blockIdx.x;
+    int qh = blockIdx.y;
+    int tid = threadIdx.x;
+
+    int group_size = num_q_heads / (num_kv_heads > 0 ? num_kv_heads : 1);
+    if (group_size < 1) group_size = 1;
+    int kvh = qh / group_size;
+
+    int q_dim = num_q_heads * head_dim;
+    int kv_dim = num_kv_heads * head_dim;
+
+    int pos = d_batch_pos[b];
+    if (pos < 0 || pos >= max_seq) {
+        if (tid < head_dim) {
+            out_bf16[static_cast<size_t>(b) * q_dim + static_cast<size_t>(qh) * head_dim + tid] = 0;
+        }
+        return;
+    }
+
+    float q_val = (tid < head_dim)
+        ? q[static_cast<size_t>(b) * q_dim + static_cast<size_t>(qh) * head_dim + tid]
+        : 0.0f;
+    float inv_sqrt_d = rsqrtf(static_cast<float>(head_dim));
+    size_t slot_origin = static_cast<size_t>(b) * max_seq * kv_dim;
+
+    int max_j = pos + 1;
+    float running_max = -INFINITY;
+    float running_sum = 0.0f;
+    float acc = 0.0f;
+
+    for (int j = 0; j < max_j; ++j) {
+        size_t kv_base = slot_origin + static_cast<size_t>(j) * kv_dim + static_cast<size_t>(kvh) * head_dim;
+        float k_val = (tid < head_dim) ? k_cache[kv_base + tid] : 0.0f;
+        smem[tid] = q_val * k_val;
+        __syncthreads();
+
+        for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+            if (tid < stride) {
+                smem[tid] += smem[tid + stride];
+            }
+            __syncthreads();
+        }
+        float score = smem[0] * inv_sqrt_d;
+        __syncthreads();
+        float new_max = fmaxf(running_max, score);
+        float alpha = (running_max == -INFINITY) ? 0.0f : expf(running_max - new_max);
+        float p = expf(score - new_max);
+        running_sum = running_sum * alpha + p;
+
+        float v_val = (tid < head_dim) ? v_cache[kv_base + tid] : 0.0f;
+        acc = acc * alpha + p * v_val;
+        running_max = new_max;
+    }
+
+    if (tid < head_dim) {
+        float out_val = (running_sum > 0.0f) ? (acc / running_sum) : 0.0f;
+        out_bf16[static_cast<size_t>(b) * q_dim + static_cast<size_t>(qh) * head_dim + tid] =
+            f32_to_bf16_rn(out_val);
+    }
+}
+
+extern "C" {
+
+int tc_split_qkv_rope_append_kv_batched(
+    const float* qkv,
+    float* q_out,
+    float* k_cache,
+    float* v_cache,
+    int batch,
+    int max_seq,
+    int num_q_heads,
+    int num_kv_heads,
+    int head_dim,
+    const int32_t* d_batch_pos,
+    int use_rope,
+    float theta,
+    void* stream_ptr
+) {
+    if (batch <= 0 || num_q_heads <= 0 || num_kv_heads <= 0) return 0;
+    if (head_dim <= 0 || (head_dim & 1) != 0) return static_cast<int>(hipErrorInvalidValue);
+    int half = head_dim / 2;
+    int total_work = batch * (num_q_heads + 2 * num_kv_heads) * half;
+    if (total_work <= 0) return 0;
+    hipStream_t s = static_cast<hipStream_t>(stream_ptr);
+    int threads = 256;
+    int blocks = (total_work + threads - 1) / threads;
+    hipLaunchKernelGGL(
+        k_split_qkv_rope_append_kv_batched,
+        dim3(blocks),
+        dim3(threads),
+        0,
+        s,
+        qkv, q_out, k_cache, v_cache,
+        batch, max_seq, num_q_heads, num_kv_heads, head_dim,
+        d_batch_pos, use_rope, theta
+    );
+    return static_cast<int>(hipGetLastError());
+}
+
+int tc_gqa_sdpa_f32_to_bf16_batched(
+    const float* q,
+    const float* k_cache,
+    const float* v_cache,
+    uint16_t* out_bf16,
+    int batch,
+    int max_seq,
+    const int32_t* d_batch_pos,
+    int num_q_heads,
+    int num_kv_heads,
+    int head_dim,
+    void* stream_ptr
+) {
+    if (batch <= 0 || num_q_heads <= 0) return 0;
+    if (head_dim <= 0 || head_dim > 256 || num_kv_heads <= 0) {
+        return static_cast<int>(hipErrorInvalidValue);
+    }
+    hipStream_t s = static_cast<hipStream_t>(stream_ptr);
+    int threads = 1;
+    while (threads < head_dim && threads < 256) threads <<= 1;
+    hipLaunchKernelGGL(
+        k_gqa_sdpa_f32_to_bf16_batched,
+        dim3(batch, num_q_heads),
+        dim3(threads),
+        0,
+        s,
+        q, k_cache, v_cache, out_bf16,
+        max_seq, d_batch_pos, num_q_heads, num_kv_heads, head_dim
+    );
+    return static_cast<int>(hipGetLastError());
+}
+
+} // extern "C"

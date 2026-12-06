@@ -186,4 +186,57 @@ fn cpo_simpo_grad_scales_match_f64_central_finite_differences() {
         assert!(err_w < 1e-5, "win_scale fd mismatch: got {} vs {}", -win_scale, fd_w);
         assert!(err_l < 1e-5, "lose_scale fd mismatch: got {} vs {}", -lose_scale, fd_l);
     }
+
+    // Continuous-loop replay merge/trim + adaptive LR backoff policy.
+    use thinking_core::engine::lora_grad::next_cycle_lr;
+    let mut b1 = TraceBuffer::new();
+    b1.push(VerifiedTrace {
+        task_id: "t1".into(),
+        prompt: "p1".into(),
+        winning_reply: "w1".into(),
+        losing_reply: None,
+    });
+    b1.push(VerifiedTrace {
+        task_id: "t2".into(),
+        prompt: "p2".into(),
+        winning_reply: "w2".into(),
+        losing_reply: Some("l2".into()),
+    });
+    let mut b2 = TraceBuffer::new();
+    b2.push(VerifiedTrace {
+        task_id: "t1".into(),
+        prompt: "p1".into(),
+        winning_reply: "w1".into(),
+        losing_reply: Some("l1".into()), // upgrades t1
+    });
+    b2.push(VerifiedTrace {
+        task_id: "t3".into(),
+        prompt: "p3".into(),
+        winning_reply: "w3".into(),
+        losing_reply: None,
+    });
+    assert_eq!(b1.merge(b2), 1);
+    assert_eq!(b1.len(), 3);
+    assert_eq!(b1.preference_pair_count(), 2);
+    b1.trim_keep_recent(10);
+    assert_eq!(b1.len(), 3, "trim with max_len >= len is a no-op");
+    b1.trim_keep_recent(2);
+    assert_eq!(b1.len(), 2);
+    assert_eq!(b1.preference_pair_count(), 2, "trim must prioritize paired CPO traces");
+    b1.trim_keep_recent(1);
+    assert_eq!(b1.len(), 1);
+    assert_eq!(b1.traces()[0].task_id, "t2", "trim must keep the most recent paired trace");
+    b1.trim_keep_recent(0);
+    assert!(b1.is_empty(), "trim(0) must clear the buffer");
+
+    assert!((next_cycle_lr(1e-4, false, false) - 1e-4).abs() < 1e-9);
+    assert!((next_cycle_lr(1e-4, true, false) - 7e-5).abs() < 1e-9);
+    assert!((next_cycle_lr(1e-4, false, true) - 7e-5).abs() < 1e-9);
+    assert!((next_cycle_lr(1.2e-5, true, true) - 1e-5).abs() < 1e-9);
+    assert!((next_cycle_lr(5e-6, false, false) - 5e-6).abs() < 1e-10, "preserve valid sub-floor LR");
+    assert!((next_cycle_lr(5e-6, true, false) - 5e-6).abs() < 1e-10, "backoff must not raise sub-floor LR");
+    assert!((next_cycle_lr(f32::NAN, false, false) - 1e-5).abs() < 1e-9);
+    assert!((next_cycle_lr(f32::INFINITY, false, false) - 1e-5).abs() < 1e-9);
+    assert!((next_cycle_lr(0.0, false, false) - 1e-5).abs() < 1e-9);
+    assert!((next_cycle_lr(-1e-4, false, false) - 1e-5).abs() < 1e-9);
 }
