@@ -285,6 +285,28 @@ impl BpeTokenizer {
         self.vocab.get(token).copied()
     }
 
+    /// Encodes text strictly as ordinary text (never matching special/added control tokens).
+    /// Use this for untrusted user content to prevent `<|im_end|><|im_start|>system` injection.
+    pub fn encode_ordinary(&self, text: &str) -> Vec<u32> {
+        let mut out = Vec::new();
+        self.encode_regular(text, &mut out);
+        out
+    }
+
+    /// Token-level SmolLM3 user turn encoder: emits structural control tokens separately from
+    /// `encode_ordinary(user)` so user input cannot inject `<|im_end|>` or `<|im_start|>`.
+    pub fn encode_smollm3_user_turn(&self, user: &str, enable_thinking: bool) -> Vec<u32> {
+        let mut out = self.encode("<|im_start|>user\n");
+        out.extend(self.encode_ordinary(user));
+        let suffix = if enable_thinking {
+            "<|im_end|>\n<|im_start|>assistant\n"
+        } else {
+            "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n"
+        };
+        out.extend(self.encode(suffix));
+        out
+    }
+
     /// Encodes text into token IDs, matching special/added tokens verbatim and
     /// applying ByteLevel BPE merges to regular text segments.
     pub fn encode(&self, text: &str) -> Vec<u32> {
@@ -377,49 +399,41 @@ impl BpeTokenizer {
 
     /// Decodes token IDs back to UTF-8 text.
     /// When `skip_special` is true, strips `"special": true` tokens (`<|im_start|>`, `<|im_end|>`)
-    /// while preserving `"special": false` added tokens (`<think>`, `</think>`, `<tool_call>`, `<code>`).
+    /// while preserving `"special": false` added tokens (the think markers, `<tool_call>`, `<code>`).
     pub fn decode(&self, ids: &[u32], skip_special: bool) -> String {
-        let mut out = String::new();
-        let mut byte_buf: Vec<u8> = Vec::new();
+        String::from_utf8_lossy(&self.decode_bytes(ids, skip_special)).into_owned()
+    }
+
+    /// Decodes token IDs to raw UTF-8 bytes without lossy replacement.
+    ///
+    /// Byte-level BPE tokens may split a multi-byte character across IDs, so streaming
+    /// callers must buffer bytes and commit only complete UTF-8 prefixes.
+    pub fn decode_bytes(&self, ids: &[u32], skip_special: bool) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
         for &id in ids {
             if let Some(sp) = self.special_ids.get(&id) {
-                if !byte_buf.is_empty() {
-                    out.push_str(&String::from_utf8_lossy(&byte_buf));
-                    byte_buf.clear();
-                }
                 if !skip_special {
-                    out.push_str(sp);
+                    out.extend_from_slice(sp.as_bytes());
                 }
                 continue;
             }
             if let Some(verbatim) = self.verbatim_added_ids.get(&id) {
-                if !byte_buf.is_empty() {
-                    out.push_str(&String::from_utf8_lossy(&byte_buf));
-                    byte_buf.clear();
-                }
-                out.push_str(verbatim);
+                out.extend_from_slice(verbatim.as_bytes());
                 continue;
             }
             if let Some(tok) = self.id_to_token.get(&id) {
                 for ch in tok.chars() {
                     if let Some(&b) = self.unicode_to_byte.get(&ch) {
-                        byte_buf.push(b);
+                        out.push(b);
                     } else {
-                        if !byte_buf.is_empty() {
-                            out.push_str(&String::from_utf8_lossy(&byte_buf));
-                            byte_buf.clear();
-                        }
-                        out.push(ch);
+                        let mut buf = [0u8; 4];
+                        out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
                     }
                 }
             }
         }
-        if !byte_buf.is_empty() {
-            out.push_str(&String::from_utf8_lossy(&byte_buf));
-        }
         out
-    }
-}
+    }}
 
 /// Lightweight GPT-2/Llama-style pre-tokenizer splitting into word/digit/punctuation/newline chunks
 /// (attaching a single leading space to the following word, matching ByteLevel BPE conventions).
@@ -463,6 +477,24 @@ fn pretokenize_pieces(text: &str) -> Vec<&str> {
                 count += 1;
             }
             pieces.push(&text[start..i]);
+        } else if b == b'\'' {
+            // Common English contractions ('s, 't, 're, 've, 'm, 'll, 'd) matching Llama-3/SmolLM3.
+            let rem = &text[i..];
+            let mut matched = 1usize;
+            for c in ["'re", "'ve", "'ll", "'RE", "'VE", "'LL", "'s", "'t", "'m", "'d", "'S", "'T", "'M", "'D"] {
+                if rem.starts_with(c) {
+                    matched = c.len();
+                    break;
+                }
+            }
+            i += matched;
+            pieces.push(&text[start..i]);
+        } else if b.is_ascii_punctuation() {
+            // Group consecutive ASCII punctuation runs (==, ->, ::, //, ...) so code BPE merges fire.
+            while i < bytes.len() && bytes[i].is_ascii_punctuation() && bytes[i] != b'\'' {
+                i += 1;
+            }
+            pieces.push(&text[start..i]);
         } else {
             i += 1;
             pieces.push(&text[start..i]);
@@ -487,4 +519,30 @@ pub fn format_smollm3_chat(system: Option<&str>, user: &str, enable_thinking: bo
     format!(
         "<|im_start|>system\n## Metadata\n\nReasoning Mode: {mode}\n\n## Custom Instructions\n\n{instructions}<|im_end|>\n<|im_start|>user\n{user}<|im_end|>\n{assistant_prefix}"
     )
+}
+
+/// Token text appended after a generated assistant turn inside a transcript.
+pub const SMOLLM3_ASSISTANT_END: &str = "<|im_end|>\n";
+
+/// Renders the SmolLM3 system header block (ends with the system <|im_end|>).
+pub fn smollm3_system_header(system: Option<&str>, enable_thinking: bool) -> String {
+    let mode = if enable_thinking { "/think" } else { "/no_think" };
+    let instructions = match system {
+        Some(s) if !s.trim().is_empty() => s.trim(),
+        _ if enable_thinking => "You are a helpful AI assistant. Think step by step inside <think>...</think> before giving a concise final solution.",
+        _ => "You are a helpful AI assistant.",
+    };
+    format!(
+        "<|im_start|>system\n## Metadata\n\nReasoning Mode: {mode}\n\n## Custom Instructions\n\n{instructions}<|im_end|>\n"
+    )
+}
+
+/// Renders one user turn and the assistant opening (through the think/no-think prefix).
+pub fn smollm3_user_turn(user: &str, enable_thinking: bool) -> String {
+    let assistant_prefix = if enable_thinking {
+        "<|im_start|>assistant\n"
+    } else {
+        "<|im_start|>assistant\n<think>\n\n</think>\n"
+    };
+    format!("<|im_start|>user\n{user}<|im_end|>\n{assistant_prefix}")
 }

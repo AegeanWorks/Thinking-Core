@@ -172,6 +172,12 @@ impl LiveCoreSession {
         if trimmed.is_empty() {
             return Err("Empty expert slot label.".to_string());
         }
+        if trimmed.len() > 64 {
+            return Err(format!(
+                "Expert slot label too long ({} bytes, max 64).",
+                trimmed.len()
+            ));
+        }
         if self.arbiter.state() != &ArbiterState::Idle {
             return Err("Cannot grow expert slot while GPU arbiter is busy.".to_string());
         }
@@ -210,6 +216,21 @@ impl LiveCoreSession {
         );
         self.weight_version = ver;
         Ok(new_slot)
+    }
+
+    /// Records a lightweight `Tier1Kl` chain node when an external GPU `TRAIN` wave is accepted
+    /// so `ROLLBACK` can roll back `TRAIN`-only runs back to the last verified ancestor.
+    pub fn record_external_train_wave(&mut self, tag: &str) -> u64 {
+        let snap = TopHalfSnapshot::capture(&self.model, &self.optimizer);
+        let ver = self.chain.commit_node(
+            snap,
+            self.kv_epoch,
+            self.active_slot,
+            VerificationTier::Tier1Kl,
+            vec![format!("train-{tag}")],
+        );
+        self.weight_version = ver;
+        ver
     }
 
     /// Unfreezes all top-half experts after a newly spawned slot finishes warmup.

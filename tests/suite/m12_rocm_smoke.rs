@@ -237,6 +237,7 @@ fn rocm_gpu_expert_delta_kv_reset_and_hip_graph_parity() {
             q_experts: GatedExpertBank::new(d, q_dim, 4, 2, 1),
             o_experts: GatedExpertBank::new(q_dim, d, 4, 2, 1),
             mlp_experts: GatedExpertBank::new(d, d, 4, 2, 1),
+            gpu_experts: Default::default(),
         }
     };
 
@@ -305,10 +306,48 @@ fn rocm_gpu_expert_delta_kv_reset_and_hip_graph_parity() {
     assert_eq!(c_single.seq_len, 1);
 
     model.blocks[0].mlp_experts.experts[0].b.data[0] = 0.25;
+    model.blocks[0].mlp_experts.bump_revision();
     assert!(model.has_any_nonzero_experts());
+    assert!(model.can_graph_decode());
     let hits_before = model.blocks[0].mlp_experts.experts[0].meta.routing_hits;
     model.blocks[0].forward_in_place_gpu(&gpu, 2, 0, &mut c_single, &ws_eager).unwrap();
     assert!(model.blocks[0].mlp_experts.experts[0].meta.routing_hits > hits_before);
+
+    // 3. Static HIP Graph WITH active GPU-resident single-slot q_experts (pre-RoPE strided) + mlp_experts!
+    model.blocks[0].q_experts.experts[0].b.data[0] = 0.25;
+    model.blocks[0].q_experts.bump_revision();
+    let mut caches_exp_e = model.new_gpu_kv_caches(32).unwrap();
+    let mut caches_exp_g = model.new_gpu_kv_caches(32).unwrap();
+    let mut ws_exp_e = GpuWorkspace::allocate(&cfg, 4).unwrap();
+    let mut ws_exp_g = GpuWorkspace::allocate(&cfg, 4).unwrap();
+    let e0 = model.forward_step_gpu_argmax(&gpu, &[1, 5, 9], 0, &mut caches_exp_e, &mut ws_exp_e).unwrap();
+    let g0 = model.forward_step_gpu_argmax(&gpu, &[1, 5, 9], 0, &mut caches_exp_g, &mut ws_exp_g).unwrap();
+    assert_eq!(e0, g0);
+    let exp_graph = model.capture_decode_graph(&gpu, &mut caches_exp_g, &ws_exp_g).unwrap();
+    assert!(exp_graph.matches_model(&ws_exp_g, &caches_exp_g, &model));
+    let e1 = model.forward_step_gpu_argmax(&gpu, &[e0], 3, &mut caches_exp_e, &mut ws_exp_e).unwrap();
+    let g1 = model.forward_decode_graphed(g0, 3, &mut caches_exp_g, &ws_exp_g, &exp_graph).unwrap();
+    assert_eq!(e1, g1, "HIP Graph with active pre-RoPE q_experts + mlp_experts diverged from eager decode!");
+
+    // Replacing a non-zero layer KV cache (caches[1]) must also invalidate the captured graph!
+    if caches_exp_g.len() > 1 {
+        let mut caches_swap = model.new_gpu_kv_caches(32).unwrap();
+        caches_swap.swap(0, 0); // same len, different cache_gen on all layers
+        assert!(!exp_graph.matches_buffers(&ws_exp_g, &caches_swap));
+        caches_exp_g[1] = GpuLayerKvCache::allocate(32, kv_dim).unwrap();
+        assert!(
+            !exp_graph.matches_buffers(&ws_exp_g, &caches_exp_g),
+            "Replacing caches[1] must invalidate GpuDecodeGraph!"
+        );
+    }
+
+    // Mutating expert revision must immediately invalidate the captured graph (zero stale weights).
+    model.blocks[0].mlp_experts.bump_revision();
+    assert!(!exp_graph.matches_model(&ws_exp_g, &caches_exp_g, &model));
+    assert!(
+        model.forward_decode_graphed(g1, 4, &mut caches_exp_g, &ws_exp_g, &exp_graph).is_err(),
+        "Stale HIP Graph after expert revision bump must be rejected!"
+    );
 }
 
 #[test]
@@ -337,14 +376,14 @@ fn rocm_q4_gemm_and_hip_graph_parity() {
         .map(|v| bf16_to_f32(f32_to_bf16(v)))
         .collect();
 
-    for rows in [1usize, 5usize] {
+    for rows in [1usize, 4usize, 5usize, 8usize] {
         let x_f32: Vec<f32> = (0..(rows * in_f))
             .map(|i| bf16_to_f32(f32_to_bf16(((i as f32) * 0.17).cos())))
             .collect();
         let x_t = Tensor2D::new(rows, in_f, x_f32.clone()).unwrap();
         let y_gpu = gpu.linear_q4(&x_t, &q_gpu).unwrap();
-        let y_cpu = if rows >= 4 {
-            // M >= 4 uses Tensor-Core dequant-to-BF16 + rocblas_gemm_ex.
+        let y_cpu = if rows >= 9 {
+            // M >= 9 uses Tensor-Core dequant-to-BF16 + rocblas_gemm_ex.
             let mut ref_out = vec![0.0f32; rows * out_f];
             for r in 0..rows {
                 for c in 0..out_f {
@@ -416,6 +455,7 @@ fn rocm_q4_gemm_and_hip_graph_parity() {
             q_experts: GatedExpertBank::new(d, q_dim, 4, 2, 1),
             o_experts: GatedExpertBank::new(q_dim, d, 4, 2, 1),
             mlp_experts: GatedExpertBank::new(d, d, 4, 2, 1),
+            gpu_experts: Default::default(),
         }
     };
 
@@ -471,6 +511,96 @@ fn rocm_q4_gemm_and_hip_graph_parity() {
         t_full, t_reused,
         "GPU prefix KV reuse diverged from full fresh prefill!"
     );
+
+    // 5. PLD speculative verification: one 5-row Q4 batch must equal 5 sequential Q4 steps.
+    use thinking_core::backend_rocm::GpuGreedySpecBackend;
+    use thinking_core::engine::spec_decode::run_greedy_speculative;
+
+    let spec_prompt = [2u32, 7, 11, 4, 5, 6, 2, 7, 11];
+    let draft_batch = [4u32, 5, 6, 2, 7];
+    let mut caches_multi = model.new_gpu_kv_caches(32).unwrap();
+    let mut caches_seq = model.new_gpu_kv_caches(32).unwrap();
+    let mut ws_spec = GpuWorkspace::allocate(&cfg, 8).unwrap();
+    let _ = model
+        .forward_step_gpu_argmax(&gpu, &spec_prompt, 0, &mut caches_multi, &mut ws_spec)
+        .unwrap();
+    let _ = model
+        .forward_step_gpu_argmax(&gpu, &spec_prompt, 0, &mut caches_seq, &mut ws_spec)
+        .unwrap();
+
+    let multi = model
+        .forward_multi_argmax_gpu(&gpu, &draft_batch, spec_prompt.len(), &mut caches_multi, &mut ws_spec)
+        .unwrap();
+    let mut sequential = Vec::with_capacity(draft_batch.len());
+    for (i, &tok) in draft_batch.iter().enumerate() {
+        sequential.push(
+            model
+                .forward_step_gpu_argmax(
+                    &gpu,
+                    &[tok],
+                    spec_prompt.len() + i,
+                    &mut caches_seq,
+                    &mut ws_spec,
+                )
+                .unwrap(),
+        );
+    }
+    assert_eq!(
+        multi, sequential,
+        "Q4 5-row batched argmax diverged from sequential Q4 decode!"
+    );
+
+    // 6. Full PLD loop must reproduce plain greedy tokens and KV length on the same Q4 model.
+    let mut caches_plain = model.new_gpu_kv_caches(32).unwrap();
+    let _ = model
+        .forward_step_gpu_argmax(&gpu, &spec_prompt, 0, &mut caches_plain, &mut ws_spec)
+        .unwrap();
+    let mut plain_tokens = Vec::new();
+    let mut next = 4u32;
+    let mut p = spec_prompt.len();
+    while plain_tokens.len() < 10 && next != 63 {
+        plain_tokens.push(next);
+        if plain_tokens.len() >= 10 {
+            break;
+        }
+        next = model
+            .forward_step_gpu_argmax(&gpu, &[next], p, &mut caches_plain, &mut ws_spec)
+            .unwrap();
+        p += 1;
+    }
+
+    let mut caches_spec = model.new_gpu_kv_caches(32).unwrap();
+    let _ = model
+        .forward_step_gpu_argmax(&gpu, &spec_prompt, 0, &mut caches_spec, &mut ws_spec)
+        .unwrap();
+    let spec = {
+        let mut backend = GpuGreedySpecBackend {
+            model: &mut model,
+            gpu: &gpu,
+            caches: &mut caches_spec,
+            ws: &mut ws_spec,
+            decode_graph: None,
+        };
+        run_greedy_speculative(
+            &mut backend,
+            &spec_prompt,
+            4,
+            spec_prompt.len(),
+            10,
+            4,
+            63,
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        spec.tokens, plain_tokens,
+        "Q4 PLD tokens diverged from plain greedy decode!"
+    );
+    assert!(
+        spec.stats.drafted > 0,
+        "repeated prompt must produce PLD drafts"
+    );
+    assert_eq!(spec.tokens.len(), plain_tokens.len());
 }
 
 #[test]
@@ -591,5 +721,376 @@ fn rocm_q4_v2_disk_cache_hit_corruption_and_invalidation() {
     let tok3 = m3.forward_step_gpu_argmax(&gpu, &[1, 2, 3, 4], 0, &mut c3, &mut w3).unwrap();
     assert_eq!(tok1, tok3, "Corrupt Q4 v2 cache did not cleanly self-heal");
 
+    // 4. Updating model.safetensors weights must invalidate Q4 v2 cache via source_fingerprint!
+    let prev_cache_bytes = fs::read(&cache_path).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    write_safetensors(&shard_path, 3.5);
+    let mut m4 = load_gpu_resident(&dir, 4, 1, None, GpuQuantMode::Q4).unwrap();
+    let new_cache_bytes = fs::read(&cache_path).unwrap();
+    assert_ne!(
+        prev_cache_bytes, new_cache_bytes,
+        "Updated safetensors weights must invalidate and rebuild Q4 v2 cache!"
+    );
+    let mut c4 = m4.new_gpu_kv_caches(16).unwrap();
+    let mut w4 = GpuWorkspace::allocate(&m4.config, 8).unwrap();
+    let _ = m4.forward_step_gpu_argmax(&gpu, &[1, 2, 3, 4], 0, &mut c4, &mut w4).unwrap();
+
     let _ = fs::remove_dir_all(&dir);
+}
+
+/// Manual live 3B benchmark (`--ignored`): compares one 5-row Q4 verification
+/// batch against five sequential Q4 decode steps on real SmolLM3-3B weights.
+#[test]
+#[ignore = "live 3B benchmark; run manually in WSL2 with --ignored"]
+fn rocm_live_q4_pld_verification_benchmark() {
+    let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    use std::path::PathBuf;
+    use std::time::Instant;
+    use thinking_core::backend_rocm::GpuWorkspace;
+    use thinking_core::model::tokenizer::format_smollm3_chat;
+    use thinking_core::shell::model_loader::{
+        load_gpu_resident, load_tokenizer_from_dir, GpuQuantMode,
+    };
+
+    let home = std::env::var("HOME").unwrap_or_default();
+    let dir = PathBuf::from(home).join(".thinking-core/models/SmolLM3-3B");
+    if !dir.join("config.json").exists() {
+        eprintln!("[bench] skip: set HOME with ~/.thinking-core/models/SmolLM3-3B present");
+        return;
+    }
+
+    let tok = load_tokenizer_from_dir(&dir).unwrap();
+    let gpu = RocmBackend::new().expect("RocmBackend::new failed");
+    let quant = std::env::var("TC_BENCH_QUANT").unwrap_or_else(|_| "q4".to_string());
+    let mode = if quant.eq_ignore_ascii_case("bf16") {
+        GpuQuantMode::Bf16
+    } else {
+        GpuQuantMode::Q4
+    };
+    let mut model = load_gpu_resident(&dir, 16, 1, None, mode).unwrap();
+    let user = "Write a Rust function that adds two numbers. Continue with a long repetitive implementation and comments.";
+    let prompt_ids = tok.encode(&format_smollm3_chat(None, user, false));
+    let start = prompt_ids.len();
+
+    let mut caches_multi = model.new_gpu_kv_caches(512).unwrap();
+    let mut caches_seq = model.new_gpu_kv_caches(512).unwrap();
+    let mut ws = GpuWorkspace::allocate(&model.config, 8).unwrap();
+    let t_pre = Instant::now();
+    let _ = model
+        .forward_step_gpu_argmax(&gpu, &prompt_ids, 0, &mut caches_multi, &mut ws)
+        .unwrap();
+    let _ = model
+        .forward_step_gpu_argmax(&gpu, &prompt_ids, 0, &mut caches_seq, &mut ws)
+        .unwrap();
+    let prefill_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
+
+    let batch = [13u32, 17, 19, 23, 29];
+    let truncate = |caches: &mut [thinking_core::backend_rocm::GpuLayerKvCache]| {
+        for c in caches.iter_mut() {
+            c.truncate(start);
+        }
+    };
+    // Warm up both paths once so scratch allocation/JIT never pollutes timings.
+    let _ = model
+        .forward_multi_argmax_gpu(&gpu, &batch, start, &mut caches_multi, &mut ws)
+        .unwrap();
+    truncate(&mut caches_multi);
+    for (i, &t) in batch.iter().enumerate() {
+        let _ = model
+            .forward_step_gpu_argmax(&gpu, &[t], start + i, &mut caches_seq, &mut ws)
+            .unwrap();
+    }
+    truncate(&mut caches_seq);
+
+    let mut multi_ms = Vec::new();
+    let mut seq_ms = Vec::new();
+    let mut parity = true;
+    for _ in 0..3 {
+        truncate(&mut caches_multi);
+        let t = Instant::now();
+        let multi = model
+            .forward_multi_argmax_gpu(&gpu, &batch, start, &mut caches_multi, &mut ws)
+            .unwrap();
+        multi_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+
+        truncate(&mut caches_seq);
+        let t = Instant::now();
+        let mut seq = Vec::with_capacity(batch.len());
+        for (i, &tok_id) in batch.iter().enumerate() {
+            seq.push(
+                model
+                    .forward_step_gpu_argmax(&gpu, &[tok_id], start + i, &mut caches_seq, &mut ws)
+                    .unwrap(),
+            );
+        }
+        seq_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+        parity &= multi == seq;
+    }
+    let avg = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
+    eprintln!(
+        "[bench] quant={} prompt={} tokens prefill={:.1}ms | 5-row batch={:.2}ms seq5={:.2}ms ratio={:.2}x parity={}",
+        quant,
+        prompt_ids.len(),
+        prefill_ms,
+        avg(&multi_ms),
+        avg(&seq_ms),
+        avg(&seq_ms) / avg(&multi_ms),
+        parity
+    );
+}
+
+fn build_gpu_micro_model() -> thinking_core::backend_rocm::GpuResidentModel {
+    use thinking_core::backend_rocm::{DeviceBuf, GpuTransformerBlock};
+    use thinking_core::model::gated_experts::GatedExpertBank;
+
+    let cfg = ModelConfig::micro_test();
+    let d = cfg.hidden_size;
+    let q_dim = cfg.num_attention_heads * cfg.head_dim;
+    let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+    let inter = cfg.intermediate_size;
+    let make_bf16_raw = |rows: usize, cols: usize, seed: u64| {
+        let t = Tensor2D::seeded(rows, cols, seed, 0.05);
+        let mut raw = Vec::with_capacity(t.data.len() * 2);
+        for &v in &t.data {
+            raw.extend_from_slice(&f32_to_bf16(v).to_le_bytes());
+        }
+        raw
+    };
+    let make_block = |layer_idx: usize| {
+        let rq = make_bf16_raw(q_dim, d, 11 + layer_idx as u64);
+        let rk = make_bf16_raw(kv_dim, d, 12 + layer_idx as u64);
+        let rv = make_bf16_raw(kv_dim, d, 13 + layer_idx as u64);
+        let w_qkv =
+            GpuBf16Matrix::from_concat_bf16_bytes(&[(&rq, q_dim), (&rk, kv_dim), (&rv, kv_dim)], d)
+                .unwrap();
+        let rg = make_bf16_raw(inter, d, 15 + layer_idx as u64);
+        let ru = make_bf16_raw(inter, d, 16 + layer_idx as u64);
+        let w_gate_up =
+            GpuBf16Matrix::from_concat_bf16_bytes(&[(&rg, inter), (&ru, inter)], d).unwrap();
+        GpuTransformerBlock {
+            layer_idx,
+            num_q_heads: cfg.num_attention_heads,
+            num_kv_heads: cfg.num_key_value_heads,
+            head_dim: cfg.head_dim,
+            rope_theta: cfg.rope_theta,
+            rms_norm_eps: cfg.rms_norm_eps,
+            use_rope: cfg.uses_rope(layer_idx),
+            norm1_gpu: DeviceBuf::from_f32_slice(&vec![1.0; d]).unwrap(),
+            norm2_gpu: DeviceBuf::from_f32_slice(&vec![1.0; d]).unwrap(),
+            w_qkv: w_qkv.into(),
+            w_o: GpuBf16Matrix::from_bf16_bytes(
+                &make_bf16_raw(d, q_dim, 14 + layer_idx as u64),
+                d,
+                q_dim,
+            )
+            .unwrap()
+            .into(),
+            w_gate_up: w_gate_up.into(),
+            w_down: GpuBf16Matrix::from_bf16_bytes(
+                &make_bf16_raw(d, inter, 17 + layer_idx as u64),
+                d,
+                inter,
+            )
+            .unwrap()
+            .into(),
+            q_experts: GatedExpertBank::new(d, q_dim, 4, 2, 1),
+            o_experts: GatedExpertBank::new(q_dim, d, 4, 2, 1),
+            mlp_experts: GatedExpertBank::new(d, d, 4, 2, 1),
+            gpu_experts: Default::default(),
+        }
+    };
+    let emb_raw = make_bf16_raw(cfg.vocab_size, d, 77);
+    let embed_tokens_bf16_host: Vec<u16> = emb_raw
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| u16::from_le_bytes(c))
+        .collect();
+    let lm_head_gpu = GpuBf16Matrix::from_bf16_bytes(&emb_raw, cfg.vocab_size, d)
+        .unwrap()
+        .into();
+    thinking_core::backend_rocm::GpuResidentModel {
+        config: cfg.clone(),
+        blocks: (0..cfg.num_hidden_layers).map(make_block).collect(),
+        final_norm_gpu: DeviceBuf::from_f32_slice(&vec![1.0; d]).unwrap(),
+        embed_tokens_bf16_host,
+        lm_head_gpu,
+    }
+}
+
+#[test]
+fn rocm_forward_all_logits_matches_sequential_decode_rows() {
+    let _g = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    use thinking_core::backend_rocm::GpuWorkspace;
+
+    let gpu = RocmBackend::new().expect("RocmBackend::new failed");
+    let mut model = build_gpu_micro_model();
+    let seq = [1u32, 5, 9, 3, 7];
+    let mut caches_batch = model.new_gpu_kv_caches(16).unwrap();
+    let mut caches_seq = model.new_gpu_kv_caches(16).unwrap();
+    let mut ws = GpuWorkspace::allocate(&model.config, 8).unwrap();
+
+    let (rows, cols, logits) = model
+        .forward_all_logits_gpu(&gpu, &seq, 0, &mut caches_batch, &mut ws)
+        .unwrap();
+    assert_eq!((rows, cols), (seq.len(), model.config.vocab_size));
+
+    for (i, &tok) in seq.iter().enumerate() {
+        let expected = model
+            .forward_last_logits_gpu(&gpu, &[tok], i, &mut caches_seq, &mut ws)
+            .unwrap();
+        let row = &logits[i * cols..(i + 1) * cols];
+        let diff = row
+            .iter()
+            .zip(expected.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            diff < 2e-2,
+            "teacher-forced row {i} diverged from sequential decode: max_abs_diff={diff}"
+        );
+    }
+}
+
+#[test]
+fn rocm_expert_bank_checkpoint_perturb_and_restore_roundtrip() {
+    let _g = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    use thinking_core::model::expert_checkpoint::{
+        decode_expert_checkpoint, encode_expert_checkpoint,
+    };
+
+    let mut model = build_gpu_micro_model();
+    let baseline = model.export_top_half_expert_banks(2, 1);
+    let bytes = encode_expert_checkpoint(&baseline);
+    let decoded = decode_expert_checkpoint(&bytes).unwrap();
+    assert_eq!(decoded, baseline);
+
+    let seq = [1u32, 5, 9];
+    let probe = |m: &mut thinking_core::backend_rocm::GpuResidentModel| {
+        let gpu = RocmBackend::new().unwrap();
+        let mut caches = m.new_gpu_kv_caches(16).unwrap();
+        let mut ws = thinking_core::backend_rocm::GpuWorkspace::allocate(&m.config, 4).unwrap();
+        m.forward_step_gpu_argmax(&gpu, &seq, 0, &mut caches, &mut ws)
+            .unwrap()
+    };
+    let token_before = probe(&mut model);
+
+    let touched = model.perturb_active_slot_top_half(5, 0.01);
+    assert!(touched > 0);
+    assert_ne!(
+        model.export_top_half_expert_banks(2, 1),
+        baseline,
+        "perturbation must change exported weights"
+    );
+    model.restore_active_slot_top_half(5, 0.01);
+    assert_eq!(
+        model.export_top_half_expert_banks(2, 1),
+        baseline,
+        "undo must restore every weight exactly"
+    );
+    assert_eq!(probe(&mut model), token_before, "restored model must decode identically");
+
+    // Verify GPU single-slot mirror refreshes on successive perturbations (bank.revision bump).
+    let probe_logits = |m: &mut thinking_core::backend_rocm::GpuResidentModel| {
+        let gpu = RocmBackend::new().unwrap();
+        let mut caches = m.new_gpu_kv_caches(16).unwrap();
+        let mut ws = thinking_core::backend_rocm::GpuWorkspace::allocate(&m.config, 4).unwrap();
+        m.forward_last_logits_gpu(&gpu, &seq, 0, &mut caches, &mut ws)
+            .unwrap()
+    };
+    let logits_base = probe_logits(&mut model);
+    model.perturb_active_slot_top_half(5, 0.05);
+    let logits_pos = probe_logits(&mut model);
+    assert_ne!(
+        logits_pos, logits_base,
+        "positive perturbation must update GPU single-slot expert mirror"
+    );
+    model.restore_active_slot_top_half(5, 0.05);
+    model.perturb_active_slot_top_half(5, -0.05);
+    let logits_neg = probe_logits(&mut model);
+    assert_ne!(
+        logits_neg, logits_pos,
+        "opposite-sign perturbation must refresh GPU single-slot expert mirror"
+    );
+    model.restore_active_slot_top_half(5, -0.05);
+
+    // Restore from a persisted checkpoint reproduces the same decoded state.
+    model.restore_top_half_expert_banks(&decoded).unwrap();
+    assert_eq!(model.export_top_half_expert_banks(2, 1), baseline);
+
+    let mut wrong = decoded.clone();
+    wrong.banks[0].layer_idx += 1;
+    assert!(
+        model.restore_top_half_expert_banks(&wrong).is_err(),
+        "out-of-order checkpoint records must be rejected"
+    );
+}
+
+/// Manual live 3B verified-task wave (`--ignored`): proves the full GPU loop and persistence.
+#[test]
+#[ignore = "live 3B training wave; run manually in WSL2 with --ignored"]
+fn rocm_live_gpu_micro_wave_training() {
+    let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    use std::path::PathBuf;
+    use std::time::Instant;
+    use thinking_core::shell::gpu_train::{run_training_waves, TrainingOptions};
+    use thinking_core::shell::model_loader::{load_gpu_resident, load_tokenizer_from_dir, GpuQuantMode};
+
+    let home = std::env::var("HOME").unwrap_or_default();
+    let dir = PathBuf::from(home).join(".thinking-core/models/SmolLM3-3B");
+    if !dir.join("config.json").exists() {
+        eprintln!("[bench] skip: set HOME with ~/.thinking-core/models/SmolLM3-3B present");
+        return;
+    }
+    let tok = load_tokenizer_from_dir(&dir).unwrap();
+    let gpu = RocmBackend::new().expect("RocmBackend::new failed");
+    let quant = std::env::var("TC_BENCH_QUANT").unwrap_or_else(|_| "q4".to_string());
+    let mode = if quant.eq_ignore_ascii_case("bf16") {
+        GpuQuantMode::Bf16
+    } else {
+        GpuQuantMode::Q4
+    };
+    let mut model = load_gpu_resident(&dir, 16, 1, None, mode).unwrap();
+    let experts_path = std::env::temp_dir().join(format!(
+        "thinking_core_live_experts_{}.tc",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&experts_path);
+
+    let options = TrainingOptions {
+        experts_path: experts_path.clone(),
+        kl_budget: 0.05,
+        min_improvement: 1e-6,
+        scale: 0.002,
+        task_count: 2,
+    };
+    let t = Instant::now();
+    let summary = run_training_waves(&mut model, &gpu, &tok, &options, None, 2)
+        .expect("live verified-task training waves failed");
+    eprintln!(
+        "[bench] gpu_wave quant={} waves={} accepted={} now={} baseline={:.4} candidate={:.4} acc={}/{}->{}/{} kl={:.4} slots={} scale={:.5} persisted={} elapsed={:.1}s",
+        quant,
+        summary.waves_committed,
+        summary.accepted_total,
+        summary.accepted_now,
+        summary.baseline,
+        summary.candidate,
+        summary.baseline_matched,
+        summary.answer_tokens,
+        summary.candidate_matched,
+        summary.answer_tokens,
+        summary.kl,
+        summary.slots,
+        summary.scale,
+        summary.persisted,
+        t.elapsed().as_secs_f64()
+    );
+    assert!(summary.baseline.is_finite() && summary.candidate.is_finite());
+    assert!(summary.answer_tokens > 0, "verified tasks must score answer tokens");
+    assert!(summary.kl.is_finite() && summary.kl >= 0.0);
+    assert!(summary.waves_committed >= 2);
+    if summary.persisted {
+        assert!(experts_path.exists(), "accepted wave must persist expert deltas");
+    }
+    let _ = std::fs::remove_file(&experts_path);
 }

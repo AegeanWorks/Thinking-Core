@@ -16,7 +16,7 @@ pub struct LowRankExpert {
 }
 
 /// Contiguous Sparse Gated Expandable Expert Bank with Top-K static routing.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct GatedExpertBank {
     pub in_dim: usize,
     pub out_dim: usize,
@@ -29,6 +29,24 @@ pub struct GatedExpertBank {
     pub experts: Vec<LowRankExpert>,
     /// Optional masked slot for Tier 2 ablation non-interference checks.
     pub masked_slot: Option<usize>,
+    /// Mutated whenever weights change; GPU mirrors rebuild when this moves.
+    pub revision: u64,
+    /// Cached result of scanning unmasked `b.data` for nonzero weights (O(1) hot-path check).
+    b_nonzero: bool,
+}
+
+impl PartialEq for GatedExpertBank {
+    /// Revision is a cache-coherence counter, not model content.
+    fn eq(&self, other: &Self) -> bool {
+        self.in_dim == other.in_dim
+            && self.out_dim == other.out_dim
+            && self.rank == other.rank
+            && self.top_k == other.top_k
+            && self.router_weight == other.router_weight
+            && self.router_bias == other.router_bias
+            && self.experts == other.experts
+            && self.masked_slot == other.masked_slot
+    }
 }
 
 impl GatedExpertBank {
@@ -43,6 +61,8 @@ impl GatedExpertBank {
             router_bias: Vec::new(),
             experts: Vec::new(),
             masked_slot: None,
+            revision: 0,
+            b_nonzero: false,
         };
         for i in 0..initial_slots {
             bank.spawn_zero_init(format!("core-slot-{i}"), 1000 + i as u64);
@@ -81,6 +101,7 @@ impl GatedExpertBank {
         }
         self.router_weight = new_w;
         self.router_bias.push(0.0);
+        self.revision = self.revision.wrapping_add(1);
         id
     }
 
@@ -108,14 +129,59 @@ impl GatedExpertBank {
         for exp in &mut self.experts {
             exp.meta.frozen = false;
         }
+        self.bump_revision();
     }
 
-    /// Returns `true` iff at least one unmasked expert has a non-zero output projection `b`.
-    /// Wave 0 zero-initialized banks return `false`, enabling zero-overhead skipping on GPU.
-    pub fn has_nonzero_output(&self) -> bool {
+    /// Recomputes cached nonzero state and bumps the cache-coherence revision.
+    pub fn bump_revision(&mut self) {
+        self.b_nonzero = self.recompute_nonzero_output();
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// Sets or clears the ablated/masked slot and refreshes cached nonzero state.
+    pub fn set_masked_slot(&mut self, slot: Option<usize>) {
+        self.masked_slot = slot;
+        self.bump_revision();
+    }
+
+    fn recompute_nonzero_output(&self) -> bool {
         self.experts.iter().enumerate().any(|(idx, exp)| {
             self.masked_slot != Some(idx) && exp.b.data.iter().any(|&v| v != 0.0)
         })
+    }
+
+    /// Reconstructs a bank from decoded checkpoint fields with a fresh nonzero cache.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_checkpoint_parts(
+        in_dim: usize,
+        out_dim: usize,
+        rank: usize,
+        top_k: usize,
+        router_weight: Tensor2D,
+        router_bias: Vec<f32>,
+        experts: Vec<LowRankExpert>,
+        revision: u64,
+    ) -> Self {
+        let mut bank = Self {
+            in_dim,
+            out_dim,
+            rank,
+            top_k: top_k.max(1),
+            router_weight,
+            router_bias,
+            experts,
+            masked_slot: None,
+            revision,
+            b_nonzero: false,
+        };
+        bank.b_nonzero = bank.recompute_nonzero_output();
+        bank
+    }
+
+    /// Returns `true` iff at least one unmasked expert has a non-zero output projection `b` (O(1) cached).
+    /// Wave 0 zero-initialized banks return `false`, enabling zero-overhead skipping on GPU.
+    pub fn has_nonzero_output(&self) -> bool {
+        self.b_nonzero
     }
 
     /// Freezes all existing experts during a newly spawned expert's warmup phase.
@@ -278,6 +344,7 @@ impl GatedExpertBank {
         self.experts = new_experts;
         self.router_bias = new_bias;
         self.router_weight = new_w;
+        self.bump_revision();
         pruned
     }
 }

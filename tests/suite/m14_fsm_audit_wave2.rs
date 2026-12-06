@@ -316,7 +316,12 @@ fn wave5_daemon_event_hook_forwards_grow_with_slot_ceiling() {
                     gpu_slots += 1;
                     Ok(format!("gpu_slots={gpu_slots}"))
                 }
-                DaemonGpuEvent::Generate { .. } | DaemonGpuEvent::Rollback { .. } => Ok("ok".to_string()),
+                DaemonGpuEvent::Generate { .. }
+                | DaemonGpuEvent::GenerateStream { .. }
+                | DaemonGpuEvent::Reset
+                | DaemonGpuEvent::Train { .. }
+                | DaemonGpuEvent::Status
+                | DaemonGpuEvent::Rollback { .. } => Ok("ok".to_string()),
             })
             .unwrap();
         assert_eq!(gpu_slots, 2);
@@ -344,7 +349,12 @@ fn issue11a_daemon_grow_keeps_session_untouched_when_gpu_hook_fails() {
         daemon
             .serve_with_event_hook(&mut session, |ev| match ev {
                 DaemonGpuEvent::Grow { .. } => Err("simulated_gpu_oom".to_string()),
-                DaemonGpuEvent::Generate { .. } | DaemonGpuEvent::Rollback { .. } => Ok("ok".to_string()),
+                DaemonGpuEvent::Generate { .. }
+                | DaemonGpuEvent::GenerateStream { .. }
+                | DaemonGpuEvent::Reset
+                | DaemonGpuEvent::Train { .. }
+                | DaemonGpuEvent::Status
+                | DaemonGpuEvent::Rollback { .. } => Ok("ok".to_string()),
             })
             .unwrap();
         // Session MUST NOT be mutated if GPU grow hook failed!
@@ -388,7 +398,11 @@ fn wave8_daemon_rollback_syncs_target_slots_to_gpu_hook() {
                     gpu_slots = target_slots;
                     Ok(format!("gpu_slots={gpu_slots}"))
                 }
-                DaemonGpuEvent::Generate { .. } => Ok("ok".to_string()),
+                DaemonGpuEvent::Generate { .. }
+                | DaemonGpuEvent::GenerateStream { .. }
+                | DaemonGpuEvent::Reset
+                | DaemonGpuEvent::Train { .. }
+                | DaemonGpuEvent::Status => Ok("ok".to_string()),
             })
             .unwrap();
         assert_eq!(

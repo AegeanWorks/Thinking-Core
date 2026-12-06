@@ -1,9 +1,13 @@
 pub mod arbiter;
+pub mod conversation;
 pub mod cpo_simpo;
 pub mod debugger;
 pub mod kv_cache;
+pub mod micro_trainer;
 pub mod live_session;
 pub mod sampler;
+pub mod self_improve;
 pub mod snapshot;
+pub mod spec_decode;
 pub mod wave_chain;
 pub mod wave_fsm;

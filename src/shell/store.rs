@@ -42,8 +42,28 @@ pub fn write_atomic_with_bak(path: &Path, bytes: &[u8]) -> Result<(), String> {
         }
         if path.exists() {
             let bak = backup_path(path);
-            fs::copy(path, &bak)
-                .map_err(|e| format!("Failed updating backup '{}': {e}", bak.display()))?;
+            let bak_tmp = temp_path(&bak);
+            let bak_res = (|| -> Result<(), String> {
+                let prev = fs::read(path)
+                    .map_err(|e| format!("Failed reading primary '{}' for backup: {e}", path.display()))?;
+                {
+                    let mut bf = File::create(&bak_tmp)
+                        .map_err(|e| format!("Failed creating backup temp '{}': {e}", bak_tmp.display()))?;
+                    bf.write_all(&prev)
+                        .map_err(|e| format!("Failed writing backup temp '{}': {e}", bak_tmp.display()))?;
+                    bf.sync_all()
+                        .map_err(|e| format!("Failed fsyncing backup temp '{}': {e}", bak_tmp.display()))?;
+                }
+                if bak.exists() {
+                    let _ = fs::remove_file(&bak);
+                }
+                fs::rename(&bak_tmp, &bak)
+                    .map_err(|e| format!("Failed committing backup '{}': {e}", bak.display()))
+            })();
+            if bak_res.is_err() {
+                let _ = fs::remove_file(&bak_tmp);
+                bak_res?;
+            }
         }
         // Windows rename fails if target exists; remove-then-rename after .bak is safely on disk.
         if path.exists() {

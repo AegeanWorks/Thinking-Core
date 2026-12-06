@@ -25,6 +25,17 @@ cargo +stable-x86_64-pc-windows-gnu test
 | Repair memory and map, then check | `aikit fix thinking-core` |
 | Resume an interrupted task | `aikit resume thinking-core` |
 
+## Speculative Decoding (PLD)
+
+Greedy decode uses adaptive Prompt Lookup speculative decoding (`gamma = 4`). One batched verification pass checks up to `1 + gamma` tokens, and a shared-weight Q4 multi-row kernel reads each packed weight once per 8-row tile. Low-acceptance batches disable drafting for 16 steps, so chat never regresses below plain greedy decode. On RX 9060 XT Q4, a 5-row verification batch is 1.76x faster than five sequential decode steps; pass `--no-pld` to `generate` for A/B benchmarks.
+
+## Multi-Turn Chat & Streaming
+
+`up --model` keeps the conversation as token IDs and reuses the exact verified KV prefix, so follow-up turns prefill only the new user message (measured 950.6 ms first turn vs 71.3 ms follow-up on RX 9060 XT Q4). `ask --stream` prints tokens as they decode through `GENERATE_STREAM`/`TOKEN` IPC lines (first token at 80.8 ms of an 846.5 ms, 48-token reply), and `thinking-core reset [port]` clears history. History resets automatically on think-mode changes or KV budget overflow and reports `history_reset` in JSON.
+## Self-Improving Micro-Waves
+
+`up --train` autonomously adapts the top-half expert adapters from procedurally generated math tasks with exactly verified integer answers: it primes the assistant turn with `The answer is`, tries an antithetic perturbation pair with an adaptive radius, rescores verified-answer token accuracy and teacher-forced NLL, gates on anchor-prompt KL drift, keeps only accepted deltas, and atomically persists them (with the adaptive radius) to `<model_dir>/experts.tc` (checksummed, `.bak` recovery) for reload across restarts. `train [waves]` triggers waves on demand and `status` reports `train_waves`/`train_accepted`/`train_slots`. The loop is random-search based (no backprop), operates on its own KV caches, and leaves serving conversation state untouched.
+
 ## 📦 What's Inside
 
 ```text

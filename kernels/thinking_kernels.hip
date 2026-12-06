@@ -8,6 +8,9 @@
 __device__ __forceinline__ uint16_t f32_to_bf16_rn(float v) {
     uint32_t bits;
     memcpy(&bits, &v, sizeof(bits));
+    if ((bits & 0x7fffffffu) > 0x7f800000u) {
+        return 0x7fc0u; // preserve canonical quiet NaN instead of rounding to +-0/+Inf
+    }
     uint32_t lsb = (bits >> 16) & 1u;
     uint32_t rounding_bias = 0x7fffu + lsb;
     return static_cast<uint16_t>((bits + rounding_bias) >> 16);
@@ -295,6 +298,52 @@ __global__ void k_argmax_f32(const float* __restrict__ logits, int n, uint32_t* 
     }
 }
 
+// 6b. Multi-row GPU argmax: 1 block per row over [rows, n] f32 logits -> [rows] u32 IDs (0xFFFFFFFF on NaN).
+__global__ void k_argmax_f32_rows(
+    const float* __restrict__ logits,
+    int n,
+    uint32_t* __restrict__ out_idx
+) {
+    __shared__ float s_val[256];
+    __shared__ uint32_t s_idx[256];
+    __shared__ uint32_t s_nan[256];
+    int row = blockIdx.x;
+    int tid = threadIdx.x;
+    const float* row_logits = logits + static_cast<size_t>(row) * static_cast<size_t>(n);
+
+    float best_v = -INFINITY;
+    uint32_t best_i = 0;
+    uint32_t local_nan = 0;
+    for (int i = tid; i < n; i += blockDim.x) {
+        float v = row_logits[i];
+        if (isnan(v)) {
+            local_nan = 1;
+        } else if (v > best_v) {
+            best_v = v;
+            best_i = static_cast<uint32_t>(i);
+        }
+    }
+    s_val[tid] = best_v;
+    s_idx[tid] = best_i;
+    s_nan[tid] = local_nan;
+    __syncthreads();
+
+    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            s_nan[tid] |= s_nan[tid + stride];
+            if (s_val[tid + stride] > s_val[tid] ||
+                (s_val[tid + stride] == s_val[tid] && s_idx[tid + stride] < s_idx[tid])) {
+                s_val[tid] = s_val[tid + stride];
+                s_idx[tid] = s_idx[tid + stride];
+            }
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        out_idx[row] = s_nan[0] ? 0xFFFFFFFFu : s_idx[0];
+    }
+}
+
 static __device__ __forceinline__ float bf16_to_f32_fast(uint16_t bits) {
     uint32_t u = static_cast<uint32_t>(bits) << 16;
     return __uint_as_float(u);
@@ -444,6 +493,183 @@ __global__ void k_dequant_q4_to_bf16(
         pairs[b] = h0 | (h1 << 16);
     }
     out_u4[word_idx] = make_uint4(pairs[0], pairs[1], pairs[2], pairs[3]);
+}
+
+// 9. Shared-weight multi-row Q4_0 GEMV/GEMM for speculative verification (2..=8 rows):
+//    a_bf16[rows, in_features] @ W_q4[out_features, in_features]^T -> c_f32[rows, out_features].
+//    Each block keeps 8 output columns and up to 8 rows, loading every packed weight word
+//    and scale ONCE per 8-row tile: a 1+gamma PLD batch reads the Q4 weights once instead
+//    of once per row (the M>=4 dequant path instead writes + rereads full BF16 weights).
+#define TC_Q4_MAX_ROWS 8
+
+__global__ void k_q4_gemm_multirow_bf16_in_f32_out(
+    const uint16_t* __restrict__ a_bf16,
+    const uint32_t* __restrict__ qdata_u32,
+    const uint16_t* __restrict__ scales_bf16,
+    float* __restrict__ c_f32,
+    int rows,
+    int out_features,
+    int in_features
+) {
+    int tid = threadIdx.x;
+    int warp_id = tid >> 5;
+    int lane = tid & 31;
+    int out_col0 = (blockIdx.x * 4 + warp_id) * 2;
+    int out_col1 = out_col0 + 1;
+    int row0 = blockIdx.y * TC_Q4_MAX_ROWS;
+
+    bool valid0 = out_col0 < out_features;
+    bool valid1 = out_col1 < out_features;
+    bool row_valid[TC_Q4_MAX_ROWS];
+    float acc0[TC_Q4_MAX_ROWS];
+    float acc1[TC_Q4_MAX_ROWS];
+    #pragma unroll
+    for (int r = 0; r < TC_Q4_MAX_ROWS; ++r) {
+        row_valid[r] = valid0 && ((row0 + r) < rows);
+        acc0[r] = 0.0f;
+        acc1[r] = 0.0f;
+    }
+
+    if (valid0) {
+        int groups_per_row = in_features >> 5;
+        int sub_group = lane >> 2;
+        int word_in_group = lane & 3;
+        size_t row_group_base0 = static_cast<size_t>(out_col0) * static_cast<size_t>(groups_per_row);
+        size_t row_group_base1 = static_cast<size_t>(out_col1) * static_cast<size_t>(groups_per_row);
+
+        for (int g_base = 0; g_base < groups_per_row; g_base += 8) {
+            int g = g_base + sub_group;
+            if (g < groups_per_row) {
+                size_t g_idx0 = row_group_base0 + static_cast<size_t>(g);
+                uint32_t packed0 = qdata_u32[g_idx0 * 4 + word_in_group];
+                float scale0 = bf16_to_f32_fast(scales_bf16[g_idx0]);
+
+                uint32_t packed1 = 0u;
+                float scale1 = 0.0f;
+                if (valid1) {
+                    size_t g_idx1 = row_group_base1 + static_cast<size_t>(g);
+                    packed1 = qdata_u32[g_idx1 * 4 + word_in_group];
+                    scale1 = bf16_to_f32_fast(scales_bf16[g_idx1]);
+                }
+
+                #pragma unroll
+                for (int r = 0; r < TC_Q4_MAX_ROWS; ++r) {
+                    if (!row_valid[r]) continue;
+                    const uint16_t* a_row =
+                        a_bf16 + static_cast<size_t>(row0 + r) * static_cast<size_t>(in_features);
+                    uint4 av = *reinterpret_cast<const uint4*>(
+                        a_row + static_cast<size_t>(g) * 32 + static_cast<size_t>(word_in_group) * 8
+                    );
+                    uint32_t a_pairs[4] = {av.x, av.y, av.z, av.w};
+                    float g_acc0 = 0.0f;
+                    float g_acc1 = 0.0f;
+                    #pragma unroll
+                    for (int b = 0; b < 4; ++b) {
+                        uint32_t ap = a_pairs[b];
+                        float a0 = __uint_as_float((ap & 0xFFFFu) << 16);
+                        float a1 = __uint_as_float(ap & 0xFFFF0000u);
+
+                        uint32_t bv0 = (packed0 >> (b * 8)) & 0xFFu;
+                        float q00 = static_cast<float>(static_cast<int>(bv0 & 0x0Fu) - 8);
+                        float q01 = static_cast<float>(static_cast<int>((bv0 >> 4) & 0x0Fu) - 8);
+                        g_acc0 = fmaf(q00, a0, g_acc0);
+                        g_acc0 = fmaf(q01, a1, g_acc0);
+
+                        if (valid1) {
+                            uint32_t bv1 = (packed1 >> (b * 8)) & 0xFFu;
+                            float q10 = static_cast<float>(static_cast<int>(bv1 & 0x0Fu) - 8);
+                            float q11 = static_cast<float>(static_cast<int>((bv1 >> 4) & 0x0Fu) - 8);
+                            g_acc1 = fmaf(q10, a0, g_acc1);
+                            g_acc1 = fmaf(q11, a1, g_acc1);
+                        }
+                    }
+                    acc0[r] = fmaf(g_acc0, scale0, acc0[r]);
+                    if (valid1) {
+                        acc1[r] = fmaf(g_acc1, scale1, acc1[r]);
+                    }
+                }
+            }
+        }
+    }
+
+#if defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 32)
+    #pragma unroll
+    for (int r = 0; r < TC_Q4_MAX_ROWS; ++r) {
+        if (!row_valid[r]) continue;
+        acc0[r] += __shfl_down(acc0[r], 16, 32);
+        acc1[r] += __shfl_down(acc1[r], 16, 32);
+        acc0[r] += __shfl_down(acc0[r], 8, 32);
+        acc1[r] += __shfl_down(acc1[r], 8, 32);
+        acc0[r] += __shfl_down(acc0[r], 4, 32);
+        acc1[r] += __shfl_down(acc1[r], 4, 32);
+        acc0[r] += __shfl_down(acc0[r], 2, 32);
+        acc1[r] += __shfl_down(acc1[r], 2, 32);
+        acc0[r] += __shfl_down(acc0[r], 1, 32);
+        acc1[r] += __shfl_down(acc1[r], 1, 32);
+    }
+    if (lane == 0) {
+        #pragma unroll
+        for (int r = 0; r < TC_Q4_MAX_ROWS; ++r) {
+            if (!row_valid[r]) continue;
+            size_t row_off = static_cast<size_t>(row0 + r) * static_cast<size_t>(out_features);
+            if (valid0) c_f32[row_off + static_cast<size_t>(out_col0)] = acc0[r];
+            if (valid1) c_f32[row_off + static_cast<size_t>(out_col1)] = acc1[r];
+        }
+    }
+#else
+    __shared__ float smem0[TC_Q4_MAX_ROWS][128];
+    __shared__ float smem1[TC_Q4_MAX_ROWS][128];
+    #pragma unroll
+    for (int r = 0; r < TC_Q4_MAX_ROWS; ++r) {
+        smem0[r][tid] = acc0[r];
+        smem1[r][tid] = acc1[r];
+    }
+    __syncthreads();
+    for (int stride = 16; stride > 0; stride >>= 1) {
+        #pragma unroll
+        for (int r = 0; r < TC_Q4_MAX_ROWS; ++r) {
+            if (lane < stride) {
+                smem0[r][tid] += smem0[r][tid + stride];
+                smem1[r][tid] += smem1[r][tid + stride];
+            }
+        }
+        __syncthreads();
+    }
+    if (lane == 0) {
+        #pragma unroll
+        for (int r = 0; r < TC_Q4_MAX_ROWS; ++r) {
+            if (!row_valid[r]) continue;
+            size_t row_off = static_cast<size_t>(row0 + r) * static_cast<size_t>(out_features);
+            if (valid0) c_f32[row_off + static_cast<size_t>(out_col0)] = smem0[r][tid];
+            if (valid1) c_f32[row_off + static_cast<size_t>(out_col1)] = smem1[r][tid];
+        }
+    }
+#endif
+}
+
+// 11. BF16 -> F32 cast for device-resident expert GEMMs (single-slot fast path).
+__global__ void k_cast_bf16_to_f32(const uint16_t* __restrict__ in, float* __restrict__ out, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        out[i] = bf16_to_f32_fast(in[i]);
+    }
+}
+
+// 12. Strided residual add: dst[r * dst_stride + c] += src[r * cols + c] (for pre-RoPE q_experts).
+__global__ void k_add_strided_f32(
+    float* __restrict__ dst,
+    const float* __restrict__ src,
+    int rows,
+    int cols,
+    int dst_stride
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = rows * cols;
+    if (idx < total) {
+        int r = idx / cols;
+        int c = idx % cols;
+        dst[static_cast<size_t>(r) * static_cast<size_t>(dst_stride) + static_cast<size_t>(c)] += src[idx];
+    }
 }
 
 static int next_pow2_clamped(int v) {
@@ -624,6 +850,39 @@ int tc_q4_gemm_bf16_in_f32_out(
     return static_cast<int>(hipGetLastError());
 }
 
+int tc_q4_gemm_multirow_bf16_in_f32_out(
+    const uint16_t* a_bf16,
+    const uint8_t* qdata,
+    const uint16_t* scales_bf16,
+    float* c_f32,
+    int rows,
+    int out_features,
+    int in_features,
+    void* stream_ptr
+) {
+    if (rows <= 0 || out_features <= 0 || in_features <= 0 || (in_features & 31) != 0) {
+        return static_cast<int>(hipErrorInvalidValue);
+    }
+    int blocks_x = (out_features + 7) / 8;
+    int blocks_y = (rows + TC_Q4_MAX_ROWS - 1) / TC_Q4_MAX_ROWS;
+    hipStream_t s = static_cast<hipStream_t>(stream_ptr);
+    hipLaunchKernelGGL(
+        k_q4_gemm_multirow_bf16_in_f32_out,
+        dim3(blocks_x, blocks_y),
+        dim3(128),
+        0,
+        s,
+        a_bf16,
+        reinterpret_cast<const uint32_t*>(qdata),
+        scales_bf16,
+        c_f32,
+        rows,
+        out_features,
+        in_features
+    );
+    return static_cast<int>(hipGetLastError());
+}
+
 int tc_dequant_q4_to_bf16(
     const uint8_t* qdata,
     const uint16_t* scales_bf16,
@@ -650,6 +909,50 @@ int tc_dequant_q4_to_bf16(
         reinterpret_cast<uint4*>(out_bf16),
         total_words
     );
+    return static_cast<int>(hipGetLastError());
+}
+
+int tc_cast_bf16_to_f32(
+    const uint16_t* in,
+    float* out,
+    int n,
+    void* stream_ptr
+) {
+    if (n <= 0) return 0;
+    hipStream_t s = static_cast<hipStream_t>(stream_ptr);
+    int threads = 256;
+    int blocks = (n + threads - 1) / threads;
+    hipLaunchKernelGGL(k_cast_bf16_to_f32, dim3(blocks), dim3(threads), 0, s, in, out, n);
+    return static_cast<int>(hipGetLastError());
+}
+
+int tc_argmax_f32_rows(
+    const float* logits,
+    int rows,
+    int n,
+    uint32_t* out_idx,
+    void* stream_ptr
+) {
+    if (rows <= 0 || n <= 0) return 0;
+    hipStream_t s = static_cast<hipStream_t>(stream_ptr);
+    hipLaunchKernelGGL(k_argmax_f32_rows, dim3(rows), dim3(256), 0, s, logits, n, out_idx);
+    return static_cast<int>(hipGetLastError());
+}
+
+int tc_add_strided_f32(
+    float* dst,
+    const float* src,
+    int rows,
+    int cols,
+    int dst_stride,
+    void* stream_ptr
+) {
+    int total = rows * cols;
+    if (total <= 0) return 0;
+    hipStream_t s = static_cast<hipStream_t>(stream_ptr);
+    int threads = 256;
+    int blocks = (total + threads - 1) / threads;
+    hipLaunchKernelGGL(k_add_strided_f32, dim3(blocks), dim3(threads), 0, s, dst, src, rows, cols, dst_stride);
     return static_cast<int>(hipGetLastError());
 }
 

@@ -1,0 +1,510 @@
+//! Unit tests for verified-task self-improvement primitives, micro-wave
+//! orchestration, expert checkpoint persistence, and daemon TRAIN/STATUS IPC.
+
+use std::fs;
+use std::path::PathBuf;
+use std::thread;
+
+use thinking_core::backend::CpuBackend;
+use thinking_core::engine::live_session::{LiveCoreSession, LiveInvariantGuard};
+use thinking_core::engine::micro_trainer::{run_micro_wave, MicroWaveEvaluator};
+use thinking_core::engine::self_improve::{
+    build_task_suite, decide_wave, kl_divergence_logits, log_softmax_inplace, RademacherStream,
+    TrainingTask, WaveReason,
+};
+use thinking_core::eval::gates::Tier1KlGate;
+use thinking_core::model::expert_checkpoint::{
+    decode_expert_checkpoint, encode_expert_checkpoint, ExpertBankKind, ExpertCheckpoint,
+    TopHalfExpertBank,
+};
+use thinking_core::model::gated_experts::GatedExpertBank;
+use thinking_core::model::parts::ThinkingCoreModel;
+use thinking_core::shell::daemon::{
+    send_command, DaemonGpuEvent, LocalDaemon,
+};
+use thinking_core::shell::expert_store::{load_expert_checkpoint, save_expert_checkpoint};
+use thinking_core::types::ModelConfig;
+
+fn byte_encoder(text: &str) -> Vec<u32> {
+    text.bytes().map(u32::from).collect()
+}
+
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn new(tag: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "thinking_core_{}_{}",
+            tag,
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn verified_tasks_are_deterministic_and_self_checking() {
+    let mut enc = byte_encoder;
+    let a = TrainingTask::from_seed(42, &mut enc);
+    let mut enc2 = byte_encoder;
+    let b = TrainingTask::from_seed(42, &mut enc2);
+    assert_eq!(a, b);
+    assert!(a.is_verified(), "canonical answer must verify against exact answer");
+    assert_eq!(a.answer_text, format!("{}<|im_end|>", a.expected));
+    let prompt_text = String::from_utf8(a.prompt_ids.iter().map(|&b| b as u8).collect()).unwrap();
+    assert!(prompt_text.contains("<|im_start|>assistant"));
+    assert!(
+        prompt_text.ends_with(TrainingTask::ANSWER_PREFILL),
+        "assistant turn must be primed with the answer prefill"
+    );
+    assert_eq!(
+        a.sequence().len(),
+        a.prompt_ids.len() + a.answer_ids.len(),
+        "teacher-forced sequence is prompt + answer"
+    );
+    assert!(a.answer_text.contains(&a.expected.to_string()));
+}
+
+#[test]
+fn task_suite_builds_requested_verified_tasks() {
+    let suite = build_task_suite(4, 100, byte_encoder);
+    assert_eq!(suite.len(), 4);
+    let ids: std::collections::HashSet<_> = suite.iter().map(|t| t.id.clone()).collect();
+    assert_eq!(ids.len(), 4, "task ids must be unique");
+    assert!(suite.iter().all(|t| t.is_verified() && !t.answer_ids.is_empty()));
+}
+
+#[test]
+fn rademacher_stream_is_deterministic_and_undo_is_exact() {
+    let mut a = vec![0.5f32; 64];
+    let mut b = vec![0.5f32; 64];
+    RademacherStream::new(9).apply(&mut a, 0.01);
+    RademacherStream::new(9).apply(&mut b, 0.01);
+    assert_eq!(a, b);
+    assert!(a.iter().any(|&v| v > 0.5) && a.iter().any(|&v| v < 0.5));
+
+    let mut c = a.clone();
+    RademacherStream::new(9).undo(&mut c, 0.01);
+    assert_eq!(c, vec![0.5f32; 64], "undo must exactly reverse apply");
+}
+
+#[test]
+fn wave_decision_enforces_improvement_and_kl_budget() {
+    let policy = thinking_core::engine::self_improve::MicroWavePolicy {
+        min_improvement: 1e-3,
+        kl_budget: 0.05,
+    };
+    assert_eq!(decide_wave(1.0, 0.99, 0.01, policy), WaveReason::Accepted);
+    assert_eq!(decide_wave(1.0, 0.9999, 0.01, policy), WaveReason::NoImprovement);
+    assert_eq!(decide_wave(0.9, 0.9, 0.06, policy), WaveReason::KlBreach);
+    assert_eq!(decide_wave(1.0, f32::NAN, 0.0, policy), WaveReason::NoImprovement);
+    assert_eq!(decide_wave(1.0, 0.5, f32::NAN, policy), WaveReason::NoImprovement);
+}
+
+#[test]
+fn kl_divergence_is_zero_for_identical_logits_and_rejects_bad_inputs() {
+    let logits = [0.5f32, -1.0, 2.0, 0.25];
+    assert!(kl_divergence_logits(&logits, &logits).unwrap() < 1e-6);
+    let shifted = [5.5f32, 4.0, 7.0, 5.25];
+    assert!(kl_divergence_logits(&logits, &shifted).unwrap() < 1e-6);
+    assert!(kl_divergence_logits(&logits, &[0.0, 1.0]).is_err());
+    assert!(kl_divergence_logits(&[f32::NAN], &[0.0]).is_err());
+    assert!(kl_divergence_logits(&[], &[]).is_err());
+}
+
+#[test]
+fn log_softmax_inplace_matches_closed_form() {
+    let mut row = [0.0f32, 0.0];
+    log_softmax_inplace(&mut row).unwrap();
+    assert!((row[0] - (-std::f32::consts::LN_2)).abs() < 1e-6);
+    assert!((row[0] - row[1]).abs() < 1e-6);
+    assert!(log_softmax_inplace(&mut [f32::INFINITY]).is_err());
+}
+
+struct MockEvaluator {
+    scores: Vec<f32>,
+    kl: f32,
+    perturbed: bool,
+    committed: bool,
+    restored: bool,
+    fail_eval: bool,
+    perturbs: usize,
+    restores: usize,
+}
+
+impl MockEvaluator {
+    fn new(scores: Vec<f32>, kl: f32) -> Self {
+        Self {
+            scores,
+            kl,
+            perturbed: false,
+            committed: false,
+            restored: false,
+            fail_eval: false,
+            perturbs: 0,
+            restores: 0,
+        }
+    }
+}
+
+impl MicroWaveEvaluator for MockEvaluator {
+    fn evaluate(&mut self) -> Result<thinking_core::engine::self_improve::WaveScore, String> {
+        if self.fail_eval {
+            return Err("simulated eval failure".to_string());
+        }
+        Ok(thinking_core::engine::self_improve::WaveScore::new(
+            self.scores.remove(0),
+            0,
+            4,
+        ))
+    }
+
+    fn kl_drift(&mut self) -> Result<f32, String> {
+        Ok(self.kl)
+    }
+
+    fn perturb(&mut self, _seed: u64) -> Result<(), String> {
+        self.perturbed = true;
+        self.perturbs += 1;
+        Ok(())
+    }
+
+    fn restore(&mut self) {
+        self.restored = true;
+        self.restores += 1;
+    }
+
+    fn commit(&mut self) {
+        self.committed = true;
+    }
+}
+
+#[test]
+fn antithetic_pair_commits_the_better_passing_side() {
+    let policy = thinking_core::engine::self_improve::MicroWavePolicy::default();
+    let mut accept = MockEvaluator::new(vec![1.2, 0.5, 0.5], 0.0);
+    let report = run_micro_wave(&mut accept, score(1.0, 0), policy, 7).unwrap();
+    assert!(report.accepted && accept.committed);
+    assert_eq!(accept.perturbs, 3, "two trials plus one re-apply");
+    assert_eq!(accept.restores, 2, "each trial is restored; accepted side re-applied after");
+    assert_eq!(report.candidate, 0.5);
+
+    let mut reject = MockEvaluator::new(vec![1.2, 1.3], 0.0);
+    let report = run_micro_wave(&mut reject, score(1.0, 0), policy, 7).unwrap();
+    assert!(!report.accepted && !reject.committed);
+    assert_eq!(reject.restores, 2);
+    assert_eq!(report.reason, WaveReason::NoImprovement);
+
+    let mut breach = MockEvaluator::new(vec![0.5, 0.5], 1.0);
+    let report = run_micro_wave(&mut breach, score(1.0, 0), policy, 7).unwrap();
+    assert_eq!(report.reason, WaveReason::KlBreach);
+    assert_eq!(breach.restores, 2, "KL breach must never keep a perturbation");
+}
+
+#[test]
+fn antithetic_trial_seeds_share_direction_and_flip_sign() {
+    use thinking_core::engine::self_improve::{direction_seed, direction_sign, trial_seed};
+
+    let plus = trial_seed(7, false);
+    let minus = trial_seed(7, true);
+    assert_ne!(plus, minus);
+    assert_eq!(direction_seed(plus), direction_seed(minus));
+    assert_eq!(direction_sign(plus), 1.0);
+    assert_eq!(direction_sign(minus), -1.0);
+}
+
+#[test]
+fn evaluation_error_restores_and_propagates() {
+    let mut ev = MockEvaluator::new(vec![], 0.0);
+    ev.fail_eval = true;
+    let err = run_micro_wave(
+        &mut ev,
+        score(1.0, 0),
+        thinking_core::engine::self_improve::MicroWavePolicy::default(),
+        7,
+    )
+    .unwrap_err();
+    assert!(err.contains("simulated eval failure"));
+    assert!(ev.restored && ev.restores == 1, "an errored wave must undo its perturbation");
+}
+
+fn score(nll: f32, matched: u32) -> thinking_core::engine::self_improve::WaveScore {
+    thinking_core::engine::self_improve::WaveScore::new(nll, matched, 4)
+}
+
+fn sample_bank(slots: usize) -> GatedExpertBank {
+    let mut bank = GatedExpertBank::new(8, 6, 2, 1, slots);
+    for (i, expert) in bank.experts.iter_mut().enumerate() {
+        expert.b.data.fill((i + 1) as f32 * 0.5);
+        expert.meta.routing_hits = i as u64;
+    }
+    bank.router_bias = (0..slots).map(|i| i as f32 * 0.25).collect();
+    bank
+}
+
+fn sample_checkpoint() -> ExpertCheckpoint {
+    ExpertCheckpoint {
+        waves: 3,
+        accepted: 2,
+        scale: 0.002,
+        banks: vec![
+            TopHalfExpertBank {
+                layer_idx: 18,
+                kind: ExpertBankKind::Q,
+                bank: sample_bank(2),
+            },
+            TopHalfExpertBank {
+                layer_idx: 18,
+                kind: ExpertBankKind::O,
+                bank: sample_bank(1),
+            },
+        ],
+    }
+}
+
+#[test]
+fn expert_checkpoint_roundtrip_preserves_every_field() {
+    let original = sample_checkpoint();
+    let bytes = encode_expert_checkpoint(&original);
+    let decoded = decode_expert_checkpoint(&bytes).unwrap();
+    assert_eq!(decoded, original);
+}
+
+#[test]
+fn expert_checkpoint_rejects_corruption_truncation_and_trailing_bytes() {
+    let bytes = encode_expert_checkpoint(&sample_checkpoint());
+    let mut corrupt = bytes.clone();
+    corrupt[20] ^= 0xFF;
+    assert!(decode_expert_checkpoint(&corrupt)
+        .unwrap_err()
+        .contains("checksum"));
+
+    assert!(decode_expert_checkpoint(&bytes[..bytes.len() - 4]).is_err());
+
+    let mut trailing = bytes.clone();
+    trailing.push(0);
+    assert!(decode_expert_checkpoint(&trailing).is_err());
+
+    let mut bad_magic = bytes.clone();
+    bad_magic[0] = b'X';
+    // Magic mutation also invalidates the checksum, which is the first defense.
+    assert!(decode_expert_checkpoint(&bad_magic).is_err());
+}
+
+#[test]
+fn expert_store_persists_and_falls_back_to_bak() {
+    let tmp = TempDirGuard::new("expert_store");
+    let path = tmp.0.join("experts.tc");
+    assert!(load_expert_checkpoint(&path).unwrap().is_none());
+
+    let first = sample_checkpoint();
+    save_expert_checkpoint(&path, &first).unwrap();
+    let mut second = first.clone();
+    second.waves = 9;
+    save_expert_checkpoint(&path, &second).unwrap();
+    assert_eq!(load_expert_checkpoint(&path).unwrap().unwrap(), second);
+
+    fs::write(&path, b"CORRUPT").unwrap();
+    let recovered = load_expert_checkpoint(&path).unwrap().unwrap();
+    assert_eq!(recovered, first, "corrupt primary must fall back to .bak");
+}
+
+#[test]
+fn daemon_train_and_status_events_round_trip() {
+    let daemon = LocalDaemon::bind_localhost(0).unwrap();
+    let addr = daemon.local_addr();
+    let handle = thread::spawn(move || {
+        let b = CpuBackend;
+        let cfg = ModelConfig::micro_test();
+        let mut model = ThinkingCoreModel::new_seeded(cfg, 4, 2);
+        let gate = Tier1KlGate::build(&b, &mut model, &[], 0.05, 3).unwrap();
+        let mut session = LiveCoreSession::new(model, gate, LiveInvariantGuard::default_v10(), 8);
+        daemon
+            .serve_with_writer_hook(&mut session, |ev, _| match ev {
+                DaemonGpuEvent::Train { waves } => Ok(format!("waves={waves} accepted=1 slots=2")),
+                DaemonGpuEvent::Status => Ok("train_waves=4 train_slots=2".to_string()),
+                _ => Ok(String::new()),
+            })
+            .unwrap();
+    });
+
+    let status = send_command(addr, "STATUS").unwrap();
+    assert!(
+        status.contains("version=0") && status.contains("train_waves=4 train_slots=2"),
+        "STATUS must append hook counters: {status}"
+    );
+    let train = send_command(addr, "TRAIN 3").unwrap();
+    assert_eq!(train, "OK waves=3 accepted=1 slots=2");
+    let defaulted = send_command(addr, "TRAIN").unwrap();
+    assert_eq!(defaulted, "OK waves=1 accepted=1 slots=2");
+
+    let _ = send_command(addr, "SHUTDOWN").unwrap();
+    handle.join().unwrap();
+}
+
+#[test]
+fn adaptive_scale_shrinks_on_reject_and_grows_on_accept() {
+    use thinking_core::engine::self_improve::AdaptivePerturbScale;
+
+    let mut s = AdaptivePerturbScale::new(0.01, 0.001, 0.04);
+    assert_eq!(s.current(), 0.01);
+    assert_eq!(s.on_rejected(), 0.005);
+    assert_eq!(s.on_rejected(), 0.0025);
+    assert_eq!(s.on_rejected(), 0.00125);
+    assert_eq!(s.on_rejected(), 0.001, "must clamp at the minimum");
+    assert_eq!(s.on_accepted(), 0.0015);
+    assert_eq!(s.on_accepted(), 0.00225);
+
+    let mut clamped = AdaptivePerturbScale::new(10.0, 0.001, 0.04);
+    assert_eq!(clamped.current(), 0.04, "initial value clamps to max");
+    for _ in 0..20 {
+        clamped.on_accepted();
+    }
+    assert_eq!(clamped.current(), 0.04, "growth must clamp at the maximum");
+
+    let reversed = AdaptivePerturbScale::new(0.01, 0.04, 0.001);
+    assert_eq!(reversed.current(), 0.01, "swapped bounds are normalized");
+}
+
+#[test]
+fn quality_gate_prefers_verified_answer_accuracy() {
+    use thinking_core::engine::self_improve::{
+        decide_wave_quality, MicroWavePolicy, WaveReason, WaveScore,
+    };
+
+    let policy = MicroWavePolicy {
+        min_improvement: 1e-3,
+        kl_budget: 0.05,
+    };
+    let base = WaveScore::new(5.0, 2, 8);
+    // More correct answer tokens wins even when NLL is worse.
+    assert_eq!(
+        decide_wave_quality(base, WaveScore::new(5.5, 4, 8), 0.01, policy),
+        WaveReason::Accepted
+    );
+    // Equal accuracy: NLL must clear the threshold.
+    assert_eq!(
+        decide_wave_quality(base, WaveScore::new(4.9995, 2, 8), 0.01, policy),
+        WaveReason::NoImprovement
+    );
+    assert_eq!(
+        decide_wave_quality(base, WaveScore::new(4.0, 2, 8), 0.01, policy),
+        WaveReason::Accepted
+    );
+    // Accuracy loss is never accepted, even with a much better NLL.
+    assert_eq!(
+        decide_wave_quality(base, WaveScore::new(1.0, 1, 8), 0.01, policy),
+        WaveReason::NoImprovement
+    );
+    // KL breach and NaN dominate any accuracy gain.
+    assert_eq!(
+        decide_wave_quality(base, WaveScore::new(5.0, 8, 8), 0.2, policy),
+        WaveReason::KlBreach
+    );
+    assert_eq!(
+        decide_wave_quality(base, WaveScore::new(f32::NAN, 8, 8), 0.0, policy),
+        WaveReason::NoImprovement
+    );
+    assert_eq!(WaveScore::new(1.0, 99, 8).matched, 8, "matched clamps to total");
+    assert_eq!(WaveScore::new(1.0, 0, 0).accuracy(), 0.0);
+}
+
+struct AccuracyOnly {
+    scores: Vec<(f32, u32)>,
+    perturbed: bool,
+    committed: bool,
+}
+
+impl MicroWaveEvaluator for AccuracyOnly {
+    fn evaluate(&mut self) -> Result<thinking_core::engine::self_improve::WaveScore, String> {
+        let (nll, matched) = self.scores.remove(0);
+        Ok(thinking_core::engine::self_improve::WaveScore::new(nll, matched, 4))
+    }
+
+    fn kl_drift(&mut self) -> Result<f32, String> {
+        Ok(0.0)
+    }
+
+    fn perturb(&mut self, _seed: u64) -> Result<(), String> {
+        self.perturbed = true;
+        Ok(())
+    }
+
+    fn restore(&mut self) {}
+
+    fn commit(&mut self) {
+        self.committed = true;
+    }
+}
+
+#[test]
+fn wave_commits_antithetic_side_with_higher_verified_accuracy() {
+    let mut ev = AccuracyOnly {
+        scores: vec![(5.0, 1), (5.5, 3), (5.5, 3)],
+        perturbed: false,
+        committed: false,
+    };
+    let baseline =
+        thinking_core::engine::self_improve::WaveScore::new(5.0, 1, 4);
+    let report = run_micro_wave(
+        &mut ev,
+        baseline,
+        thinking_core::engine::self_improve::MicroWavePolicy::default(),
+        11,
+    )
+    .unwrap();
+    assert!(report.accepted && ev.committed && ev.perturbed);
+    assert_eq!(report.baseline_matched, 1);
+    assert_eq!(report.candidate_matched, 3);
+    assert_eq!(report.answer_tokens, 4);
+    assert_eq!(report.accuracy_gain(), 2);
+}
+
+#[test]
+fn expert_checkpoint_roundtrip_preserves_adaptive_scale() {
+    use thinking_core::model::expert_checkpoint::{
+        decode_expert_checkpoint, encode_expert_checkpoint,
+    };
+    let mut cp = sample_checkpoint();
+    cp.scale = 0.0123;
+    let back = decode_expert_checkpoint(&encode_expert_checkpoint(&cp)).unwrap();
+    assert_eq!(back.scale, 0.0123);
+
+    cp.scale = f32::NAN;
+    assert!(decode_expert_checkpoint(&encode_expert_checkpoint(&cp)).is_err());
+    cp.scale = -0.5;
+    assert!(decode_expert_checkpoint(&encode_expert_checkpoint(&cp)).is_err());
+}
+
+#[test]
+fn wave15_m2_nan_log_softmax_kl_neg_inf_and_checkpoint_finiteness_guards() {
+    let mut row = vec![1.0f32, f32::NAN, 0.5];
+    assert!(
+        log_softmax_inplace(&mut row).is_err(),
+        "log_softmax_inplace must reject NaN even when finite values are present"
+    );
+
+    let kl = kl_divergence_logits(&[f32::NEG_INFINITY, 2.0, 1.0], &[0.0, 2.0, 1.0]).unwrap();
+    assert!(kl.is_finite() && kl >= 0.0, "p=-inf must contribute 0*log(0/q)=0");
+    assert!(kl_divergence_logits(&[1.0, f32::NAN], &[1.0, 1.0]).is_err());
+
+    let mut cp = sample_checkpoint();
+    cp.banks[0].bank.experts[0].b.data[0] = f32::NAN;
+    assert!(
+        decode_expert_checkpoint(&encode_expert_checkpoint(&cp)).is_err(),
+        "decode_expert_checkpoint must reject non-finite expert B weights"
+    );
+
+    let mut cp_long = sample_checkpoint();
+    cp_long.banks[0].bank.experts[0].meta.label = "x".repeat(100);
+    let back = decode_expert_checkpoint(&encode_expert_checkpoint(&cp_long)).unwrap();
+    assert_eq!(back.banks[0].bank.experts[0].meta.label.len(), 64);
+}

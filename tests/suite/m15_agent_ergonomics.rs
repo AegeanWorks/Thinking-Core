@@ -167,9 +167,33 @@ fn cli_ask_error_contract_and_up_flag_validation() {
             err.contains("Why:") && err.contains("Fix:"),
             "missing Why/Fix for non-ROCm up --model: {err}"
         );
+
+        let train_no_rocm = Command::new(bin)
+            .args(["up", "--train"])
+            .output()
+            .expect("failed executing thinking-core up --train");
+        assert_eq!(
+            train_no_rocm.status.code(),
+            Some(2),
+            "expected exit 2 for up --train on non-ROCm build"
+        );
+        let train_err = String::from_utf8_lossy(&train_no_rocm.stderr);
+        assert!(
+            train_err.contains("Why:") && train_err.contains("Fix:"),
+            "missing Why/Fix for non-ROCm up --train: {train_err}"
+        );
     }
 
-    // 3. `ask` against a stub daemon returning `ERR ...` must exit 1 and emit valid JSON in --json mode.
+    // 3. `train` with no daemon must exit 1 with Why:/Fix: (never a silent success).
+    let no_daemon = Command::new(bin)
+        .args(["train", "7879"])
+        .output()
+        .expect("failed executing thinking-core train");
+    assert_eq!(no_daemon.status.code(), Some(1));
+    let no_daemon_err = String::from_utf8_lossy(&no_daemon.stderr);
+    assert!(no_daemon_err.contains("Why:") && no_daemon_err.contains("Fix:"));
+
+    // 4. `ask` against a stub daemon returning `ERR ...` must exit 1 and emit valid JSON in --json mode.
     let daemon = LocalDaemon::bind_localhost(0).expect("bind ephemeral localhost daemon");
     let addr = daemon.local_addr();
     let handle = std::thread::spawn(move || {

@@ -15,3 +15,6 @@ mod m13_loader_tokenizer_sampler;
 mod m14_fsm_audit_wave2;
 mod m15_agent_ergonomics;
 mod m16_q4_quant;
+mod m17_pld_spec_decode;
+mod m18_conversation_stream;
+mod m19_self_improve;

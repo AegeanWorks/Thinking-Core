@@ -2,6 +2,9 @@
 
 pub mod actions;
 pub mod daemon;
+pub mod expert_store;
+#[cfg(feature = "rocm")]
+pub mod gpu_train;
 pub mod io;
 pub mod model_loader;
 pub mod store;

@@ -614,6 +614,7 @@ fn try_load_gpu_q4_from_cache(
             q_experts: GatedExpertBank::new(d, q_dim, expert_rank, 2, initial_slots),
             o_experts: GatedExpertBank::new(q_dim, d, expert_rank, 2, initial_slots),
             mlp_experts: GatedExpertBank::new(d, d, expert_rank, 2, initial_slots),
+            gpu_experts: Default::default(),
         });
     }
 
@@ -793,6 +794,7 @@ pub fn load_gpu_resident(
             q_experts: GatedExpertBank::new(d, q_dim, expert_rank, 2, initial_slots),
             o_experts: GatedExpertBank::new(q_dim, d, expert_rank, 2, initial_slots),
             mlp_experts: GatedExpertBank::new(d, d, expert_rank, 2, initial_slots),
+            gpu_experts: Default::default(),
         });
     }
 

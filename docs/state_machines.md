@@ -174,10 +174,10 @@ Composed from `(arbiter.state(), wave_state, weight_version, active_slot, kv_epo
 ## 12. Implicit GPU Lifecycle FSM: `GpuDecodeGraph` & `GpuWorkspace` (`src/backend_rocm.rs`)
 
 ### States
-- `Uncaptured` → `Capturing(stream)` → `Instantiated { ws_generation, caches_ptr, caches_len, first_k_ptr }` → `Invalidated (buffer tuple mismatch)` → `Recaptured` / `Dropped`.
+- `Uncaptured` → `Capturing(stream)` → `Instantiated { ws_generation, caches_ptr, caches_len, caches_hash, expert_revision_hash }` → `Invalidated (buffer/expert tuple mismatch)` → `Recaptured` / `Dropped`.
 
 ### Invariants
-1. **Zero Dangling GPU Pointers:** `GpuWorkspace` carries a monotonic `generation: u64` incremented on every reallocation (`ensure_rows`). `GpuDecodeGraph` records `(ws_generation, caches_ptr, caches_len, first_k_ptr)` at capture time; `forward_decode_graphed` refuses to launch (`Err`) if `ws` reallocates or `caches` moves/reallocates/changes length, preventing GPU use-after-free.
+1. **Zero Dangling GPU Pointers & Fresh Experts:** `GpuWorkspace` carries a monotonic `generation: u64`; each `GpuLayerKvCache` carries `cache_gen: u64`. `GpuDecodeGraph` hashes all layers' `(cache_gen, k_buf, v_buf)` + `expert_revision_hash`; `forward_decode_graphed` refuses to launch (`Err`) if `ws` reallocates, any layer's cache moves/changes, or any active expert revision/mirror changes. Pre-RoPE `q_experts` accumulate strided into `ws.d_qkv` (`beta=1`).
 2. **Clean Capture Unwind:** If any error occurs during `hipStreamBeginCapture`, `capture_decode_graph` MUST call `hipStreamEndCapture` (destroying any partial graph) and restore `rocblas_set_stream(handle, null)` before destroying `stream`.
 3. **Decode Cache Reset & Prefix Reuse:** Calling `forward_decode_graphed` with `start_pos == 0` resets `cache.seq_len` to `1` instead of retaining stale length from a previous prompt. In `up --model`, `cached_prompt_tokens` is cleared *before* prefix-truncated prefill, ALL layers are verified (`caches.iter().all(|c| c.seq_len >= reuse)`), and `cached_prompt_tokens` is restored only after prefill succeeds.
 
@@ -193,7 +193,6 @@ Composed from `(arbiter.state(), wave_state, weight_version, active_slot, kv_epo
 2. **Stale Weight Invalidation:** `Q4CacheHeader` embeds `source_fingerprint: u64` (sorted `.safetensors` filenames + byte lengths + mtimes) alongside model geometry so updated weights of the same shape automatically invalidate the cache.
 3. **Fail-Closed Integrity:** Partial writes, truncated files, or checksum mismatches clean up `.tmp` via `Drop` and fall back cleanly to parallel BF16 quantization.
 
----
 
 ## Confirmed Reachable Bugs (Prioritized by Impact — All Fixed)
 
@@ -219,3 +218,47 @@ Composed from `(arbiter.state(), wave_state, weight_version, active_slot, kv_epo
 | **W4–7** | **P1** | **10** | `Q4CacheHeader` (`quant.rs`): geometry-only check served stale Q4 cache when safetensors weights updated in-place. | `Q4_CACHE_VERSION=2`, `m16_q4_quant` |
 | **W4–7** | **P1** | **11** | `LocalDaemon` `GROW` (`daemon.rs`): mutated `session` before GPU hook; failed GPU `GROW` left `session` desynced from `gpu_model`. | `validate_grow_expert_slot`, `m14_fsm_audit_wave2` |
 | **W4–7** | **P1** | **11** | `up --model` prefix KV reuse (`main.rs`): checked only `caches.first().seq_len` instead of all layers (`caches.iter().all`). | `main.rs` |
+
+
+## 14. Implicit FSM: Greedy PLD Speculative Decode (`src/engine/spec_decode.rs`)
+
+- Draft controller `Enabled` <-> `Cooldown(16)`; each step yields a `GreedyVerdict`.
+
+1. `accepted` = first mismatch index; `keep_rows = accepted + 1`; `next_token = predictions[accepted]`.
+2. KV truncates to `start_pos + 1 + accepted`; rejected rows never influence decode; EOS is never emitted.
+3. Draft windows clamp to `max_kv_rows - start_pos - 1`, so `1 + gamma` never overflows.
+4. Profit gate: `valid <= 2` requires all accepted; `valid >= 3` requires 2. Unprofitable -> cooldown 16.
+5. `m in 2..=8` uses the shared-weight multirow Q4 kernel; `m = 1` GEMV; `m >= 9` dequant + Tensor Cores.
+
+| From | Event | To |
+| :--- | :--- | :--- |
+| Enabled | profitable verify | Enabled (emit `1 + accepted`) |
+| Enabled | unprofitable verify | Cooldown(16) |
+| Cooldown(n > 1) | step | Cooldown(n - 1) |
+| Cooldown(1) | step | Enabled |
+
+
+## 15. Implicit FSM: Chat Transcript & Streaming (`engine/conversation.rs`, `shell/daemon.rs`)
+
+- Transcript `Fresh(header) -> UserTurnOpen -> AssistantDone`; reset on `RESET`, think toggle, or budget overflow.
+- `verified_len` counts KV-backed IDs only; assistant end and pending token re-prefill.
+- Budget reset when `len + max_tokens + gamma + 8 > max_seq`; drafts clamp to remaining KV.
+- Stream only complete UTF-8 prefixes and one `END`; any error restores the transcript snapshot.
+
+
+## 16. Implicit FSM: Verified-Task GPU Micro-Wave (`engine/micro_trainer.rs`, `shell/gpu_train.rs`)
+
+`Idle -> Trial(+scale) -> Trial(-scale) -> Rescore(best) -> Committed | Restored`; `Persisted` only after `Committed`.
+
+1. **Verified data:** rotating procedural tasks with exact integer answers; prompt + canonical answer are teacher-forced.
+2. **Exact reversibility:** trials restore from exact `b.data` snapshots (zero `f32` cancellation drift); persist failures unwind memory and counters.
+3. **Quality gate:** verified-answer argmax accuracy is primary; NLL tie-breaks equal accuracy. Both step KL and cumulative Wave-0 anchor KL <= budget; NaN never accepts.
+4. **Isolation:** separate training KV caches/workspace; `TRAIN` operates on live in-memory slots (never clobbering `GROW`), invalidates `cached_prompt_tokens` and `GpuDecodeGraph` on accept, and `ROLLBACK` resets slot-0 + removes `experts.tc`.
+5. **Checkpoint safety:** `TCEXP` magic + checksum + shape checks; atomic write with `.bak`; startup warns, never serves corrupt experts.
+
+| From | Event | To |
+| :--- | :--- | :--- |
+| Idle | `turn % every == 0` or `TRAIN` | Perturbed |
+| Perturbed | score + KL accepted | Committed (persist; new baseline) |
+| Perturbed | rejected or KL breach | Restored (bit-exact) |
+| Perturbed | eval/KL error | Restored + error reported |

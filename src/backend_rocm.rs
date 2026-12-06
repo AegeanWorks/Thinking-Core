@@ -19,6 +19,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static WORKSPACE_GEN_SEQ: AtomicU64 = AtomicU64::new(1);
 
+/// Maximum expert rank supported by the device-resident single-slot fast path.
+const MAX_EXPERT_RANK: usize = 1024;
+
 type HipError = c_int;
 type RocblasStatus = c_int;
 type RocblasHandle = *mut c_void;
@@ -173,7 +176,38 @@ extern "C" {
         out_idx: *mut u32,
         stream: *mut c_void,
     ) -> HipError;
+    fn tc_argmax_f32_rows(
+        logits: *const f32,
+        rows: c_int,
+        n: c_int,
+        out_idx: *mut u32,
+        stream: *mut c_void,
+    ) -> HipError;
+    fn tc_cast_bf16_to_f32(
+        in_bf16: *const u16,
+        out_f32: *mut f32,
+        n: c_int,
+        stream: *mut c_void,
+    ) -> HipError;
+    fn tc_add_strided_f32(
+        dst: *mut f32,
+        src: *const f32,
+        rows: c_int,
+        cols: c_int,
+        dst_stride: c_int,
+        stream: *mut c_void,
+    ) -> HipError;
     fn tc_q4_gemm_bf16_in_f32_out(
+        a_bf16: *const u16,
+        qdata: *const u8,
+        scales_bf16: *const u16,
+        c_f32: *mut f32,
+        rows: c_int,
+        out_features: c_int,
+        in_features: c_int,
+        stream: *mut c_void,
+    ) -> HipError;
+    fn tc_q4_gemm_multirow_bf16_in_f32_out(
         a_bf16: *const u16,
         qdata: *const u8,
         scales_bf16: *const u16,
@@ -442,6 +476,30 @@ impl DeviceBuf {
         Ok(val)
     }
 
+    pub fn copy_to_u32_slice(&self, out: &mut [u32]) -> Result<(), String> {
+        let bytes = std::mem::size_of_val(out);
+        if bytes > self.bytes {
+            return Err(format!(
+                "DeviceBuf u32 copy overflow: requested {bytes} bytes, capacity {}",
+                self.bytes
+            ));
+        }
+        if bytes > 0 {
+            check_hip(
+                unsafe {
+                    hipMemcpy(
+                        out.as_mut_ptr().cast::<c_void>(),
+                        self.ptr as *const c_void,
+                        bytes,
+                        HIP_MEMCPY_DEVICE_TO_HOST,
+                    )
+                },
+                "hipMemcpy(D2H u32 slice)",
+            )?;
+        }
+        Ok(())
+    }
+
     pub fn vram_bytes(&self) -> usize {
         self.bytes
     }
@@ -584,24 +642,49 @@ impl From<GpuQ4Matrix> for GpuLinearWeight {
 }
 
 /// RAII captured static HIP Graph for 1-submission 36-layer `M=1` decode on RX 9060 XT.
-/// Tracks `(ws_generation, caches_ptr, caches_len, first_k_ptr)` so stale graphs after
-/// `GpuWorkspace` reallocation or KV cache replacement can NEVER launch against freed VRAM!
+/// Tracks `(ws_generation, caches_ptr, caches_len, caches_hash, expert_revision_hash)` so stale
+/// graphs after `GpuWorkspace` reallocation, ANY layer's KV cache replacement, or expert updates
+/// can NEVER launch against freed VRAM or stale adapter weights!
 pub struct GpuDecodeGraph {
     stream: HipStream,
     graph_exec: HipGraphExec,
     ws_generation: u64,
     caches_ptr: usize,
     caches_len: usize,
-    first_k_ptr: usize,
+    caches_hash: u64,
+    expert_revision_hash: u64,
 }
 
 impl GpuDecodeGraph {
+    fn compute_caches_hash(caches: &[GpuLayerKvCache]) -> u64 {
+        let mut h: u64 = 0xcbf29ce484222325;
+        let mut mix = |v: u64| {
+            h ^= v;
+            h = h.wrapping_mul(0x100000001b3);
+        };
+        for c in caches {
+            mix(c.cache_gen);
+            mix(c.k_buf.ptr as u64);
+            mix(c.v_buf.ptr as u64);
+        }
+        h
+    }
+
     pub fn matches_buffers(&self, ws: &GpuWorkspace, caches: &[GpuLayerKvCache]) -> bool {
-        let first_k = caches.first().map_or(0, |c| c.k_buf.ptr as usize);
         self.ws_generation == ws.generation()
             && self.caches_ptr == caches.as_ptr() as usize
             && self.caches_len == caches.len()
-            && self.first_k_ptr == first_k
+            && self.caches_hash == Self::compute_caches_hash(caches)
+    }
+
+    pub fn matches_model(
+        &self,
+        ws: &GpuWorkspace,
+        caches: &[GpuLayerKvCache],
+        model: &GpuResidentModel,
+    ) -> bool {
+        self.matches_buffers(ws, caches)
+            && self.expert_revision_hash == model.expert_revision_hash()
     }
 }
 
@@ -731,7 +814,27 @@ impl RocmBackend {
         m: usize,
         stream: HipStream,
     ) -> Result<(), String> {
-        // For prefill (M >= 4), dequantize Q4 once into reusable BF16 scratch and run RDNA 4 Tensor Cores!
+        // Speculative verification (1 + gamma rows) shares one Q4 weight pass: each
+        // block keeps up to 8 rows so a 5-row PLD batch reads the weights once.
+        if (2..=8).contains(&m) {
+            return check_hip(
+                unsafe {
+                    tc_q4_gemm_multirow_bf16_in_f32_out(
+                        d_x_bf16.cast::<u16>(),
+                        mat.qdata_buf.ptr.cast::<u8>(),
+                        mat.scales_buf.ptr.cast::<u16>(),
+                        d_out_f32.cast::<f32>(),
+                        m as c_int,
+                        mat.out_features as c_int,
+                        mat.in_features as c_int,
+                        stream,
+                    )
+                },
+                "tc_q4_gemm_multirow_bf16_in_f32_out",
+            );
+        }
+        // For large prefill (M >= 9), dequantize Q4 once into reusable BF16 scratch and
+        // run RDNA 4 Tensor Cores; the BF16 copy then amortizes across many rows.
         if m >= 4 {
             let w_bytes = mat.out_features * mat.in_features * 2;
             Self::ensure_scratch(&self.scratch_dequant_bf16, w_bytes)?;
@@ -928,8 +1031,197 @@ impl RocmBackend {
         }
         Ok(idx)
     }
+
+    /// Row-major F32 GEMM on device buffers via column-major rocBLAS (`C = A @ B + beta * C`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn sgemm_f32_dev_ex(
+        &self,
+        d_a: &DeviceBuf,
+        d_b: &DeviceBuf,
+        d_c: &DeviceBuf,
+        m: usize,
+        k: usize,
+        n: usize,
+        beta: f32,
+        ldc: usize,
+    ) -> Result<(), String> {
+        if m == 0 || k == 0 || n == 0 {
+            return Ok(());
+        }
+        let alpha: f32 = 1.0;
+        check_rocblas(
+            unsafe {
+                rocblas_sgemm(
+                    self.handle,
+                    ROCBLAS_OPERATION_NONE,
+                    ROCBLAS_OPERATION_NONE,
+                    n as c_int,
+                    m as c_int,
+                    k as c_int,
+                    &alpha,
+                    d_b.ptr.cast::<f32>(),
+                    n as c_int,
+                    d_a.ptr.cast::<f32>(),
+                    k as c_int,
+                    &beta,
+                    d_c.ptr.cast::<f32>(),
+                    ldc as c_int,
+                )
+            },
+            "rocblas_sgemm(expert)",
+        )
+    }
+
+    /// Row-major F32 GEMM on device buffers via column-major rocBLAS (stream-ordered, `beta = 0`).
+    pub fn sgemm_f32_dev(
+        &self,
+        d_a: &DeviceBuf,
+        d_b: &DeviceBuf,
+        d_c: &DeviceBuf,
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> Result<(), String> {
+        self.sgemm_f32_dev_ex(d_a, d_b, d_c, m, k, n, 0.0, n)
+    }
 }
 
+impl GpuSingleSlotExpert {
+    fn from_bank(bank: &GatedExpertBank) -> Result<Self, String> {
+        if bank.experts.len() != 1 {
+            return Err(format!(
+                "GPU single-slot expert expects 1 slot, got {}.",
+                bank.experts.len()
+            ));
+        }
+        if bank.rank == 0 || bank.rank > MAX_EXPERT_RANK {
+            return Err(format!(
+                "GPU expert rank {} is outside 1..={MAX_EXPERT_RANK}.",
+                bank.rank
+            ));
+        }
+        let expert = &bank.experts[0];
+        if expert.a.rows != bank.in_dim
+            || expert.a.cols != bank.rank
+            || expert.b.rows != bank.rank
+            || expert.b.cols != bank.out_dim
+        {
+            return Err(format!(
+                "GPU single-slot expert tensor shape mismatch: A=[{}x{}] B=[{}x{}], expected [{}x{}] and [{}x{}].",
+                expert.a.rows, expert.a.cols, expert.b.rows, expert.b.cols,
+                bank.in_dim, bank.rank, bank.rank, bank.out_dim
+            ));
+        }
+        let d_a = DeviceBuf::from_f32_slice(&expert.a.data)?;
+        let d_b = DeviceBuf::from_f32_slice(&expert.b.data)?;
+        Ok(Self {
+            revision: bank.revision,
+            in_dim: bank.in_dim,
+            out_dim: bank.out_dim,
+            rank: bank.rank,
+            d_a,
+            d_b,
+        })
+    }
+
+    fn matches(&self, bank: &GatedExpertBank) -> bool {
+        self.revision == bank.revision
+            && self.in_dim == bank.in_dim
+            && self.out_dim == bank.out_dim
+            && self.rank == bank.rank
+    }
+
+    /// `x_bf16[rows, in] @ A[in, rank] @ B[rank, out]` on `stream` (writes into `d_out`).
+    fn delta_into(
+        &self,
+        gpu: &RocmBackend,
+        d_x_bf16: &DeviceBuf,
+        scratch: (&DeviceBuf, &DeviceBuf, &DeviceBuf),
+        rows: usize,
+        stream: *mut c_void,
+    ) -> Result<(), String> {
+        let (d_x_f32, d_hidden, d_out) = scratch;
+        check_hip(
+            unsafe {
+                tc_cast_bf16_to_f32(
+                    d_x_bf16.ptr.cast::<u16>(),
+                    d_x_f32.ptr.cast::<f32>(),
+                    (rows * self.in_dim) as c_int,
+                    stream,
+                )
+            },
+            "tc_cast_bf16_to_f32(expert)",
+        )?;
+        gpu.sgemm_f32_dev(d_x_f32, &self.d_a, d_hidden, rows, self.in_dim, self.rank)?;
+        gpu.sgemm_f32_dev(d_hidden, &self.d_b, d_out, rows, self.rank, self.out_dim)
+    }
+
+    /// Accumulates `x_bf16[rows, in] @ A @ B` directly into `d_target_f32` (`beta = 1.0`,
+    /// eliminating a separate `tc_add_residual_f32` launch per expert bank).
+    fn accumulate_into(
+        &self,
+        gpu: &RocmBackend,
+        d_x_bf16: &DeviceBuf,
+        scratch: (&DeviceBuf, &DeviceBuf),
+        target: (&DeviceBuf, usize),
+        rows: usize,
+        stream: *mut c_void,
+    ) -> Result<(), String> {
+        let (d_x_f32, d_hidden) = scratch;
+        let (d_target_f32, target_stride) = target;
+        check_hip(
+            unsafe {
+                tc_cast_bf16_to_f32(
+                    d_x_bf16.ptr.cast::<u16>(),
+                    d_x_f32.ptr.cast::<f32>(),
+                    (rows * self.in_dim) as c_int,
+                    stream,
+                )
+            },
+            "tc_cast_bf16_to_f32(expert)",
+        )?;
+        gpu.sgemm_f32_dev(d_x_f32, &self.d_a, d_hidden, rows, self.in_dim, self.rank)?;
+        gpu.sgemm_f32_dev_ex(
+            d_hidden,
+            &self.d_b,
+            d_target_f32,
+            rows,
+            self.rank,
+            self.out_dim,
+            1.0,
+            target_stride,
+        )
+    }
+}
+/// Test-only parity helper: runs the single-slot device fast path and returns the delta.
+#[doc(hidden)]
+pub fn gpu_single_slot_expert_delta_parity(
+    gpu: &RocmBackend,
+    bank: &GatedExpertBank,
+    x: &Tensor2D,
+) -> Result<Tensor2D, String> {
+    let dev = GpuSingleSlotExpert::from_bank(bank)?;
+    let x_bf16: Vec<u16> = x.data.iter().map(|&v| f32_to_bf16(v)).collect();
+    let d_x = DeviceBuf::alloc_bytes(x_bf16.len() * 2)?;
+    d_x.upload_u16_slice(&x_bf16)?;
+    let d_xf32 = DeviceBuf::alloc_bytes(x.data.len() * 4)?;
+    let d_hidden = DeviceBuf::alloc_bytes(x.rows * bank.rank * 4)?;
+    let d_out = DeviceBuf::alloc_bytes(x.rows * bank.out_dim * 4)?;
+    dev.delta_into(
+        gpu,
+        &d_x,
+        (&d_xf32, &d_hidden, &d_out),
+        x.rows,
+        ptr::null_mut(),
+    )?;
+    check_hip(
+        unsafe { hipDeviceSynchronize() },
+        "hipDeviceSynchronize(expert parity)",
+    )?;
+    let mut out = vec![0.0f32; x.rows * bank.out_dim];
+    d_out.copy_to_f32_slice(&mut out)?;
+    Tensor2D::new(x.rows, bank.out_dim, out)
+}
 impl Drop for RocmBackend {
     fn drop(&mut self) {
         if !self.handle.is_null() {
@@ -1030,8 +1322,11 @@ impl TensorBackend for RocmBackend {
     }
 }
 
+static CACHE_GEN_SEQ: AtomicU64 = AtomicU64::new(1);
+
 /// Pre-allocated GPU-resident per-layer KV cache (`[max_seq, kv_dim]` f32 for K and V).
 pub struct GpuLayerKvCache {
+    cache_gen: u64,
     k_buf: DeviceBuf,
     v_buf: DeviceBuf,
     pub max_seq: usize,
@@ -1046,6 +1341,7 @@ impl GpuLayerKvCache {
             .and_then(|n| n.checked_mul(std::mem::size_of::<f32>()))
             .ok_or_else(|| "GpuLayerKvCache size overflow.".to_string())?;
         Ok(Self {
+            cache_gen: CACHE_GEN_SEQ.fetch_add(1, Ordering::Relaxed),
             k_buf: DeviceBuf::alloc_bytes(bytes)?,
             v_buf: DeviceBuf::alloc_bytes(bytes)?,
             max_seq,
@@ -1068,6 +1364,9 @@ impl GpuLayerKvCache {
     }
 }
 
+/// Max rows batched in a single `lm_head` projection (`8 * 128K * 4 = 4 MiB` bounded VRAM).
+const LM_HEAD_BATCH_CHUNK: usize = 8;
+
 /// Reusable GPU-resident activation scratchpad shared across all 36 layers (zero per-token allocs).
 pub struct GpuWorkspace {
     generation: u64,
@@ -1082,9 +1381,17 @@ pub struct GpuWorkspace {
     d_swiglu_bf16: DeviceBuf,
     d_mlp: DeviceBuf,
     d_expert_delta: DeviceBuf,
+    /// F32 scratch for BF16 activations entering expert GEMMs.
+    d_xf32: DeviceBuf,
+    /// Expert hidden `[rows x rank]` scratch.
+    d_expert_hidden: DeviceBuf,
     d_last_h_bf16: DeviceBuf,
     d_logits: DeviceBuf,
+    /// Bounded batched logits `[LM_HEAD_BATCH_CHUNK, vocab]` for PLD & training `lm_head` batching.
+    d_logits_batch: DeviceBuf,
     d_argmax: DeviceBuf,
+    /// Batched argmax indices `[LM_HEAD_BATCH_CHUNK]` for PLD verification.
+    d_argmax_batch: DeviceBuf,
     /// 2-int GPU metadata `[start_pos, kv_len]` updated per decode step for static HIP Graphs.
     d_pos_len: DeviceBuf,
 }
@@ -1110,9 +1417,18 @@ impl GpuWorkspace {
             d_swiglu_bf16: DeviceBuf::alloc_bytes(rows * inter * 2)?,
             d_mlp: DeviceBuf::alloc_bytes(rows * d * 4)?,
             d_expert_delta: DeviceBuf::alloc_bytes(rows * d.max(q_dim) * 4)?,
+            d_xf32: DeviceBuf::alloc_bytes(rows * d.max(q_dim) * 4)?,
+            d_expert_hidden: DeviceBuf::alloc_bytes(rows * MAX_EXPERT_RANK * 4)?,
             d_last_h_bf16: DeviceBuf::alloc_bytes(d * 2)?,
             d_logits: DeviceBuf::alloc_bytes(cfg.vocab_size * 4)?,
+            d_logits_batch: DeviceBuf::alloc_bytes(
+                cfg.vocab_size
+                    .checked_mul(LM_HEAD_BATCH_CHUNK)
+                    .and_then(|n| n.checked_mul(4))
+                    .ok_or_else(|| "GpuWorkspace batched logits size overflow.".to_string())?,
+            )?,
             d_argmax: DeviceBuf::alloc_bytes(4)?,
+            d_argmax_batch: DeviceBuf::alloc_bytes(LM_HEAD_BATCH_CHUNK * 4)?,
             d_pos_len: DeviceBuf::alloc_bytes(8)?,
         })
     }
@@ -1151,51 +1467,189 @@ pub struct GpuTransformerBlock {
     pub q_experts: GatedExpertBank,
     pub o_experts: GatedExpertBank,
     pub mlp_experts: GatedExpertBank,
+    /// Lazily built device mirrors for single-slot expert banks.
+    pub gpu_experts: GpuBlockExpertCache,
 }
 
+/// Device mirrors for the three expert banks of one block.
+#[derive(Default)]
+pub struct GpuBlockExpertCache {
+    pub q: Option<GpuSingleSlotExpert>,
+    pub o: Option<GpuSingleSlotExpert>,
+    pub mlp: Option<GpuSingleSlotExpert>,
+}
+
+/// Device copy of one single-slot expert used by the no-round-trip fast path.
+pub struct GpuSingleSlotExpert {
+    revision: u64,
+    in_dim: usize,
+    out_dim: usize,
+    rank: usize,
+    d_a: DeviceBuf,
+    d_b: DeviceBuf,
+}
 struct ExpertDeltaDims {
     rows: usize,
     in_dim: usize,
     out_dim: usize,
 }
 
-fn apply_gpu_expert_delta(
-    bank: &mut GatedExpertBank,
-    d_in_bf16: &DeviceBuf,
+struct ExpertDeltaTarget<'a> {
+    d_in_bf16: &'a DeviceBuf,
+    d_target_f32: &'a DeviceBuf,
+    target_stride: usize,
     dims: ExpertDeltaDims,
-    d_target_f32: &DeviceBuf,
-    d_delta: &DeviceBuf,
+}
+
+fn bank_can_graph_decode(bank: &GatedExpertBank) -> bool {
+    !bank.has_nonzero_output() || (bank.experts.len() == 1 && bank.masked_slot.is_none())
+}
+
+fn ensure_single_slot_device_mirror(
+    bank: &GatedExpertBank,
+    dev: &mut Option<GpuSingleSlotExpert>,
+) -> Result<(), String> {
+    if !bank.has_nonzero_output() {
+        return Ok(());
+    }
+    if bank.experts.len() != 1 || bank.masked_slot.is_some() {
+        return Err(
+            "Single-slot GPU expert mirror requires 1 unmasked expert slot.".to_string(),
+        );
+    }
+    let rebuild = dev.as_ref().is_none_or(|d| !d.matches(bank));
+    if rebuild {
+        *dev = Some(GpuSingleSlotExpert::from_bank(bank)?);
+    }
+    Ok(())
+}
+
+/// Stream-capture-safe single-slot GPU expert delta (zero host alloc, zero host memcpy).
+fn apply_gpu_expert_delta_graphed(
+    bank: &GatedExpertBank,
+    dev: Option<&GpuSingleSlotExpert>,
+    gpu: &RocmBackend,
+    target: ExpertDeltaTarget<'_>,
+    ws: &GpuWorkspace,
     stream: *mut c_void,
 ) -> Result<(), String> {
     if !bank.has_nonzero_output() {
         return Ok(());
     }
-    let mut raw_in = vec![0u16; dims.rows * dims.in_dim];
-    d_in_bf16.copy_to_u16_slice(&mut raw_in)?;
+    let dev = dev.ok_or_else(|| {
+        "GPU single-slot expert mirror missing during HIP Graph capture; call prepare_gpu_experts first."
+            .to_string()
+    })?;
+    if !dev.matches(bank) {
+        return Err(
+            "GPU single-slot expert mirror stale during HIP Graph capture; call prepare_gpu_experts first."
+                .to_string(),
+        );
+    }
+    if dev.in_dim != target.dims.in_dim || dev.out_dim != target.dims.out_dim {
+        return Err(format!(
+            "GPU expert dims [{in}x{out}] do not match activation [{rin}x{rout}].",
+            in = dev.in_dim,
+            out = dev.out_dim,
+            rin = target.dims.in_dim,
+            rout = target.dims.out_dim
+        ));
+    }
+    dev.accumulate_into(
+        gpu,
+        target.d_in_bf16,
+        (&ws.d_xf32, &ws.d_expert_hidden),
+        (target.d_target_f32, target.target_stride),
+        target.dims.rows,
+        stream,
+    )
+}
+
+/// Adds one expert-bank delta to `d_target_f32`.
+///
+/// Single-slot unmasked banks (the trained fast path) run entirely on the GPU:
+/// BF16->F32 cast, `x @ A`, `(x @ A) @ B` with rocBLAS, then a residual add.
+/// A one-slot softmax gate is exactly 1.0, so no router round-trip is needed.
+/// Multi-slot or masked banks keep the CPU bridge, which mirrors `bank.forward`.
+fn apply_gpu_expert_delta(
+    bank: &mut GatedExpertBank,
+    dev: &mut Option<GpuSingleSlotExpert>,
+    gpu: &RocmBackend,
+    target: ExpertDeltaTarget<'_>,
+    ws: &GpuWorkspace,
+    stream: *mut c_void,
+) -> Result<(), String> {
+    if !bank.has_nonzero_output() {
+        return Ok(());
+    }
+    if bank.experts.len() == 1 && bank.masked_slot.is_none() {
+        ensure_single_slot_device_mirror(bank, dev)?;
+        let dev = dev.as_ref().expect("device expert was just built");
+        if dev.in_dim != target.dims.in_dim || dev.out_dim != target.dims.out_dim {
+            return Err(format!(
+                "GPU expert dims [{in}x{out}] do not match activation [{rin}x{rout}].",
+                in = dev.in_dim,
+                out = dev.out_dim,
+                rin = target.dims.in_dim,
+                rout = target.dims.out_dim
+            ));
+        }
+        dev.accumulate_into(
+            gpu,
+            target.d_in_bf16,
+            (&ws.d_xf32, &ws.d_expert_hidden),
+            (target.d_target_f32, target.target_stride),
+            target.dims.rows,
+            stream,
+        )?;
+        bank.experts[0].meta.routing_hits = bank.experts[0]
+            .meta
+            .routing_hits
+            .saturating_add(target.dims.rows as u64);
+        return Ok(());
+    }
+    let mut raw_in = vec![0u16; target.dims.rows * target.dims.in_dim];
+    target.d_in_bf16.copy_to_u16_slice(&mut raw_in)?;
     let x_f32 = Tensor2D::new(
-        dims.rows,
-        dims.in_dim,
+        target.dims.rows,
+        target.dims.in_dim,
         raw_in.into_iter().map(bf16_to_f32).collect(),
     )?;
     let (delta, _) = bank.forward(&CpuBackend, &x_f32)?;
-    if delta.rows != dims.rows || delta.cols != dims.out_dim {
+    if delta.rows != target.dims.rows || delta.cols != target.dims.out_dim {
         return Err(format!(
             "GPU expert delta shape mismatch: got [{}x{}], expected [{}x{}].",
-            delta.rows, delta.cols, dims.rows, dims.out_dim
+            delta.rows, delta.cols, target.dims.rows, target.dims.out_dim
         ));
     }
-    d_delta.upload_f32_slice(&delta.data)?;
-    check_hip(
-        unsafe {
-            tc_add_residual_f32(
-                d_target_f32.ptr.cast::<f32>(),
-                d_delta.ptr.cast::<f32>(),
-                (dims.rows * dims.out_dim) as c_int,
-                stream,
-            )
-        },
-        "tc_add_residual_f32(expert_delta)",
-    )
+    ws.d_expert_delta.upload_f32_slice(&delta.data)?;
+    if target.target_stride != target.dims.out_dim {
+        check_hip(
+            unsafe {
+                tc_add_strided_f32(
+                    target.d_target_f32.ptr.cast::<f32>(),
+                    ws.d_expert_delta.ptr.cast::<f32>(),
+                    target.dims.rows as c_int,
+                    target.dims.out_dim as c_int,
+                    target.target_stride as c_int,
+                    stream,
+                )
+            },
+            "tc_add_strided_f32(expert_delta)",
+        )
+    } else {
+        check_hip(
+            unsafe {
+                tc_add_residual_f32(
+                    target.d_target_f32.ptr.cast::<f32>(),
+                    ws.d_expert_delta.ptr.cast::<f32>(),
+                    (target.dims.rows * target.dims.out_dim) as c_int,
+                    stream,
+                )
+            },
+            "tc_add_residual_f32(expert_delta)",
+        )
+    }
 }
 
 impl GpuTransformerBlock {
@@ -1203,6 +1657,20 @@ impl GpuTransformerBlock {
         self.q_experts.has_nonzero_output()
             || self.o_experts.has_nonzero_output()
             || self.mlp_experts.has_nonzero_output()
+    }
+
+    /// True when every active expert bank on this block can execute inside a Static HIP Graph.
+    pub fn can_graph_decode(&self) -> bool {
+        bank_can_graph_decode(&self.q_experts)
+            && bank_can_graph_decode(&self.o_experts)
+            && bank_can_graph_decode(&self.mlp_experts)
+    }
+
+    fn prepare_gpu_experts(&mut self) -> Result<(), String> {
+        ensure_single_slot_device_mirror(&self.q_experts, &mut self.gpu_experts.q)?;
+        ensure_single_slot_device_mirror(&self.o_experts, &mut self.gpu_experts.o)?;
+        ensure_single_slot_device_mirror(&self.mlp_experts, &mut self.gpu_experts.mlp)?;
+        Ok(())
     }
 
     /// Executes the entire transformer block inside GPU VRAM on the default stream (4 fused GEMMs + 4 fused kernels).
@@ -1235,6 +1703,9 @@ impl GpuTransformerBlock {
                 "Unsupported head_dim={} > 256 for fused GPU GQA SDPA kernel.",
                 self.head_dim
             ));
+        }
+        if use_dev_pos && !self.can_graph_decode() {
+            return Err("HIP graph decode supports zero-delta or single-slot unmasked GPU experts; use the eager path.".to_string());
         }
         if !use_dev_pos {
             if start_pos == 0 {
@@ -1269,7 +1740,8 @@ impl GpuTransformerBlock {
             "tc_rms_norm_f32_to_bf16(norm1)",
         )?;
 
-        // 2. Single fused QKV GEMM -> Split + RoPE(Q,K) + KV Cache Append in ONE kernel!
+        // 2. Single fused QKV GEMM -> pre-RoPE q_experts (strided into d_qkv) -> Split + RoPE(Q,K) + KV Cache Append!
+        let total_qkv = q_dim + 2 * self.num_kv_heads * self.head_dim;
         gpu.linear_dev(
             ws.d_h_bf16.ptr as *const c_void,
             &self.w_qkv,
@@ -1277,6 +1749,31 @@ impl GpuTransformerBlock {
             rows,
             stream,
         )?;
+        let q_target = ExpertDeltaTarget {
+            d_in_bf16: &ws.d_h_bf16,
+            d_target_f32: &ws.d_qkv,
+            target_stride: total_qkv,
+            dims: ExpertDeltaDims { rows, in_dim: d, out_dim: q_dim },
+        };
+        if !use_dev_pos {
+            apply_gpu_expert_delta(
+                &mut self.q_experts,
+                &mut self.gpu_experts.q,
+                gpu,
+                q_target,
+                ws,
+                stream,
+            )?;
+        } else {
+            apply_gpu_expert_delta_graphed(
+                &self.q_experts,
+                self.gpu_experts.q.as_ref(),
+                gpu,
+                q_target,
+                ws,
+                stream,
+            )?;
+        }
         check_hip(
             unsafe {
                 tc_split_qkv_rope_kv_append(
@@ -1298,14 +1795,6 @@ impl GpuTransformerBlock {
             "tc_split_qkv_rope_kv_append",
         )?;
         if !use_dev_pos {
-            apply_gpu_expert_delta(
-                &mut self.q_experts,
-                &ws.d_h_bf16,
-                ExpertDeltaDims { rows, in_dim: d, out_dim: q_dim },
-                &ws.d_q,
-                &ws.d_expert_delta,
-                stream,
-            )?;
             cache.seq_len = cache.seq_len.max(start_pos + rows);
         }
 
@@ -1338,13 +1827,28 @@ impl GpuTransformerBlock {
             rows,
             stream,
         )?;
+        let o_target = ExpertDeltaTarget {
+            d_in_bf16: &ws.d_attn_bf16,
+            d_target_f32: &ws.d_o,
+            target_stride: d,
+            dims: ExpertDeltaDims { rows, in_dim: q_dim, out_dim: d },
+        };
         if !use_dev_pos {
             apply_gpu_expert_delta(
                 &mut self.o_experts,
-                &ws.d_attn_bf16,
-                ExpertDeltaDims { rows, in_dim: q_dim, out_dim: d },
-                &ws.d_o,
-                &ws.d_expert_delta,
+                &mut self.gpu_experts.o,
+                gpu,
+                o_target,
+                ws,
+                stream,
+            )?;
+        } else {
+            apply_gpu_expert_delta_graphed(
+                &self.o_experts,
+                self.gpu_experts.o.as_ref(),
+                gpu,
+                o_target,
+                ws,
                 stream,
             )?;
         }
@@ -1401,13 +1905,28 @@ impl GpuTransformerBlock {
             rows,
             stream,
         )?;
+        let mlp_target = ExpertDeltaTarget {
+            d_in_bf16: &ws.d_h_bf16,
+            d_target_f32: &ws.d_mlp,
+            target_stride: d,
+            dims: ExpertDeltaDims { rows, in_dim: d, out_dim: d },
+        };
         if !use_dev_pos {
             apply_gpu_expert_delta(
                 &mut self.mlp_experts,
-                &ws.d_h_bf16,
-                ExpertDeltaDims { rows, in_dim: d, out_dim: d },
-                &ws.d_mlp,
-                &ws.d_expert_delta,
+                &mut self.gpu_experts.mlp,
+                gpu,
+                mlp_target,
+                ws,
+                stream,
+            )?;
+        } else {
+            apply_gpu_expert_delta_graphed(
+                &self.mlp_experts,
+                self.gpu_experts.mlp.as_ref(),
+                gpu,
+                mlp_target,
+                ws,
                 stream,
             )?;
         }
@@ -1426,12 +1945,18 @@ impl GpuTransformerBlock {
     }
 
     pub fn vram_bytes(&self) -> usize {
+        let expert_bytes = [&self.gpu_experts.q, &self.gpu_experts.o, &self.gpu_experts.mlp]
+            .into_iter()
+            .flatten()
+            .map(|e| e.d_a.vram_bytes() + e.d_b.vram_bytes())
+            .sum::<usize>();
         self.w_qkv.vram_bytes()
             + self.w_o.vram_bytes()
             + self.w_gate_up.vram_bytes()
             + self.w_down.vram_bytes()
             + self.norm1_gpu.vram_bytes()
             + self.norm2_gpu.vram_bytes()
+            + expert_bytes
     }
 }
 
@@ -1452,6 +1977,52 @@ impl GpuResidentModel {
 
     pub fn has_any_nonzero_experts(&self) -> bool {
         self.blocks.iter().any(|b| b.has_nonzero_experts())
+    }
+
+    /// True when every block can execute inside a Static HIP Graph (zero experts or single-slot GPU experts).
+    pub fn can_graph_decode(&self) -> bool {
+        self.blocks.iter().all(|b| b.can_graph_decode())
+    }
+
+    /// Deterministic hash of every block's expert state and device mirror pointers.
+    /// Changes on any expert weight update, revision bump, slot spawn/trim, or mirror reallocation.
+    pub fn expert_revision_hash(&self) -> u64 {
+        let mut h: u64 = 0xcbf29ce484222325;
+        let mut mix = |v: u64| {
+            h ^= v;
+            h = h.wrapping_mul(0x100000001b3);
+        };
+        for block in &self.blocks {
+            for (bank, dev) in [
+                (&block.q_experts, block.gpu_experts.q.as_ref()),
+                (&block.o_experts, block.gpu_experts.o.as_ref()),
+                (&block.mlp_experts, block.gpu_experts.mlp.as_ref()),
+            ] {
+                if !bank.has_nonzero_output() {
+                    mix(0);
+                    continue;
+                }
+                mix(1);
+                mix(bank.experts.len() as u64);
+                mix(bank.masked_slot.map_or(u64::MAX, |s| s as u64));
+                mix(bank.revision);
+                if let Some(d) = dev {
+                    mix(d.d_a.ptr as u64);
+                    mix(d.d_b.ptr as u64);
+                } else {
+                    mix(0);
+                }
+            }
+        }
+        h
+    }
+
+    /// Pre-uploads every active single-slot GPU expert mirror before HIP Graph stream capture.
+    pub fn prepare_gpu_experts(&mut self) -> Result<(), String> {
+        for block in &mut self.blocks {
+            block.prepare_gpu_experts()?;
+        }
+        Ok(())
     }
 
     /// Number of expert slots currently installed on the top-half transformer layers.
@@ -1486,6 +2057,7 @@ impl GpuResidentModel {
             block.q_experts.spawn_zero_init(label.to_string(), base + 1);
             block.o_experts.spawn_zero_init(label.to_string(), base + 2);
             block.mlp_experts.spawn_zero_init(label.to_string(), base + 3);
+            block.gpu_experts = GpuBlockExpertCache::default();
         }
         Ok(self.top_half_expert_slots())
     }
@@ -1497,10 +2069,189 @@ impl GpuResidentModel {
             block.q_experts.truncate_slots(target_slots);
             block.o_experts.truncate_slots(target_slots);
             block.mlp_experts.truncate_slots(target_slots);
+            block.gpu_experts = GpuBlockExpertCache::default();
         }
         self.top_half_expert_slots()
     }
 
+    /// Zeros every top-half expert output projection `b` (restoring exact Wave 0 zero-delta state).
+    pub fn reset_top_half_experts_to_zero(&mut self) {
+        let split = self.blocks.len() / 2;
+        for block in self.blocks.iter_mut().skip(split) {
+            for bank in [
+                &mut block.q_experts,
+                &mut block.o_experts,
+                &mut block.mlp_experts,
+            ] {
+                for exp in &mut bank.experts {
+                    exp.b.data.fill(0.0);
+                }
+                bank.bump_revision();
+            }
+            block.gpu_experts = GpuBlockExpertCache::default();
+        }
+    }
+
+    /// Captures exact `b.data` snapshots of the active (last) slot across all top-half banks.
+    pub fn snapshot_active_slot_top_half_b(&self) -> Vec<Vec<f32>> {
+        let split = self.blocks.len() / 2;
+        let mut snap = Vec::with_capacity((self.blocks.len() - split) * 3);
+        for block in self.blocks.iter().skip(split) {
+            for bank in [&block.q_experts, &block.o_experts, &block.mlp_experts] {
+                if let Some(exp) = bank.experts.last() {
+                    snap.push(exp.b.data.clone());
+                } else {
+                    snap.push(Vec::new());
+                }
+            }
+        }
+        snap
+    }
+
+    /// Restores exact `b.data` snapshots of the active (last) slot across all top-half banks
+    /// (bit-exact undo without IEEE-754 cancellation drift).
+    pub fn restore_active_slot_top_half_b(&mut self, snap: &[Vec<f32>]) {
+        let split = self.blocks.len() / 2;
+        let mut idx = 0;
+        for block in self.blocks.iter_mut().skip(split) {
+            for bank in [
+                &mut block.q_experts,
+                &mut block.o_experts,
+                &mut block.mlp_experts,
+            ] {
+                if let (Some(exp), Some(saved)) = (bank.experts.last_mut(), snap.get(idx)) {
+                    if exp.b.data.len() == saved.len() {
+                        exp.b.data.copy_from_slice(saved);
+                        bank.bump_revision();
+                    }
+                }
+                idx += 1;
+            }
+        }
+    }
+
+    /// Exports every top-half expert bank (Q/O/MLP per layer) with wave counters.
+    pub fn export_top_half_expert_banks(
+        &self,
+        waves: u64,
+        accepted: u64,
+    ) -> crate::model::expert_checkpoint::ExpertCheckpoint {
+        use crate::model::expert_checkpoint::{ExpertBankKind, ExpertCheckpoint, TopHalfExpertBank};
+        let split = self.blocks.len() / 2;
+        let mut banks = Vec::with_capacity((self.blocks.len() - split) * 3);
+        for block in self.blocks.iter().skip(split) {
+            for (kind, bank) in [
+                (ExpertBankKind::Q, &block.q_experts),
+                (ExpertBankKind::O, &block.o_experts),
+                (ExpertBankKind::Mlp, &block.mlp_experts),
+            ] {
+                banks.push(TopHalfExpertBank {
+                    layer_idx: block.layer_idx,
+                    kind,
+                    bank: bank.clone(),
+                });
+            }
+        }
+        ExpertCheckpoint {
+            waves,
+            accepted,
+            banks,
+            scale: 0.0,
+        }
+    }
+
+    /// Restores persisted top-half expert banks after strict shape validation.
+    pub fn restore_top_half_expert_banks(
+        &mut self,
+        checkpoint: &crate::model::expert_checkpoint::ExpertCheckpoint,
+    ) -> Result<usize, String> {
+        use crate::model::expert_checkpoint::ExpertBankKind;
+        let split = self.blocks.len() / 2;
+        let top = &mut self.blocks[split..];
+        let expected = top.len() * 3;
+        if checkpoint.banks.len() != expected {
+            return Err(format!(
+                "Expert checkpoint has {} bank records, expected {expected} for {} top-half layers.",
+                checkpoint.banks.len(),
+                top.len()
+            ));
+        }
+        for (block, records) in top.iter().zip(checkpoint.banks.as_chunks::<3>().0) {
+            let expected_kinds = [ExpertBankKind::Q, ExpertBankKind::O, ExpertBankKind::Mlp];
+            let current = [&block.q_experts, &block.o_experts, &block.mlp_experts];
+            for ((record, kind), bank) in records.iter().zip(expected_kinds).zip(current) {
+                if record.kind != kind || record.layer_idx != block.layer_idx {
+                    return Err(format!(
+                        "Expert checkpoint record for layer {} {:?} is out of order (got layer {} {:?}).",
+                        block.layer_idx, kind, record.layer_idx, record.kind
+                    ));
+                }
+                let restored = &record.bank;
+                if restored.in_dim != bank.in_dim
+                    || restored.out_dim != bank.out_dim
+                    || restored.rank != bank.rank
+                    || restored.top_k != bank.top_k
+                {
+                    return Err(format!(
+                        "Expert checkpoint bank shape mismatch at layer {} {:?}: [{in}x{out} r{rank} k{k}] vs [{rin}x{rout} r{rrank} k{rk}].",
+                        block.layer_idx,
+                        kind,
+                        in = bank.in_dim,
+                        out = bank.out_dim,
+                        rank = bank.rank,
+                        k = bank.top_k,
+                        rin = restored.in_dim,
+                        rout = restored.out_dim,
+                        rrank = restored.rank,
+                        rk = restored.top_k
+                    ));
+                }
+            }
+        }
+        for (block, records) in top.iter_mut().zip(checkpoint.banks.as_chunks::<3>().0) {
+            block.q_experts = records[0].bank.clone();
+            block.o_experts = records[1].bank.clone();
+            block.mlp_experts = records[2].bank.clone();
+            block.gpu_experts = GpuBlockExpertCache::default();
+        }
+        Ok(self.top_half_expert_slots())
+    }
+
+    /// Adds a deterministic Rademacher perturbation to the active (last) slot of
+    /// every top-half expert bank; returns the number of touched weights.
+    pub fn perturb_active_slot_top_half(&mut self, seed: u64, scale: f32) -> usize {
+        self.walk_active_slot_top_half(seed, scale, false)
+    }
+
+    /// Exactly undoes [`Self::perturb_active_slot_top_half`] for the same seed.
+    pub fn restore_active_slot_top_half(&mut self, seed: u64, scale: f32) -> usize {
+        self.walk_active_slot_top_half(seed, scale, true)
+    }
+
+    fn walk_active_slot_top_half(&mut self, seed: u64, scale: f32, undo: bool) -> usize {
+        use crate::engine::self_improve::RademacherStream;
+        let split = self.blocks.len() / 2;
+        let mut stream = RademacherStream::new(seed);
+        let mut touched = 0usize;
+        for block in self.blocks.iter_mut().skip(split) {
+            for bank in [
+                &mut block.q_experts,
+                &mut block.o_experts,
+                &mut block.mlp_experts,
+            ] {
+                if let Some(expert) = bank.experts.last_mut() {
+                    if undo {
+                        stream.undo(&mut expert.b.data, scale);
+                    } else {
+                        stream.apply(&mut expert.b.data, scale);
+                    }
+                    touched += expert.b.data.len();
+                    bank.bump_revision();
+                }
+            }
+        }
+        touched
+    }
     pub fn new_gpu_kv_caches(&self, max_seq: usize) -> Result<Vec<GpuLayerKvCache>, String> {
         let kv_dim = self.config.num_key_value_heads * self.config.head_dim;
         (0..self.blocks.len())
@@ -1525,7 +2276,7 @@ impl GpuResidentModel {
         Ok(data)
     }
 
-    fn run_layers_and_lm_head_gpu(
+    fn run_layers_gpu(
         &mut self,
         gpu: &RocmBackend,
         token_ids: &[u32],
@@ -1552,6 +2303,19 @@ impl GpuResidentModel {
         for (block, cache) in self.blocks.iter_mut().zip(caches.iter_mut()) {
             block.forward_in_place_gpu(gpu, rows, start_pos, cache, ws)?;
         }
+        Ok(())
+    }
+
+    fn run_layers_and_lm_head_gpu(
+        &mut self,
+        gpu: &RocmBackend,
+        token_ids: &[u32],
+        start_pos: usize,
+        caches: &mut [GpuLayerKvCache],
+        ws: &mut GpuWorkspace,
+    ) -> Result<(), String> {
+        self.run_layers_gpu(gpu, token_ids, start_pos, caches, ws)?;
+        let rows = token_ids.len();
 
         let d = self.config.hidden_size;
         let last_row_ptr = unsafe { ws.d_x.ptr.cast::<f32>().add((rows - 1) * d) };
@@ -1578,6 +2342,71 @@ impl GpuResidentModel {
         )
     }
 
+    /// Runs one batched forward and returns the greedy argmax of every row.
+    /// Speculative verification (PLD) uses one weight pass for `1 + gamma` rows.
+    pub fn forward_multi_argmax_gpu(
+        &mut self,
+        gpu: &RocmBackend,
+        token_ids: &[u32],
+        start_pos: usize,
+        caches: &mut [GpuLayerKvCache],
+        ws: &mut GpuWorkspace,
+    ) -> Result<Vec<u32>, String> {
+        self.run_layers_gpu(gpu, token_ids, start_pos, caches, ws)?;
+        let d = self.config.hidden_size;
+        let vocab = self.config.vocab_size;
+        let rows = token_ids.len();
+        let mut argmaxes = Vec::with_capacity(rows);
+        let mut chunk_ids = [0u32; LM_HEAD_BATCH_CHUNK];
+        let mut row = 0;
+        while row < rows {
+            let chunk = (rows - row).min(LM_HEAD_BATCH_CHUNK);
+            let row_ptr = unsafe { ws.d_x.ptr.cast::<f32>().add(row * d) };
+            check_hip(
+                unsafe {
+                    tc_rms_norm_f32_to_bf16(
+                        row_ptr,
+                        self.final_norm_gpu.ptr.cast::<f32>(),
+                        ws.d_h_bf16.ptr.cast::<u16>(),
+                        chunk as c_int,
+                        d as c_int,
+                        self.config.rms_norm_eps,
+                        ptr::null_mut(),
+                    )
+                },
+                "tc_rms_norm_f32_to_bf16(spec_batch)",
+            )?;
+            gpu.linear_dev(
+                ws.d_h_bf16.ptr as *const c_void,
+                &self.lm_head_gpu,
+                ws.d_logits_batch.ptr,
+                chunk,
+                ptr::null_mut(),
+            )?;
+            check_hip(
+                unsafe {
+                    tc_argmax_f32_rows(
+                        ws.d_logits_batch.ptr.cast::<f32>(),
+                        chunk as c_int,
+                        vocab as c_int,
+                        ws.d_argmax_batch.ptr.cast::<u32>(),
+                        ptr::null_mut(),
+                    )
+                },
+                "tc_argmax_f32_rows(spec_batch)",
+            )?;
+            ws.d_argmax_batch.copy_to_u32_slice(&mut chunk_ids[..chunk])?;
+            for &idx in &chunk_ids[..chunk] {
+                if idx == u32::MAX {
+                    return Err("NaN logit detected on GPU speculative argmax.".to_string());
+                }
+                argmaxes.push(idx);
+            }
+            row += chunk;
+        }
+        Ok(argmaxes)
+    }
+
     /// Captures a static 1-submission HIP Graph for all 36 layers + LM head + argmax (`M=1` decode).
     /// Always unwinds `hipStreamEndCapture` and restores `rocblas_set_stream(null)` on any error.
     pub fn capture_decode_graph(
@@ -1589,10 +2418,18 @@ impl GpuResidentModel {
         if caches.len() != self.blocks.len() {
             return Err("GPU KV cache count mismatch during HIP Graph capture.".to_string());
         }
+        if !self.can_graph_decode() {
+            return Err(
+                "HIP Graph capture supports zero-delta or single-slot unmasked GPU experts."
+                    .to_string(),
+            );
+        }
+        self.prepare_gpu_experts()?;
         let ws_generation = ws.generation();
         let caches_ptr = caches.as_ptr() as usize;
         let caches_len = caches.len();
-        let first_k_ptr = caches.first().map_or(0, |c| c.k_buf.ptr as usize);
+        let caches_hash = GpuDecodeGraph::compute_caches_hash(caches);
+        let expert_revision_hash = self.expert_revision_hash();
 
         let mut stream: HipStream = ptr::null_mut();
         check_hip(unsafe { hipStreamCreate(&mut stream) }, "hipStreamCreate")?;
@@ -1676,7 +2513,8 @@ impl GpuResidentModel {
                 ws_generation,
                 caches_ptr,
                 caches_len,
-                first_k_ptr,
+                caches_hash,
+                expert_revision_hash,
             }),
             Err(e) => {
                 let _ = unsafe { hipStreamDestroy(stream) };
@@ -1695,18 +2533,18 @@ impl GpuResidentModel {
         ws: &GpuWorkspace,
         graph: &GpuDecodeGraph,
     ) -> Result<u32, String> {
-        if !graph.matches_buffers(ws, caches) {
+        if !graph.matches_model(ws, caches, self) {
             return Err(
-                "GpuDecodeGraph invalidated by workspace/cache reallocation; re-capture before launch."
+                "GpuDecodeGraph invalidated by workspace/cache reallocation or expert revision update; re-capture before launch."
                     .to_string(),
             );
         }
-        if let Some(c0) = caches.first() {
-            if start_pos + 1 > c0.max_seq {
+        for (layer_idx, c) in caches.iter().enumerate() {
+            if start_pos + 1 > c.max_seq {
                 return Err(format!(
-                    "GPU KV cache overflow during graphed decode: {} >= {}",
+                    "GPU KV cache overflow during graphed decode at layer {layer_idx}: {} > {}",
                     start_pos + 1,
-                    c0.max_seq
+                    c.max_seq
                 ));
             }
         }
@@ -1780,5 +2618,102 @@ impl GpuResidentModel {
         let mut logits = vec![0.0f32; self.config.vocab_size];
         ws.d_logits.copy_to_f32_slice(&mut logits)?;
         Ok(logits)
+    }
+
+    /// Teacher-forced batch logits: returns `(rows, vocab, row-major logits)` for
+    /// every position of the batch, used by verified-task training and KL gates.
+    pub fn forward_all_logits_gpu(
+        &mut self,
+        gpu: &RocmBackend,
+        token_ids: &[u32],
+        start_pos: usize,
+        caches: &mut [GpuLayerKvCache],
+        ws: &mut GpuWorkspace,
+    ) -> Result<(usize, usize, Vec<f32>), String> {
+        if token_ids.is_empty() {
+            return Err("Cannot run teacher-forced logits on empty token_ids.".to_string());
+        }
+        self.run_layers_gpu(gpu, token_ids, start_pos, caches, ws)?;
+        let d = self.config.hidden_size;
+        let vocab = self.config.vocab_size;
+        let rows = token_ids.len();
+        let total = rows
+            .checked_mul(vocab)
+            .ok_or_else(|| "Teacher-forced logits shape overflow.".to_string())?;
+        let mut all = Vec::with_capacity(total);
+        let mut row = 0;
+        while row < rows {
+            let chunk = (rows - row).min(LM_HEAD_BATCH_CHUNK);
+            let row_ptr = unsafe { ws.d_x.ptr.cast::<f32>().add(row * d) };
+            check_hip(
+                unsafe {
+                    tc_rms_norm_f32_to_bf16(
+                        row_ptr,
+                        self.final_norm_gpu.ptr.cast::<f32>(),
+                        ws.d_h_bf16.ptr.cast::<u16>(),
+                        chunk as c_int,
+                        d as c_int,
+                        self.config.rms_norm_eps,
+                        ptr::null_mut(),
+                    )
+                },
+                "tc_rms_norm_f32_to_bf16(train_batch)",
+            )?;
+            gpu.linear_dev(
+                ws.d_h_bf16.ptr as *const c_void,
+                &self.lm_head_gpu,
+                ws.d_logits_batch.ptr,
+                chunk,
+                ptr::null_mut(),
+            )?;
+            let start = all.len();
+            all.resize(start + chunk * vocab, 0.0);
+            ws.d_logits_batch.copy_to_f32_slice(&mut all[start..])?;
+            row += chunk;
+        }
+        Ok((rows, vocab, all))
+    }
+}
+
+/// `SpecDecodeBackend` adapter over one hot-resident GPU model and KV cache set.
+///
+/// A single-token batch reuses the captured static HIP Graph when no expert
+/// deltas are active; multi-token verification always uses the eager batched path.
+pub struct GpuGreedySpecBackend<'a> {
+    pub model: &'a mut GpuResidentModel,
+    pub gpu: &'a RocmBackend,
+    pub caches: &'a mut [GpuLayerKvCache],
+    pub ws: &'a mut GpuWorkspace,
+    pub decode_graph: Option<&'a GpuDecodeGraph>,
+}
+
+impl crate::engine::spec_decode::SpecDecodeBackend for GpuGreedySpecBackend<'_> {
+    fn greedy_argmaxes(&mut self, tokens: &[u32], start_pos: usize) -> Result<Vec<u32>, String> {
+        if tokens.len() == 1 && self.model.can_graph_decode() {
+            if let Some(graph) = self.decode_graph {
+                if graph.matches_model(self.ws, self.caches, self.model) {
+                    let id = self.model.forward_decode_graphed(
+                        tokens[0],
+                        start_pos,
+                        self.caches,
+                        self.ws,
+                        graph,
+                    )?;
+                    return Ok(vec![id]);
+                }
+            }
+        }
+        self.model
+            .forward_multi_argmax_gpu(self.gpu, tokens, start_pos, self.caches, self.ws)
+    }
+
+    fn truncate_kv(&mut self, len: usize) {
+        for cache in self.caches.iter_mut() {
+            cache.truncate(len);
+        }
+    }
+
+    fn max_kv_rows(&self) -> Option<usize> {
+        self.caches.first().map(|c| c.max_seq)
     }
 }
