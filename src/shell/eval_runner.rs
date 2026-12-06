@@ -1,0 +1,560 @@
+//! Sandboxed Rust code verifier and GPU held-out evaluation runner (Imperative Shell).
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::eval::mcnemar::{decode_task_outcomes, encode_task_outcomes};
+use crate::shell::store::write_atomic_with_bak;
+use crate::types::VerificationResult;
+use crate::verify::rust_code::{assemble_test_source, extract_rust_code};
+
+static EVAL_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// RAII temporary directory removed automatically on drop.
+struct TempEvalDir(PathBuf);
+
+impl TempEvalDir {
+    fn create() -> Result<Self, String> {
+        let seq = EVAL_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "thinking_core_eval_{}_{}",
+            std::process::id(),
+            seq
+        ));
+        fs::create_dir_all(&dir)
+            .map_err(|e| format!("Failed creating eval temp dir '{}': {e}", dir.display()))?;
+        Ok(Self(dir))
+    }
+}
+
+impl Drop for TempEvalDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn kill_process_tree(pid: u32) {
+    #[cfg(windows)]
+    {
+        let _ = Command::new("taskkill")
+            .args(["/F", "/T", "/PID", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(unix)]
+    {
+        let _ = Command::new("kill")
+            .args(["-9", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+/// Runs a subprocess with a hard wall-clock deadline (`PRINCIPLE-010`) using an event-driven
+/// waiter thread and `mpsc::recv_timeout` (zero polling sleep latency). Terminates and reaps
+/// the process tree immediately on timeout so no zombie processes or locked temp dirs leak.
+pub fn run_command_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<Output, String> {
+    use std::sync::mpsc;
+
+    let child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Failed spawning subprocess: {e}"))?;
+
+    let pid = child.id();
+    let (done_tx, done_rx) = mpsc::channel();
+    let waiter = thread::spawn(move || {
+        let res = child
+            .wait_with_output()
+            .map_err(|e| format!("Failed collecting subprocess output: {e}"));
+        let _ = done_tx.send(res);
+    });
+
+    match done_rx.recv_timeout(timeout) {
+        Ok(res) => {
+            let _ = waiter.join();
+            res
+        }
+        Err(_) => {
+            kill_process_tree(pid);
+            let _ = waiter.join();
+            Err(format!(
+                "Subprocess timed out after {:.1}s.",
+                timeout.as_secs_f64()
+            ))
+        }
+    }
+}
+
+/// Compiles and executes a model-generated Rust solution against its hidden `#[test]` harness
+/// inside an isolated RAII temp directory with strict compile/run timeouts.
+pub fn verify_rust_code_sandboxed(response: &str, harness: &str) -> VerificationResult {
+    let t0 = Instant::now();
+    let fail = |msg: String| VerificationResult {
+        passed: false,
+        score: 0.0,
+        elapsed_ms: t0.elapsed().as_millis() as u64,
+        diagnostics: msg,
+    };
+    let Some(code) = extract_rust_code(response) else {
+        return fail("No valid Rust code extracted (empty or truncated <think> block).".to_string());
+    };
+    let tmp = match TempEvalDir::create() {
+        Ok(d) => d,
+        Err(e) => return fail(e),
+    };
+    let src_path = tmp.0.join("solution.rs");
+    let bin_name = if cfg!(windows) {
+        "solution_test.exe"
+    } else {
+        "solution_test"
+    };
+    let bin_path = tmp.0.join(bin_name);
+    let source = assemble_test_source(&code, harness);
+    if let Err(e) = fs::write(&src_path, source) {
+        return fail(format!("Failed writing temp solution.rs: {e}"));
+    }
+
+    let mut compile = Command::new("rustc");
+    compile
+        .arg("--edition=2021")
+        .arg("--test")
+        .arg(&src_path)
+        .arg("-o")
+        .arg(&bin_path);
+    let compile_out = match run_command_with_timeout(&mut compile, Duration::from_secs(20)) {
+        Ok(out) => out,
+        Err(e) => return fail(format!("rustc failed: {e}")),
+    };
+    if !compile_out.status.success() {
+        let stderr = String::from_utf8_lossy(&compile_out.stderr);
+        let first_err = stderr
+            .lines()
+            .find(|l| l.starts_with("error"))
+            .unwrap_or("compile error");
+        return fail(format!("rustc compile error: {first_err}"));
+    }
+
+    let mut test_cmd = Command::new(&bin_path);
+    test_cmd.arg("--quiet");
+    match run_command_with_timeout(&mut test_cmd, Duration::from_secs(3)) {
+        Ok(out) if out.status.success() => VerificationResult {
+            passed: true,
+            score: 1.0,
+            elapsed_ms: t0.elapsed().as_millis() as u64,
+            diagnostics: "all tests passed".to_string(),
+        },
+        Ok(out) => {
+            let msg = String::from_utf8_lossy(&out.stdout);
+            let brief = msg.lines().take(3).collect::<Vec<_>>().join(" | ");
+            fail(format!("test failed: {brief}"))
+        }
+        Err(e) => fail(format!("test execution failed: {e}")),
+    }
+}
+
+/// Failure record for diagnostic failure-taxonomy reporting.
+#[derive(Debug, Clone)]
+pub struct EvalFailure {
+    pub task_id: String,
+    pub category: &'static str,
+    pub diagnostics: String,
+}
+
+/// Atomically persists per-task `(task_id, passed)` outcomes for paired McNemar comparison.
+pub fn save_eval_outcomes(path: &Path, outcomes: &[(String, bool)]) -> Result<(), String> {
+    write_atomic_with_bak(path, encode_task_outcomes(outcomes).as_bytes())
+}
+
+/// Loads per-task `(task_id, passed)` outcomes from disk for paired McNemar comparison.
+pub fn load_eval_outcomes(path: &Path) -> Result<Vec<(String, bool)>, String> {
+    let text = fs::read_to_string(path)
+        .map_err(|e| format!("Failed reading eval outcomes '{}': {e}", path.display()))?;
+    decode_task_outcomes(&text)
+}
+
+#[cfg(feature = "rocm")]
+pub mod rocm_eval {
+    use std::path::Path;
+    use std::time::Instant;
+
+    use crate::backend_rocm::{GpuDecodeGraph, GpuLayerKvCache, GpuResidentModel, GpuWorkspace, RocmBackend};
+    use crate::engine::self_improve::kl_divergence_logits;
+    use crate::eval::benchmark::{
+        math_puzzles_for_split, parse_external_suite_jsonl, perturbation_pairs_for_split,
+        strip_think_block, verify_math_response, EvalScorecard, EvalSplit, ExternalTaskKind,
+        CANARY_PROMPTS,
+    };
+    use crate::model::tokenizer::{format_smollm3_chat, BpeTokenizer};
+    use crate::shell::gpu_train::restore_experts;
+    use crate::shell::model_loader::{load_gpu_resident, load_tokenizer_from_dir, GpuQuantMode};
+    use crate::verify::rust_code::rust_tasks_for_split;
+
+    use super::{verify_rust_code_sandboxed, EvalFailure};
+
+    #[derive(Debug, Clone)]
+    pub struct EvalOptions {
+        pub quant: GpuQuantMode,
+        pub experts_path: Option<std::path::PathBuf>,
+        pub suite_path: Option<std::path::PathBuf>,
+        pub split: EvalSplit,
+        pub think: bool,
+        pub math_count: usize,
+        pub pair_count: usize,
+        pub code_count: usize,
+        pub max_tokens: usize,
+    }
+
+    struct EvalGpuCtx<'a> {
+        model: &'a mut GpuResidentModel,
+        gpu: &'a RocmBackend,
+        tok: &'a BpeTokenizer,
+        caches: &'a mut [GpuLayerKvCache],
+        ws: &'a mut GpuWorkspace,
+        graph: &'a mut Option<GpuDecodeGraph>,
+        eos: u32,
+    }
+
+    impl EvalGpuCtx<'_> {
+        fn generate(
+            &mut self,
+            prompt_text: &str,
+            max_tokens: usize,
+        ) -> Result<(String, usize, f64), String> {
+            let prompt_ids = self.tok.encode(prompt_text);
+            if prompt_ids.is_empty() {
+                return Err("Empty eval prompt.".to_string());
+            }
+            let next_id =
+                self.model
+                    .forward_step_gpu_argmax(self.gpu, &prompt_ids, 0, self.caches, self.ws)?;
+            let need_recapture = self.model.can_graph_decode()
+                && self
+                    .graph
+                    .as_ref()
+                    .is_none_or(|g| !g.matches_model(self.ws, self.caches, self.model));
+            if need_recapture {
+                *self.graph = self
+                    .model
+                    .capture_decode_graph(self.gpu, self.caches, self.ws)
+                    .ok();
+            }
+            let mut generated = Vec::with_capacity(max_tokens);
+            let mut next = next_id;
+            let mut pos = prompt_ids.len();
+            let t0 = Instant::now();
+            for step in 0..max_tokens {
+                if next == self.eos {
+                    break;
+                }
+                generated.push(next);
+                if step + 1 < max_tokens {
+                    next = match self.graph.as_ref() {
+                        Some(g) if g.matches_model(self.ws, self.caches, self.model) => self
+                            .model
+                            .forward_decode_graphed(next, pos, self.caches, self.ws, g)?,
+                        _ => self.model.forward_step_gpu_argmax(
+                            self.gpu,
+                            &[next],
+                            pos,
+                            self.caches,
+                            self.ws,
+                        )?,
+                    };
+                    pos += 1;
+                }
+            }
+            let secs = t0.elapsed().as_secs_f64().max(1e-6);
+            let text = self.tok.decode(&generated, true);
+            Ok((text, generated.len(), secs))
+        }
+    }
+
+    /// Complete output of one live GPU evaluation run.
+    #[derive(Debug, Clone)]
+    pub struct EvalRunOutput {
+        pub scorecard: EvalScorecard,
+        pub outcomes: Vec<(String, bool)>,
+        pub failures: Vec<EvalFailure>,
+    }
+
+    /// Runs the full held-out evaluation suite on live ROCm hardware and returns scorecard, per-task outcomes, and failures.
+    pub fn run_gpu_eval(
+        model_dir: &Path,
+        opts: &EvalOptions,
+    ) -> Result<EvalRunOutput, String> {
+        let tok = load_tokenizer_from_dir(model_dir)?;
+        let gpu = RocmBackend::new()?;
+        let mut model = load_gpu_resident(model_dir, 16, 1, None, opts.quant)?;
+        if let Some(exp_path) = opts.experts_path.as_deref() {
+            let _ = restore_experts(&mut model, exp_path)?;
+        }
+        run_gpu_eval_on_loaded(&mut model, &gpu, &tok, opts)
+    }
+
+    /// Runs the held-out evaluation suite against an already-loaded VRAM model without reloading weights.
+    pub fn run_gpu_eval_on_loaded(
+        model: &mut GpuResidentModel,
+        gpu: &RocmBackend,
+        tok: &BpeTokenizer,
+        opts: &EvalOptions,
+    ) -> Result<EvalRunOutput, String> {
+        let active_experts = model.has_any_nonzero_experts();
+        let max_seq = (opts.max_tokens + 512).max(1024);
+        let mut caches = model.new_gpu_kv_caches(max_seq)?;
+        let mut ws = GpuWorkspace::allocate(&model.config, 512)?;
+        let mut graph: Option<GpuDecodeGraph> = None;
+        let eos = tok
+            .token_to_id("<|im_end|>")
+            .unwrap_or(model.config.eos_token_id);
+
+        let mut total_toks = 0usize;
+        let mut total_secs = 0.0f64;
+        let mut truncated_thoughts = 0usize;
+        let mut failures = Vec::new();
+        let mut outcomes: Vec<(String, bool)> = Vec::new();
+        let puzzles = math_puzzles_for_split(opts.split, opts.math_count);
+        let pairs = perturbation_pairs_for_split(opts.split, opts.pair_count);
+        let rust_tasks: Vec<_> = rust_tasks_for_split(opts.split)
+            .into_iter()
+            .take(opts.code_count)
+            .collect();
+        let external_tasks = if let Some(sp) = opts.suite_path.as_deref() {
+            let text = std::fs::read_to_string(sp)
+                .map_err(|e| format!("Failed reading external suite '{}': {e}", sp.display()))?;
+            parse_external_suite_jsonl(&text)?
+        } else {
+            Vec::new()
+        };
+        let mut math_passed = 0usize;
+        let mut math_total = puzzles.len();
+        let mut pair_passed = 0usize;
+        let mut code_passed = 0usize;
+        let mut code_total = rust_tasks.len();
+
+        let pure_no_pld_tok_per_sec = {
+            let mut ctx = EvalGpuCtx {
+                model,
+                gpu,
+                tok,
+                caches: &mut caches,
+                ws: &mut ws,
+                graph: &mut graph,
+                eos,
+            };
+
+            // 1. Warmup + pure 128-token --no-pld Static HIP Graph throughput probe.
+            let probe_prompt = format_smollm3_chat(
+                None,
+                "Explain Rust ownership, borrowing, and lifetimes in three concise sentences.",
+                false,
+            );
+            let _ = ctx.generate(&probe_prompt, 16)?;
+            let (_, probe_toks, probe_secs) = ctx.generate(&probe_prompt, 128)?;
+            let pure_tps = probe_toks as f64 / probe_secs;
+
+            // 2. Held-out procedural math puzzles.
+            for p in &puzzles {
+                let prompt = format_smollm3_chat(None, &p.task.prompt, opts.think);
+                let (resp, n, s) = ctx.generate(&prompt, opts.max_tokens)?;
+                total_toks += n;
+                total_secs += s;
+                if strip_think_block(&resp).is_none() {
+                    truncated_thoughts += 1;
+                }
+                let ver = verify_math_response(&resp, p.exact_answer);
+                outcomes.push((p.task.id.clone(), ver.passed));
+                if ver.passed {
+                    math_passed += 1;
+                } else {
+                    failures.push(EvalFailure {
+                        task_id: p.task.id.clone(),
+                        category: "math",
+                        diagnostics: ver.diagnostics,
+                    });
+                }
+            }
+
+            // 3. Held-out counterfactual boundary pairs (< vs <=).
+            for (a, b) in &pairs {
+                let pa = format_smollm3_chat(None, &a.task.prompt, opts.think);
+                let (ra, na, sa) = ctx.generate(&pa, opts.max_tokens)?;
+                let pb = format_smollm3_chat(None, &b.task.prompt, opts.think);
+                let (rb, nb, sb) = ctx.generate(&pb, opts.max_tokens)?;
+                total_toks += na + nb;
+                total_secs += sa + sb;
+                if strip_think_block(&ra).is_none() {
+                    truncated_thoughts += 1;
+                }
+                if strip_think_block(&rb).is_none() {
+                    truncated_thoughts += 1;
+                }
+                let va = verify_math_response(&ra, a.exact_answer);
+                let vb = verify_math_response(&rb, b.exact_answer);
+                let pair_id = format!("pair:{}+{}", a.task.id, b.task.id);
+                let both_ok = va.passed && vb.passed;
+                outcomes.push((pair_id, both_ok));
+                if both_ok {
+                    pair_passed += 1;
+                } else {
+                    failures.push(EvalFailure {
+                        task_id: format!("{}+{}", a.task.id, b.task.id),
+                        category: "pair",
+                        diagnostics: format!("a: {} | b: {}", va.diagnostics, vb.diagnostics),
+                    });
+                }
+            }
+
+            // 4. Held-out Rust coding tasks (compiled + tested in sandboxed temp dir).
+            for task in &rust_tasks {
+                let prompt = format_smollm3_chat(None, task.prompt, opts.think);
+                let (resp, n, s) = ctx.generate(&prompt, opts.max_tokens)?;
+                total_toks += n;
+                total_secs += s;
+                if strip_think_block(&resp).is_none() {
+                    truncated_thoughts += 1;
+                }
+                let ver = verify_rust_code_sandboxed(&resp, task.test_harness);
+                outcomes.push((task.id.to_string(), ver.passed));
+                if ver.passed {
+                    code_passed += 1;
+                } else {
+                    failures.push(EvalFailure {
+                        task_id: task.id.to_string(),
+                        category: "rust_code",
+                        diagnostics: ver.diagnostics,
+                    });
+                }
+            }
+
+            // 4b. External JSONL benchmark suite tasks (--suite <path.jsonl>).
+            for task in &external_tasks {
+                let prompt = format_smollm3_chat(None, &task.prompt, opts.think);
+                let (resp, n, s) = ctx.generate(&prompt, opts.max_tokens)?;
+                total_toks += n;
+                total_secs += s;
+                if strip_think_block(&resp).is_none() {
+                    truncated_thoughts += 1;
+                }
+                match task.kind {
+                    ExternalTaskKind::Math => {
+                        math_total += 1;
+                        let exp = task.expected.trim().parse::<i64>().map_err(|e| {
+                            format!(
+                                "External math task '{}' has non-integer expected '{}': {e}",
+                                task.id, task.expected
+                            )
+                        })?;
+                        let ver = verify_math_response(&resp, exp);
+                        outcomes.push((task.id.clone(), ver.passed));
+                        if ver.passed {
+                            math_passed += 1;
+                        } else {
+                            failures.push(EvalFailure {
+                                task_id: task.id.clone(),
+                                category: "ext_math",
+                                diagnostics: ver.diagnostics,
+                            });
+                        }
+                    }
+                    ExternalTaskKind::Exact => {
+                        math_total += 1;
+                        let ok = strip_think_block(&resp)
+                            .is_some_and(|body| body.trim().eq_ignore_ascii_case(task.expected.trim()));
+                        outcomes.push((task.id.clone(), ok));
+                        if ok {
+                            math_passed += 1;
+                        } else {
+                            failures.push(EvalFailure {
+                                task_id: task.id.clone(),
+                                category: "ext_exact",
+                                diagnostics: format!("Expected '{}'", task.expected.trim()),
+                            });
+                        }
+                    }
+                    ExternalTaskKind::Rust => {
+                        code_total += 1;
+                        let harness = task.harness.as_deref().unwrap_or("");
+                        let ver = verify_rust_code_sandboxed(&resp, harness);
+                        outcomes.push((task.id.clone(), ver.passed));
+                        if ver.passed {
+                            code_passed += 1;
+                        } else {
+                            failures.push(EvalFailure {
+                                task_id: task.id.clone(),
+                                category: "ext_rust",
+                                diagnostics: ver.diagnostics,
+                            });
+                        }
+                    }
+                }
+            }
+            pure_tps
+        };
+
+        // 5. Self-contained Wave-0 vs Active canary KL divergence.
+        let canary_kl = if !active_experts {
+            0.0f32
+        } else {
+            let saved = model.export_top_half_expert_banks(0, 0);
+            let mut active_logits = Vec::with_capacity(CANARY_PROMPTS.len());
+            for &cp in CANARY_PROMPTS {
+                let ids = tok.encode(&format_smollm3_chat(None, cp, false));
+                active_logits.push(model.forward_last_logits_gpu(gpu, &ids, 0, &mut caches, &mut ws)?);
+            }
+            model.reset_top_half_experts_to_zero();
+            let kl_res = (|| -> Result<f32, String> {
+                let mut sum_kl = 0.0f32;
+                for (i, &cp) in CANARY_PROMPTS.iter().enumerate() {
+                    let ids = tok.encode(&format_smollm3_chat(None, cp, false));
+                    let base = model.forward_last_logits_gpu(gpu, &ids, 0, &mut caches, &mut ws)?;
+                    sum_kl += kl_divergence_logits(&base, &active_logits[i])?;
+                }
+                Ok(sum_kl / CANARY_PROMPTS.len() as f32)
+            })();
+            let restore_res = model.restore_top_half_expert_banks(&saved);
+            restore_res?;
+            kl_res?
+        };
+
+        let avg_decode_tok_per_sec = if total_secs > 0.0 {
+            total_toks as f64 / total_secs
+        } else {
+            pure_no_pld_tok_per_sec
+        };
+
+        Ok(EvalRunOutput {
+            scorecard: EvalScorecard {
+                model_id: model.config.id.clone(),
+                quant: match opts.quant {
+                    GpuQuantMode::Q4 => "q4".to_string(),
+                    GpuQuantMode::Bf16 => "bf16".to_string(),
+                },
+                think_mode: opts.think,
+                active_experts,
+                math_passed,
+                math_total,
+                pair_passed,
+                pair_total: pairs.len(),
+                code_passed,
+                code_total,
+                truncated_thoughts,
+                canary_kl,
+                avg_decode_tok_per_sec,
+                pure_no_pld_tok_per_sec,
+            },
+            outcomes,
+            failures,
+        })
+    }
+}

@@ -1026,6 +1026,48 @@ fn rocm_expert_bank_checkpoint_perturb_and_restore_roundtrip() {
     );
 }
 
+#[test]
+fn rocm_final_layer_analytical_lora_decreases_nll() {
+    let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    use thinking_core::shell::gpu_lora_train::{
+        train_final_layer_lora_token_sequences, LoraTrainOptions,
+    };
+
+    let gpu = RocmBackend::new().expect("RocmBackend::new failed");
+    let mut model = build_gpu_micro_model();
+    let seqs = vec![
+        (vec![1u32, 2, 3], vec![4u32, 5, 6]),
+        (vec![7u32, 8, 9], vec![10u32, 11]),
+    ];
+    let opts = LoraTrainOptions {
+        steps: 6,
+        lr: 2e-2,
+        weight_decay: 0.0,
+        max_grad_norm: 1.0,
+        max_seq_len: 64,
+    };
+    let rep = train_final_layer_lora_token_sequences(&mut model, &gpu, &seqs, &opts)
+        .expect("analytical GPU LoRA training failed");
+    assert_eq!(rep.steps_run, 6);
+    assert_eq!(rep.trace_count, 2);
+    assert_eq!(rep.total_answer_tokens, 5);
+    assert!(
+        rep.final_nll < rep.initial_nll,
+        "Analytical GPU LoRA AdamW must strictly decrease NLL: {} -> {}",
+        rep.initial_nll,
+        rep.final_nll
+    );
+    assert!(rep.final_grad_norm_a > 0.0 && rep.final_grad_norm_b > 0.0);
+    assert!(model.has_any_nonzero_experts());
+
+    // Multi-slot guard: analytical ungated backprop must reject >1 expert slot.
+    model.spawn_zero_init_expert_slot_top_half("slot2", 8).unwrap();
+    assert!(
+        train_final_layer_lora_token_sequences(&mut model, &gpu, &seqs, &opts).is_err(),
+        "multi-slot bank must be rejected by ungated analytical LoRA trainer"
+    );
+}
+
 /// Manual live 3B verified-task wave (`--ignored`): proves the full GPU loop and persistence.
 #[test]
 #[ignore = "live 3B training wave; run manually in WSL2 with --ignored"]

@@ -1,0 +1,410 @@
+//! Objective held-out evaluation benchmark suite and scorecard DTO (Zero-I/O Functional Core).
+
+use crate::eval::mcnemar::wilson_ci_95;
+use crate::types::VerificationResult;
+use crate::verify::math_logic::{
+    generate_perturbation_pair, generate_procedural_puzzle, verify_integer_answer, ProceduralPuzzle,
+};
+
+/// Training procedural math seed range (`7_000..49_999`).
+pub const TRAIN_MATH_BASE_SEED: u64 = 7_000;
+/// Validation procedural math seed range (`50_000..99_999`, used for per-wave selection).
+pub const HOLDOUT_MATH_BASE_SEED: u64 = 50_000;
+/// Locked final test procedural math seed range (`100_000+`, touched ONLY at milestone promotion).
+pub const LOCKED_TEST_MATH_BASE_SEED: u64 = 100_000;
+
+/// Strict 3-way dataset split to prevent test-set leakage and multi-wave overfitting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EvalSplit {
+    Train,
+    Validation,
+    LockedTest,
+    /// Combines Validation + LockedTest (never includes Train).
+    AllHeldOut,
+}
+
+impl EvalSplit {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Train => "train",
+            Self::Validation => "val",
+            Self::LockedTest => "test",
+            Self::AllHeldOut => "all",
+        }
+    }
+
+    pub fn math_base_seed(self) -> u64 {
+        match self {
+            Self::Train => TRAIN_MATH_BASE_SEED,
+            Self::Validation | Self::AllHeldOut => HOLDOUT_MATH_BASE_SEED,
+            Self::LockedTest => LOCKED_TEST_MATH_BASE_SEED,
+        }
+    }
+}
+
+/// Fixed general-capability canary prompts used to measure Wave-0 anchor KL divergence.
+pub const CANARY_PROMPTS: &[&str] = &[
+    "Explain in one sentence why the sky appears blue.",
+    "Summarize the difference between stack and heap memory in one sentence.",
+    "What is the capital of Japan? Reply in one short sentence.",
+    "Explain what a hash table does in one concise sentence.",
+];
+
+/// Strips a leading `<think>...</think>` reasoning block before answer verification.
+///
+/// Returns `None` if `<think>` was opened without a closing `</think>` (truncated mid-thought),
+/// preventing `verify_integer_answer` from falsely scoring intermediate scratchpad numbers.
+pub fn strip_think_block(response: &str) -> Option<&str> {
+    if let Some(close_idx) = response.rfind("</think>") {
+        let tail = response[close_idx + "</think>".len()..].trim();
+        if tail.contains("<think>") {
+            return None;
+        }
+        return Some(tail);
+    }
+    if response.contains("<think>") {
+        return None;
+    }
+    Some(response.trim())
+}
+
+/// Verifies a free-form math response (with or without `<think>...</think>`).
+pub fn verify_math_response(response: &str, expected: i64) -> VerificationResult {
+    let Some(answer_part) = strip_think_block(response) else {
+        return VerificationResult {
+            passed: false,
+            score: 0.0,
+            elapsed_ms: 0,
+            diagnostics: "Response truncated inside unclosed <think> block.".to_string(),
+        };
+    };
+    verify_integer_answer(answer_part, expected)
+}
+
+/// Generates `count` procedural math puzzles for the requested split.
+/// `AllHeldOut` combines `Validation` and `LockedTest` disjointly.
+pub fn math_puzzles_for_split(split: EvalSplit, count: usize) -> Vec<ProceduralPuzzle> {
+    if split == EvalSplit::AllHeldOut {
+        let locked_n = count / 2;
+        let val_n = count - locked_n;
+        let mut out = math_puzzles_for_split(EvalSplit::Validation, val_n);
+        out.extend(math_puzzles_for_split(EvalSplit::LockedTest, locked_n));
+        return out;
+    }
+    let base = split.math_base_seed();
+    (0..count)
+        .map(|i| generate_procedural_puzzle(base + i as u64))
+        .collect()
+}
+
+/// Generates `pairs` counterfactual `<` vs `<=` boundary pairs for the requested split.
+/// `AllHeldOut` combines `Validation` and `LockedTest` disjointly.
+pub fn perturbation_pairs_for_split(
+    split: EvalSplit,
+    pairs: usize,
+) -> Vec<(ProceduralPuzzle, ProceduralPuzzle)> {
+    if split == EvalSplit::AllHeldOut {
+        let locked_n = pairs / 2;
+        let val_n = pairs - locked_n;
+        let mut out = perturbation_pairs_for_split(EvalSplit::Validation, val_n);
+        out.extend(perturbation_pairs_for_split(EvalSplit::LockedTest, locked_n));
+        return out;
+    }
+    let base = split.math_base_seed() + 10_000;
+    (0..pairs)
+        .map(|i| generate_perturbation_pair(base + (i as u64) * 2))
+        .collect()
+}
+
+/// Generates `count` held-out procedural math puzzles from `HOLDOUT_MATH_BASE_SEED`.
+pub fn held_out_math_puzzles(count: usize) -> Vec<ProceduralPuzzle> {
+    math_puzzles_for_split(EvalSplit::Validation, count)
+}
+
+/// Generates `pairs` counterfactual `<` vs `<=` boundary pairs from `HOLDOUT_MATH_BASE_SEED + 10_000`.
+pub fn held_out_perturbation_pairs(pairs: usize) -> Vec<(ProceduralPuzzle, ProceduralPuzzle)> {
+    perturbation_pairs_for_split(EvalSplit::Validation, pairs)
+}
+
+/// Immutable evaluation scorecard emitted by `thinking-core eval`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EvalScorecard {
+    pub model_id: String,
+    pub quant: String,
+    pub think_mode: bool,
+    pub active_experts: bool,
+    pub math_passed: usize,
+    pub math_total: usize,
+    pub pair_passed: usize,
+    pub pair_total: usize,
+    pub code_passed: usize,
+    pub code_total: usize,
+    pub truncated_thoughts: usize,
+    pub canary_kl: f32,
+    pub avg_decode_tok_per_sec: f64,
+    pub pure_no_pld_tok_per_sec: f64,
+}
+
+impl EvalScorecard {
+    pub fn math_pass_rate(&self) -> f64 {
+        if self.math_total == 0 {
+            0.0
+        } else {
+            self.math_passed as f64 / self.math_total as f64
+        }
+    }
+
+    pub fn code_pass_rate(&self) -> f64 {
+        if self.code_total == 0 {
+            0.0
+        } else {
+            self.code_passed as f64 / self.code_total as f64
+        }
+    }
+
+    pub fn to_json(&self) -> String {
+        let math_ci = wilson_ci_95(self.math_passed, self.math_total);
+        let code_ci = wilson_ci_95(self.code_passed, self.code_total);
+        format!(
+            "{{\"model\":\"{}\",\"quant\":\"{}\",\"think\":{},\"active_experts\":{},\"math_passed\":{},\"math_total\":{},\"math_pass_rate\":{:.4},\"math_ci_95\":[{:.4},{:.4}],\"pair_passed\":{},\"pair_total\":{},\"code_passed\":{},\"code_total\":{},\"code_pass_rate\":{:.4},\"code_ci_95\":[{:.4},{:.4}],\"truncated_thoughts\":{},\"canary_kl\":{:.6},\"avg_decode_tok_per_sec\":{:.2},\"pure_no_pld_tok_per_sec\":{:.2}}}",
+            escape_json_str(&self.model_id),
+            escape_json_str(&self.quant),
+            self.think_mode,
+            self.active_experts,
+            self.math_passed,
+            self.math_total,
+            self.math_pass_rate(),
+            math_ci.0,
+            math_ci.1,
+            self.pair_passed,
+            self.pair_total,
+            self.code_passed,
+            self.code_total,
+            self.code_pass_rate(),
+            code_ci.0,
+            code_ci.1,
+            self.truncated_thoughts,
+            self.canary_kl,
+            self.avg_decode_tok_per_sec,
+            self.pure_no_pld_tok_per_sec,
+        )
+    }
+}
+
+fn escape_json_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Verifier kind for an external JSONL benchmark task (`--suite <file.jsonl>`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExternalTaskKind {
+    Math,
+    Exact,
+    Rust,
+}
+
+/// One external benchmark task loaded from JSONL (supports GSM8K, HumanEval-Rust, custom domains).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalSuiteTask {
+    pub id: String,
+    pub kind: ExternalTaskKind,
+    pub prompt: String,
+    pub expected: String,
+    pub harness: Option<String>,
+}
+
+/// String- and depth-aware JSON field extractor for one top-level JSONL object line.
+/// Handles escaped quotes `\"`, `\n`, `\r`, `\t`, `\\`, `\uXXXX`, `{}` inside Rust test harnesses,
+/// ignores nested objects/arrays (`depth > 1`), and accepts string or bare numeric values.
+fn extract_json_string_field(line: &str, key: &str) -> Option<String> {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    let parse_str = |pos: &mut usize| -> Option<String> {
+        if *pos >= bytes.len() || bytes[*pos] != b'"' {
+            return None;
+        }
+        *pos += 1;
+        let mut out = String::new();
+        while *pos < bytes.len() {
+            let b = bytes[*pos];
+            if b == b'"' {
+                *pos += 1;
+                return Some(out);
+            }
+            if b == b'\\' {
+                *pos += 1;
+                if *pos >= bytes.len() {
+                    return None;
+                }
+                let ch = line[*pos..].chars().next()?;
+                *pos += ch.len_utf8();
+                match ch {
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    '/' => out.push('/'),
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    'b' => out.push('\u{0008}'),
+                    'f' => out.push('\u{000C}'),
+                    'u' if *pos + 4 <= bytes.len() => {
+                        let hex = &line[*pos..*pos + 4];
+                        if let Ok(cp) = u32::from_str_radix(hex, 16) {
+                            if let Some(decoded) = char::from_u32(cp) {
+                                out.push(decoded);
+                                *pos += 4;
+                                continue;
+                            }
+                        }
+                        out.push('u');
+                    }
+                    other => out.push(other),
+                }
+            } else {
+                let ch = line[*pos..].chars().next()?;
+                out.push(ch);
+                *pos += ch.len_utf8();
+            }
+        }
+        None
+    };
+
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' | b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            b'"' => {
+                let field_name = parse_str(&mut i)?;
+                if depth != 1 {
+                    continue;
+                }
+                while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                if i < bytes.len() && bytes[i] == b':' {
+                    i += 1;
+                    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                        i += 1;
+                    }
+                    if i < bytes.len() && bytes[i] == b'"' {
+                        let val = parse_str(&mut i)?;
+                        if field_name == key {
+                            return Some(val);
+                        }
+                    } else if i < bytes.len()
+                        && (bytes[i].is_ascii_digit() || bytes[i] == b'-')
+                    {
+                        let start = i;
+                        while i < bytes.len()
+                            && !matches!(bytes[i], b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n')
+                        {
+                            i += 1;
+                        }
+                        if field_name == key {
+                            return Some(line[start..i].to_string());
+                        }
+                    }
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// Parses an external JSONL benchmark suite (`{"id","kind","prompt","expected","harness"}`).
+pub fn parse_external_suite_jsonl(text: &str) -> Result<Vec<ExternalSuiteTask>, String> {
+    use std::collections::HashSet;
+    let mut tasks = Vec::new();
+    let mut seen_ids = HashSet::new();
+    for (idx, line) in text.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let id = extract_json_string_field(trimmed, "id")
+            .ok_or_else(|| format!("JSONL suite line {} missing string field 'id'.", idx + 1))?;
+        if id.trim().is_empty() || id.chars().any(|c| matches!(c, '\t' | '\n' | '\r')) {
+            return Err(format!(
+                "JSONL suite line {} has invalid task 'id' (empty or contains tab/newline).",
+                idx + 1
+            ));
+        }
+        if !seen_ids.insert(id.clone()) {
+            return Err(format!(
+                "JSONL suite line {} has duplicate task id '{id}'.",
+                idx + 1
+            ));
+        }
+        let kind_str = extract_json_string_field(trimmed, "kind")
+            .unwrap_or_else(|| "exact".to_string());
+        let kind = match kind_str.as_str() {
+            "math" => ExternalTaskKind::Math,
+            "exact" => ExternalTaskKind::Exact,
+            "rust" => ExternalTaskKind::Rust,
+            other => {
+                return Err(format!(
+                    "JSONL suite line {} has unknown kind '{other}' (expected math|exact|rust).",
+                    idx + 1
+                ));
+            }
+        };
+        let prompt = extract_json_string_field(trimmed, "prompt")
+            .ok_or_else(|| format!("JSONL suite line {} missing string field 'prompt'.", idx + 1))?;
+        let expected = extract_json_string_field(trimmed, "expected").unwrap_or_default();
+        let harness = extract_json_string_field(trimmed, "harness");
+        match kind {
+            ExternalTaskKind::Math => {
+                if expected.trim().parse::<i64>().is_err() {
+                    return Err(format!(
+                        "JSONL suite line {} (math task '{id}') requires integer 'expected', got '{expected}'.",
+                        idx + 1
+                    ));
+                }
+            }
+            ExternalTaskKind::Exact => {
+                if expected.trim().is_empty() {
+                    return Err(format!(
+                        "JSONL suite line {} (exact task '{id}') requires a non-empty 'expected' field.",
+                        idx + 1
+                    ));
+                }
+            }
+            ExternalTaskKind::Rust => {
+                if harness.as_deref().unwrap_or("").trim().is_empty() {
+                    return Err(format!(
+                        "JSONL suite line {} (rust task '{id}') requires a non-empty 'harness' field.",
+                        idx + 1
+                    ));
+                }
+            }
+        }
+        tasks.push(ExternalSuiteTask {
+            id,
+            kind,
+            prompt,
+            expected,
+            harness,
+        });
+    }
+    Ok(tasks)
+}

@@ -18,3 +18,5 @@ mod m16_q4_quant;
 mod m17_pld_spec_decode;
 mod m18_conversation_stream;
 mod m19_self_improve;
+mod m20_eval_benchmark;
+mod m21_self_play_lora;

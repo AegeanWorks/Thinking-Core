@@ -2673,6 +2673,210 @@ impl GpuResidentModel {
         }
         Ok((rows, vocab, all))
     }
+
+    /// Forward pass capturing the final transformer block's MLP-expert input (`h_mlp`),
+    /// final residual stream (`x_out`), final RMSNorm weights, and LM-head logits for
+    /// token rows `row_start..token_ids.len()`. Used for exact analytical final-layer LoRA backprop.
+    pub fn forward_final_layer_activations_gpu(
+        &mut self,
+        gpu: &RocmBackend,
+        token_ids: &[u32],
+        row_start: usize,
+        caches: &mut [GpuLayerKvCache],
+        ws: &mut GpuWorkspace,
+    ) -> Result<FinalLayerActivations, String> {
+        if token_ids.is_empty() || row_start >= token_ids.len() {
+            return Err("Invalid token_ids/row_start for final-layer activations.".to_string());
+        }
+        self.run_layers_gpu(gpu, token_ids, 0, caches, ws)?;
+        let d = self.config.hidden_size;
+        let vocab = self.config.vocab_size;
+        let rows = token_ids.len();
+        let sel_rows = rows - row_start;
+
+        // Capture `h_mlp` (ws.d_h_bf16 from final block's norm2) BEFORE final norm overwrites it.
+        let mut h_all_bf16 = vec![0u16; rows * d];
+        ws.d_h_bf16.copy_to_u16_slice(&mut h_all_bf16)?;
+        let h_mlp: Vec<f32> = h_all_bf16[row_start * d..]
+            .iter()
+            .map(|&bits| bf16_to_f32(bits))
+            .collect();
+
+        let mut x_all = vec![0.0f32; rows * d];
+        ws.d_x.copy_to_f32_slice(&mut x_all)?;
+        let x_out = x_all[row_start * d..].to_vec();
+
+        let mut final_norm_w = vec![0.0f32; d];
+        self.final_norm_gpu.copy_to_f32_slice(&mut final_norm_w)?;
+
+        let mut logits = Vec::with_capacity(sel_rows * vocab);
+        let mut row = row_start;
+        while row < rows {
+            let chunk = (rows - row).min(LM_HEAD_BATCH_CHUNK);
+            let row_ptr = unsafe { ws.d_x.ptr.cast::<f32>().add(row * d) };
+            check_hip(
+                unsafe {
+                    tc_rms_norm_f32_to_bf16(
+                        row_ptr,
+                        self.final_norm_gpu.ptr.cast::<f32>(),
+                        ws.d_h_bf16.ptr.cast::<u16>(),
+                        chunk as c_int,
+                        d as c_int,
+                        self.config.rms_norm_eps,
+                        ptr::null_mut(),
+                    )
+                },
+                "tc_rms_norm_f32_to_bf16(lora_final)",
+            )?;
+            gpu.linear_dev(
+                ws.d_h_bf16.ptr as *const c_void,
+                &self.lm_head_gpu,
+                ws.d_logits_batch.ptr,
+                chunk,
+                ptr::null_mut(),
+            )?;
+            let start = logits.len();
+            logits.resize(start + chunk * vocab, 0.0);
+            ws.d_logits_batch.copy_to_f32_slice(&mut logits[start..])?;
+            row += chunk;
+        }
+
+        Ok(FinalLayerActivations {
+            rows: sel_rows,
+            hidden_size: d,
+            vocab_size: vocab,
+            h_mlp,
+            x_out,
+            final_norm_w,
+            logits,
+        })
+    }
+
+    /// Exact batched backward projection through the LM head on GPU:
+    /// `d_norm_h[M, D] = d_logits[M, V] @ W_lm[V, D]` (BF16 Tensor Cores -> F32 output).
+    pub fn lm_head_backward_rows_gpu(
+        &self,
+        gpu: &RocmBackend,
+        d_logits: &[f32],
+        num_rows: usize,
+    ) -> Result<Vec<f32>, String> {
+        let d = self.config.hidden_size;
+        let vocab = self.config.vocab_size;
+        if num_rows == 0 || d_logits.len() != num_rows * vocab {
+            return Err(format!(
+                "lm_head_backward_rows_gpu shape mismatch: len={}, rows={num_rows}, vocab={vocab}.",
+                d_logits.len()
+            ));
+        }
+        let d_logits_bf16: Vec<u16> = d_logits.iter().map(|&v| f32_to_bf16(v)).collect();
+        let d_grad_buf = DeviceBuf::alloc_bytes(d_logits_bf16.len() * std::mem::size_of::<u16>())?;
+        d_grad_buf.upload_u16_slice(&d_logits_bf16)?;
+        let d_out_buf = DeviceBuf::alloc_bytes(num_rows * d * std::mem::size_of::<f32>())?;
+
+        let alpha: f32 = 1.0;
+        let beta: f32 = 0.0;
+        let launch_gemm = |d_w_bf16: *const c_void| -> Result<(), String> {
+            check_rocblas(
+                unsafe {
+                    rocblas_gemm_ex(
+                        gpu.handle,
+                        ROCBLAS_OPERATION_NONE,
+                        ROCBLAS_OPERATION_NONE,
+                        d as c_int,
+                        num_rows as c_int,
+                        vocab as c_int,
+                        (&alpha as *const f32).cast::<c_void>(),
+                        d_w_bf16,
+                        ROCBLAS_DATATYPE_BF16_R,
+                        d as c_int,
+                        d_grad_buf.ptr as *const c_void,
+                        ROCBLAS_DATATYPE_BF16_R,
+                        vocab as c_int,
+                        (&beta as *const f32).cast::<c_void>(),
+                        d_out_buf.ptr as *const c_void,
+                        ROCBLAS_DATATYPE_F32_R,
+                        d as c_int,
+                        d_out_buf.ptr,
+                        ROCBLAS_DATATYPE_F32_R,
+                        d as c_int,
+                        ROCBLAS_DATATYPE_F32_R,
+                        ROCBLAS_GEMM_ALGO_STANDARD,
+                        0,
+                        0,
+                    )
+                },
+                "rocblas_gemm_ex(lm_head_backward)",
+            )
+        };
+
+        match &self.lm_head_gpu {
+            GpuLinearWeight::Bf16(mat) => launch_gemm(mat.buf.ptr as *const c_void)?,
+            GpuLinearWeight::Q4(mat) => {
+                let w_bytes = mat.out_features * mat.in_features * 2;
+                RocmBackend::ensure_scratch(&gpu.scratch_dequant_bf16, w_bytes)?;
+                let w_guard = gpu.scratch_dequant_bf16.borrow();
+                let d_w = w_guard.as_ref().unwrap();
+                check_hip(
+                    unsafe {
+                        tc_dequant_q4_to_bf16(
+                            mat.qdata_buf.ptr.cast::<u8>(),
+                            mat.scales_buf.ptr.cast::<u16>(),
+                            d_w.ptr.cast::<u16>(),
+                            mat.out_features as c_int,
+                            mat.in_features as c_int,
+                            ptr::null_mut(),
+                        )
+                    },
+                    "tc_dequant_q4_to_bf16(lm_head_backward)",
+                )?;
+                launch_gemm(d_w.ptr as *const c_void)?;
+            }
+        }
+        check_hip(unsafe { hipDeviceSynchronize() }, "hipDeviceSynchronize(lm_head_backward)")?;
+        let mut out = vec![0.0f32; num_rows * d];
+        d_out_buf.copy_to_f32_slice(&mut out)?;
+        Ok(out)
+    }
+
+    /// Snapshots `(A, B)` of the active (last) expert slot on the final layer's `mlp_experts`.
+    pub fn snapshot_final_mlp_slot_ab(&self) -> Option<(Vec<f32>, Vec<f32>)> {
+        let last = self.blocks.last()?;
+        let exp = last.mlp_experts.experts.last()?;
+        Some((exp.a.data.clone(), exp.b.data.clone()))
+    }
+
+    /// Restores `(A, B)` of the active (last) expert slot on the final layer's `mlp_experts`.
+    pub fn restore_final_mlp_slot_ab(&mut self, a: &[f32], b: &[f32]) -> Result<(), String> {
+        let last = self
+            .blocks
+            .last_mut()
+            .ok_or_else(|| "Model has no transformer blocks.".to_string())?;
+        let exp = last
+            .mlp_experts
+            .experts
+            .last_mut()
+            .ok_or_else(|| "Final layer has no active mlp_experts slot.".to_string())?;
+        if exp.a.data.len() != a.len() || exp.b.data.len() != b.len() {
+            return Err("Final layer LoRA snapshot length mismatch.".to_string());
+        }
+        exp.a.data.copy_from_slice(a);
+        exp.b.data.copy_from_slice(b);
+        last.mlp_experts.bump_revision();
+        last.gpu_experts.mlp = None;
+        Ok(())
+    }
+}
+
+/// Captured final-layer activations and logits over answer-token rows for analytical LoRA backprop.
+#[derive(Debug, Clone)]
+pub struct FinalLayerActivations {
+    pub rows: usize,
+    pub hidden_size: usize,
+    pub vocab_size: usize,
+    pub h_mlp: Vec<f32>,
+    pub x_out: Vec<f32>,
+    pub final_norm_w: Vec<f32>,
+    pub logits: Vec<f32>,
 }
 
 /// `SpecDecodeBackend` adapter over one hot-resident GPU model and KV cache set.

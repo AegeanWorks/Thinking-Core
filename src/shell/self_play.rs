@@ -1,0 +1,207 @@
+//! Self-play verified trace collector (Imperative Shell): samples candidate solutions on the
+//! `Train` split, verifies them with exact math/`rustc` verifiers, and persists winning traces.
+
+use std::fs;
+use std::path::Path;
+
+use crate::engine::trace_buffer::{decode_traces, encode_traces, TraceBuffer};
+use crate::shell::store::write_atomic_with_bak;
+
+/// Atomically persists a `TraceBuffer` (`temp -> fsync -> .bak -> rename`).
+pub fn save_traces(path: &Path, buffer: &TraceBuffer) -> Result<(), String> {
+    write_atomic_with_bak(path, encode_traces(buffer).as_bytes())
+}
+
+/// Loads a `TraceBuffer` from disk (`TraceBuffer::new()` if absent).
+pub fn load_traces(path: &Path) -> Result<TraceBuffer, String> {
+    if !path.exists() {
+        return Ok(TraceBuffer::new());
+    }
+    let text = fs::read_to_string(path)
+        .map_err(|e| format!("Failed reading trace buffer '{}': {e}", path.display()))?;
+    decode_traces(&text)
+}
+
+#[cfg(feature = "rocm")]
+pub mod rocm_self_play {
+    use crate::backend_rocm::{GpuLayerKvCache, GpuResidentModel, GpuWorkspace, RocmBackend};
+    use crate::engine::sampler::{sample_next_token, SamplingParams};
+    use crate::engine::trace_buffer::{TraceBuffer, VerifiedTrace};
+    use crate::eval::benchmark::{math_puzzles_for_split, verify_math_response, EvalSplit};
+    use crate::model::tokenizer::{format_smollm3_chat, BpeTokenizer};
+    use crate::shell::eval_runner::verify_rust_code_sandboxed;
+    use crate::verify::rust_code::rust_tasks_for_split;
+
+    #[derive(Debug, Clone)]
+    pub struct SelfPlayOptions {
+        pub math_tasks: usize,
+        pub rust_tasks: usize,
+        pub samples_per_task: usize,
+        pub max_tokens: usize,
+        pub temperature: f32,
+        pub top_p: f32,
+        pub seed: u64,
+        pub think: bool,
+    }
+
+    impl Default for SelfPlayOptions {
+        fn default() -> Self {
+            Self {
+                math_tasks: 12,
+                rust_tasks: 8,
+                samples_per_task: 4,
+                max_tokens: 256,
+                temperature: 0.7,
+                top_p: 0.9,
+                seed: 42,
+                think: false,
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sample_reply(
+        model: &mut GpuResidentModel,
+        gpu: &RocmBackend,
+        tok: &BpeTokenizer,
+        caches: &mut [GpuLayerKvCache],
+        ws: &mut GpuWorkspace,
+        prompt_text: &str,
+        max_tokens: usize,
+        params: &SamplingParams,
+        eos: u32,
+    ) -> Result<String, String> {
+        let prompt_ids = tok.encode(prompt_text);
+        let logits = model.forward_last_logits_gpu(gpu, &prompt_ids, 0, caches, ws)?;
+        let mut next = sample_next_token(&logits, params, 0)?;
+        let mut generated = Vec::with_capacity(max_tokens);
+        let mut pos = prompt_ids.len();
+        for step in 0..max_tokens {
+            if next == eos {
+                break;
+            }
+            generated.push(next);
+            if step + 1 < max_tokens {
+                let row = model.forward_last_logits_gpu(gpu, &[next], pos, caches, ws)?;
+                next = sample_next_token(&row, params, step + 1)?;
+                pos += 1;
+            }
+        }
+        Ok(tok.decode(&generated, true))
+    }
+
+    /// Collects verified winning traces (and optional losing attempts for CPO/SimPO) strictly from
+    /// `EvalSplit::Train` (never touches `Validation` or `LockedTest`).
+    pub fn collect_train_traces(
+        model: &mut GpuResidentModel,
+        gpu: &RocmBackend,
+        tok: &BpeTokenizer,
+        opts: &SelfPlayOptions,
+    ) -> Result<TraceBuffer, String> {
+        let max_seq = (opts.max_tokens + 512).max(1024);
+        let mut caches = model.new_gpu_kv_caches(max_seq)?;
+        let mut ws = GpuWorkspace::allocate(&model.config, 512)?;
+        let eos = tok
+            .token_to_id("<|im_end|>")
+            .unwrap_or(model.config.eos_token_id);
+        let k = opts.samples_per_task.max(1);
+        let mut buffer = TraceBuffer::new();
+
+        // 1. Train-split procedural math tasks.
+        for (ti, puzzle) in math_puzzles_for_split(EvalSplit::Train, opts.math_tasks)
+            .into_iter()
+            .enumerate()
+        {
+            let formatted = format_smollm3_chat(None, &puzzle.task.prompt, opts.think);
+            let mut win: Option<String> = None;
+            let mut lose: Option<String> = None;
+            for attempt in 0..k {
+                let s = opts.seed ^ ((ti as u64) << 16) ^ (attempt as u64 * 1009);
+                let params = if attempt == 0 {
+                    SamplingParams {
+                        temperature: 0.0,
+                        top_p: 1.0,
+                        seed: s,
+                    }
+                } else {
+                    SamplingParams {
+                        temperature: opts.temperature,
+                        top_p: opts.top_p,
+                        seed: s,
+                    }
+                };
+                let reply = sample_reply(
+                    model, gpu, tok, &mut caches, &mut ws, &formatted, opts.max_tokens, &params, eos,
+                )?;
+                if verify_math_response(&reply, puzzle.exact_answer).passed {
+                    if win.is_none() {
+                        win = Some(reply);
+                    }
+                } else if lose.is_none() {
+                    lose = Some(reply);
+                }
+                if win.is_some() && lose.is_some() {
+                    break;
+                }
+            }
+            if let Some(winning_reply) = win {
+                buffer.push(VerifiedTrace {
+                    task_id: puzzle.task.id,
+                    prompt: formatted,
+                    winning_reply,
+                    losing_reply: lose,
+                });
+            }
+        }
+
+        // 2. Train-split Rust coding tasks.
+        for (ti, task) in rust_tasks_for_split(EvalSplit::Train)
+            .into_iter()
+            .take(opts.rust_tasks)
+            .enumerate()
+        {
+            let formatted = format_smollm3_chat(None, task.prompt, opts.think);
+            let mut win: Option<String> = None;
+            let mut lose: Option<String> = None;
+            for attempt in 0..k {
+                let s = opts.seed ^ 0xA5A5_0000 ^ ((ti as u64) << 16) ^ (attempt as u64 * 1009);
+                let params = if attempt == 0 {
+                    SamplingParams {
+                        temperature: 0.0,
+                        top_p: 1.0,
+                        seed: s,
+                    }
+                } else {
+                    SamplingParams {
+                        temperature: opts.temperature,
+                        top_p: opts.top_p,
+                        seed: s,
+                    }
+                };
+                let reply = sample_reply(
+                    model, gpu, tok, &mut caches, &mut ws, &formatted, opts.max_tokens, &params, eos,
+                )?;
+                if verify_rust_code_sandboxed(&reply, task.test_harness).passed {
+                    if win.is_none() {
+                        win = Some(reply);
+                    }
+                } else if lose.is_none() {
+                    lose = Some(reply);
+                }
+                if win.is_some() && lose.is_some() {
+                    break;
+                }
+            }
+            if let Some(winning_reply) = win {
+                buffer.push(VerifiedTrace {
+                    task_id: task.id.to_string(),
+                    prompt: formatted,
+                    winning_reply,
+                    losing_reply: lose,
+                });
+            }
+        }
+
+        Ok(buffer)
+    }
+}

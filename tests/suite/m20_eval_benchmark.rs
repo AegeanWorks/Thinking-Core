@@ -1,0 +1,255 @@
+//! M20: Held-out evaluation benchmark suite, `<think>` stripping, and Rust code extractor tests.
+
+use thinking_core::eval::benchmark::{
+    held_out_math_puzzles, held_out_perturbation_pairs, strip_think_block, verify_math_response,
+    EvalScorecard, HOLDOUT_MATH_BASE_SEED,
+};
+use thinking_core::verify::rust_code::{
+    assemble_test_source, extract_rust_code, held_out_rust_tasks,
+};
+
+#[test]
+fn strip_think_block_handles_closed_unclosed_and_plain_responses() {
+    assert_eq!(strip_think_block("42"), Some("42"));
+    assert_eq!(strip_think_block("<think>\n3+4=7\n</think>\n7"), Some("7"));
+    // Truncated mid-thought must return None so scratchpad digits are never falsely scored.
+    assert_eq!(strip_think_block("<think>\nlet x = 42; still thinking..."), None);
+
+    let trunc = verify_math_response("<think>maybe 12", 12);
+    assert!(!trunc.passed);
+    assert!(trunc.diagnostics.contains("truncated"));
+
+    let ok = verify_math_response("<think>calc 99 then 12</think>\nThe answer is 12.", 12);
+    assert!(ok.passed);
+}
+
+#[test]
+fn extract_rust_code_handles_fences_think_blocks_and_truncation() {
+    let fenced = "<think>plan</think>\n```rust\npub fn f() -> i32 { 1 }\n```";
+    assert_eq!(extract_rust_code(fenced).as_deref(), Some("pub fn f() -> i32 { 1 }"));
+
+    let generic = "```\npub fn g() {}\n```";
+    assert_eq!(extract_rust_code(generic).as_deref(), Some("pub fn g() {}"));
+
+    assert_eq!(extract_rust_code("<think>```rust\npub fn bad() {}```"), None);
+    assert_eq!(extract_rust_code("   "), None);
+}
+
+#[test]
+fn held_out_suites_are_disjoint_and_scorecard_formats_valid_json() {
+    let puzzles = held_out_math_puzzles(4);
+    assert_eq!(puzzles.len(), 4);
+    assert!(puzzles[0].task.id.contains(&HOLDOUT_MATH_BASE_SEED.to_string()));
+
+    let pairs = held_out_perturbation_pairs(2);
+    assert_eq!(pairs.len(), 2);
+    assert_ne!(pairs[0].0.task.prompt, pairs[0].1.task.prompt);
+
+    let tasks = held_out_rust_tasks();
+    assert_eq!(tasks.len(), 15);
+    let src = assemble_test_source("pub fn dummy() {}", tasks[0].test_harness);
+    assert!(src.contains("#[cfg(test)]"));
+
+    let card = EvalScorecard {
+        model_id: "SmolLM3-3B".to_string(),
+        quant: "q4".to_string(),
+        think_mode: false,
+        active_experts: false,
+        math_passed: 3,
+        math_total: 4,
+        pair_passed: 1,
+        pair_total: 2,
+        code_passed: 5,
+        code_total: 8,
+        truncated_thoughts: 0,
+        canary_kl: 0.0,
+        avg_decode_tok_per_sec: 72.5,
+        pure_no_pld_tok_per_sec: 91.2,
+    };
+    let json = card.to_json();
+    assert!(json.contains("\"math_pass_rate\":0.7500"));
+    assert!(json.contains("\"code_pass_rate\":0.6250"));
+    assert!(json.contains("\"pure_no_pld_tok_per_sec\":91.20"));
+}
+
+#[test]
+fn sandboxed_rust_verifier_passes_valid_solution_and_rejects_buggy_code() {
+    use thinking_core::shell::eval_runner::verify_rust_code_sandboxed;
+    let task = &held_out_rust_tasks()[0]; // rust-dedup-preserve-order
+    let good = "```rust\npub fn dedup_preserve(nums: &[i32]) -> Vec<i32> {\n    let mut out = Vec::new();\n    for &x in nums {\n        if !out.contains(&x) { out.push(x); }\n    }\n    out\n}\n```";
+    let res_ok = verify_rust_code_sandboxed(good, task.test_harness);
+    assert!(res_ok.passed, "expected valid solution to pass: {}", res_ok.diagnostics);
+
+    let bad = "```rust\npub fn dedup_preserve(nums: &[i32]) -> Vec<i32> { nums.to_vec() }\n```";
+    let res_bad = verify_rust_code_sandboxed(bad, task.test_harness);
+    assert!(!res_bad.passed, "expected buggy solution to fail");
+}
+
+#[test]
+fn mcnemar_exact_matches_analytical_binomial_and_handles_large_n_and_outcomes_roundtrip() {
+    use thinking_core::eval::mcnemar::{
+        decode_task_outcomes, encode_task_outcomes, mcnemar_by_task_id, mcnemar_exact,
+        mcnemar_from_counts, McNemarCounts, McNemarVerdict,
+    };
+
+    // Exact small-sample check: b = 0 regressions, c = 5 improvements -> p_one = 1/32 = 0.03125
+    let base = vec![true, false, false, false, false, false];
+    let cand = vec![true, true, true, true, true, true];
+    let rep = mcnemar_exact(&base, &cand, 0.05).unwrap();
+    assert_eq!(rep.counts.both_pass, 1);
+    assert_eq!(rep.counts.regressions, 0);
+    assert_eq!(rep.counts.improvements, 5);
+    assert!((rep.p_one_sided_improve - 0.03125).abs() < 1e-12);
+    assert!((rep.p_two_sided - 0.0625).abs() < 1e-12);
+    assert_eq!(rep.verdict, McNemarVerdict::SignificantImprovement);
+
+    // Regression case: b = 6, c = 0 -> p_one_regress = 1/64 = 0.015625
+    let reg = mcnemar_from_counts(
+        McNemarCounts { both_pass: 10, both_fail: 5, regressions: 6, improvements: 0 },
+        0.05,
+    );
+    assert!((reg.p_one_sided_regress - (1.0 / 64.0)).abs() < 1e-12);
+    assert_eq!(reg.verdict, McNemarVerdict::SignificantRegression);
+
+    // Tied discordant pairs -> p_two = 1.0, Inconclusive
+    let tie = mcnemar_from_counts(
+        McNemarCounts { both_pass: 4, both_fail: 4, regressions: 3, improvements: 3 },
+        0.05,
+    );
+    assert!((tie.p_two_sided - 1.0).abs() < 1e-12);
+    assert_eq!(tie.verdict, McNemarVerdict::Inconclusive);
+
+    // Large discordant count (n = 500) must not overflow f64
+    let big = mcnemar_from_counts(
+        McNemarCounts { both_pass: 200, both_fail: 100, regressions: 200, improvements: 300 },
+        0.01,
+    );
+    assert!(big.p_one_sided_improve.is_finite() && big.p_one_sided_improve < 1e-4);
+    assert_eq!(big.verdict, McNemarVerdict::SignificantImprovement);
+
+    // Task-ID alignment + TSV roundtrip
+    let t_base = vec![("t1".into(), false), ("t2".into(), false), ("t3".into(), false), ("t4".into(), false), ("t5".into(), false)];
+    let t_cand = vec![("t5".into(), true), ("t1".into(), true), ("t2".into(), true), ("t3".into(), true), ("t4".into(), true)];
+    let decoded = decode_task_outcomes(&encode_task_outcomes(&t_base)).unwrap();
+    assert_eq!(decoded, t_base);
+    let aligned = mcnemar_by_task_id(&decoded, &t_cand, 0.05).unwrap();
+    assert_eq!(aligned.verdict, McNemarVerdict::SignificantImprovement);
+    assert!(aligned.to_json().contains("\"verdict\":\"SIGNIFICANT_IMPROVEMENT\""));
+    assert!(aligned.to_json().contains("\"delta_ci_95\":["));
+}
+
+#[test]
+fn wilson_newcombe_bonferroni_three_way_splits_and_jsonl_suite_parser() {
+    use std::collections::HashSet;
+    use thinking_core::eval::benchmark::{
+        math_puzzles_for_split, parse_external_suite_jsonl, EvalSplit, ExternalTaskKind,
+    };
+    use thinking_core::eval::mcnemar::{
+        adjusted_alpha, newcombe_paired_ci_95, wilson_ci_95, McNemarCounts,
+    };
+    use thinking_core::verify::rust_code::rust_tasks_for_split;
+
+    // Wilson 95% CI bounds + empty guard
+    assert_eq!(wilson_ci_95(0, 0), (0.0, 0.0));
+    let (lo, hi) = wilson_ci_95(20, 40);
+    assert!(lo > 0.33 && lo < 0.36 && hi > 0.64 && hi < 0.67);
+
+    // Newcombe Method 10 zero-marginal guard (0/N and N/N must never produce NaN!)
+    let ci_zero = newcombe_paired_ci_95(McNemarCounts {
+        both_pass: 0,
+        both_fail: 0,
+        regressions: 0,
+        improvements: 10,
+    });
+    assert!(ci_zero.0.is_finite() && ci_zero.1.is_finite() && ci_zero.0 > 0.5 && ci_zero.1 <= 1.0);
+
+    // Bonferroni peeking guard
+    assert!((adjusted_alpha(0.05, 20).unwrap() - 0.0025).abs() < 1e-12);
+    assert!(adjusted_alpha(0.05, 0).is_err());
+
+    // 3-way split strict disjointness (math & Rust)
+    let m_train: HashSet<_> = math_puzzles_for_split(EvalSplit::Train, 10).into_iter().map(|p| p.task.id).collect();
+    let m_val: HashSet<_> = math_puzzles_for_split(EvalSplit::Validation, 10).into_iter().map(|p| p.task.id).collect();
+    let m_test: HashSet<_> = math_puzzles_for_split(EvalSplit::LockedTest, 10).into_iter().map(|p| p.task.id).collect();
+    assert!(m_train.is_disjoint(&m_val) && m_train.is_disjoint(&m_test) && m_val.is_disjoint(&m_test));
+
+    let r_train = rust_tasks_for_split(EvalSplit::Train);
+    let r_val = rust_tasks_for_split(EvalSplit::Validation);
+    let r_test = rust_tasks_for_split(EvalSplit::LockedTest);
+    assert_eq!((r_train.len(), r_val.len(), r_test.len()), (8, 15, 10));
+    let s_train: HashSet<_> = r_train.iter().map(|t| t.id).collect();
+    let s_val: HashSet<_> = r_val.iter().map(|t| t.id).collect();
+    let s_test: HashSet<_> = r_test.iter().map(|t| t.id).collect();
+    assert!(s_train.is_disjoint(&s_val) && s_train.is_disjoint(&s_test) && s_val.is_disjoint(&s_test));
+
+    // String-aware JSONL parser with escaped quotes, newlines, and braces inside Rust harness
+    let jsonl = "{\"id\":\"ext-1\",\"kind\":\"math\",\"prompt\":\"2+2?\",\"expected\":\"4\"}\n\
+                 {\"id\":\"ext-2\",\"kind\":\"rust\",\"prompt\":\"Write f\",\"harness\":\"#[cfg(test)]\\nmod t { #[test] fn a() { assert_eq!(\\\"hi\\\", \\\"hi\\\"); } }\"}";
+    let parsed = parse_external_suite_jsonl(jsonl).unwrap();
+    assert_eq!(parsed.len(), 2);
+    assert_eq!(parsed[0].kind, ExternalTaskKind::Math);
+    assert_eq!(parsed[1].kind, ExternalTaskKind::Rust);
+    assert!(parsed[1].harness.as_deref().unwrap().contains("assert_eq!(\"hi\", \"hi\")"));
+}
+
+#[test]
+fn audit_regressions_mcnemar_benchmark_and_rust_extraction() {
+    use std::collections::HashSet;
+    use thinking_core::eval::benchmark::{
+        math_puzzles_for_split, parse_external_suite_jsonl, perturbation_pairs_for_split,
+        strip_think_block, EvalSplit,
+    };
+    use thinking_core::eval::mcnemar::{
+        mcnemar_by_task_id, mcnemar_from_counts, newcombe_paired_ci_95, McNemarCounts,
+        McNemarVerdict,
+    };
+    use thinking_core::verify::rust_code::extract_rust_code;
+
+    // 1. AllHeldOut math & pairs combine Validation + LockedTest disjointly.
+    let all_m = math_puzzles_for_split(EvalSplit::AllHeldOut, 6);
+    assert_eq!(all_m.len(), 6);
+    let val_ids: HashSet<_> = math_puzzles_for_split(EvalSplit::Validation, 3)
+        .into_iter()
+        .map(|p| p.task.id)
+        .collect();
+    let test_ids: HashSet<_> = math_puzzles_for_split(EvalSplit::LockedTest, 3)
+        .into_iter()
+        .map(|p| p.task.id)
+        .collect();
+    let all_ids: HashSet<_> = all_m.into_iter().map(|p| p.task.id).collect();
+    assert_eq!(all_ids, val_ids.union(&test_ids).cloned().collect());
+    assert_eq!(perturbation_pairs_for_split(EvalSplit::AllHeldOut, 4).len(), 4);
+
+    // 2. Second unclosed <think> after </think> must be rejected.
+    assert_eq!(strip_think_block("<think>ok</think> draft <think>cut 42"), None);
+
+    // 3. ```rust,no_run info string stripped cleanly.
+    let fenced = "```rust,no_run\npub fn f() -> i32 { 7 }\n```";
+    assert_eq!(extract_rust_code(fenced).as_deref(), Some("pub fn f() -> i32 { 7 }"));
+
+    // 4. JSONL: nested object ignored, bare int expected parsed, \u003c decoded, duplicates rejected.
+    let nested = "{\"meta\":{\"id\":\"wrong\"},\"id\":\"real\",\"kind\":\"math\",\"prompt\":\"a \\u003c b\",\"expected\":42}";
+    let parsed = parse_external_suite_jsonl(nested).unwrap();
+    assert_eq!(parsed[0].id, "real");
+    assert_eq!(parsed[0].expected, "42");
+    assert_eq!(parsed[0].prompt, "a < b");
+    let dup = "{\"id\":\"x\",\"kind\":\"math\",\"prompt\":\"1\",\"expected\":1}\n{\"id\":\"x\",\"kind\":\"math\",\"prompt\":\"2\",\"expected\":2}";
+    assert!(parse_external_suite_jsonl(dup).is_err());
+    let bad_math = "{\"id\":\"y\",\"kind\":\"math\",\"prompt\":\"1\",\"expected\":\"abc\"}";
+    assert!(parse_external_suite_jsonl(bad_math).is_err());
+
+    // 5. McNemar duplicate ID rejection, NaN alpha guard, negative-det Newcombe CI.
+    let base = vec![("t1".to_string(), false), ("t1".to_string(), true)];
+    let cand = vec![("t1".to_string(), true)];
+    assert!(mcnemar_by_task_id(&base, &cand, 0.05).is_err());
+    let base_ok = vec![("t1".to_string(), false)];
+    let cand_dup = vec![("t1".to_string(), true), ("t1".to_string(), true)];
+    assert!(mcnemar_by_task_id(&base_ok, &cand_dup, 0.05).is_err());
+
+    let c_neg = McNemarCounts { both_pass: 1, both_fail: 1, regressions: 8, improvements: 10 };
+    let (lo, hi) = newcombe_paired_ci_95(c_neg);
+    assert!(lo.is_finite() && hi.is_finite() && lo <= hi);
+    let rep_nan = mcnemar_from_counts(c_neg, f64::NAN);
+    assert_eq!(rep_nan.verdict, McNemarVerdict::Inconclusive);
+    assert!(!rep_nan.to_json().contains("NaN"));
+}

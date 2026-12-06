@@ -1,0 +1,172 @@
+//! Exact analytical LoRA `(A, B)` backpropagation math, RMSNorm backward, cross-entropy
+//! gradient, and clipped AdamW optimizer step (Zero-I/O Functional Core).
+
+/// Computes exact cross-entropy NLL and gradient `scale * (softmax(logits) - one_hot(target))`.
+pub fn cross_entropy_grad_row(
+    logits: &[f32],
+    target_id: usize,
+    scale: f32,
+) -> Result<(f32, Vec<f32>), String> {
+    if logits.is_empty() || target_id >= logits.len() {
+        return Err(format!(
+            "cross_entropy_grad_row target {target_id} out of bounds (vocab={}).",
+            logits.len()
+        ));
+    }
+    if logits.iter().any(|v| !v.is_finite()) {
+        return Err("cross_entropy_grad_row received non-finite logits.".to_string());
+    }
+    let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let mut sum = 0.0f64;
+    let mut exps = Vec::with_capacity(logits.len());
+    for &v in logits {
+        let e = ((v - max) as f64).exp();
+        exps.push(e);
+        sum += e;
+    }
+    let inv_sum = 1.0 / sum;
+    let p_target = (exps[target_id] * inv_sum).max(1e-30);
+    let nll = (-p_target.ln()) as f32;
+    let mut grad = Vec::with_capacity(logits.len());
+    for (i, e) in exps.into_iter().enumerate() {
+        let mut p = (e * inv_sum) as f32;
+        if i == target_id {
+            p -= 1.0;
+        }
+        grad.push(p * scale);
+    }
+    Ok((nll, grad))
+}
+
+/// Exact analytical backward pass through RMSNorm:
+/// `y_i = weight_i * x_i / rms`, `rms = sqrt(mean(x^2) + eps)`.
+pub fn rms_norm_backward(d_y: &[f32], x: &[f32], weight: &[f32], eps: f32) -> Result<Vec<f32>, String> {
+    let d = x.len();
+    if d == 0 || d_y.len() != d || weight.len() != d {
+        return Err(format!(
+            "rms_norm_backward length mismatch: d_y={}, x={}, w={}.",
+            d_y.len(),
+            x.len(),
+            weight.len()
+        ));
+    }
+    let mean_sq = x.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>() / (d as f64);
+    let inv_rms = 1.0 / (mean_sq + eps as f64).sqrt();
+    let dot_dy_w_x: f64 = d_y
+        .iter()
+        .zip(weight.iter())
+        .zip(x.iter())
+        .map(|((&dy, &w), &xv)| (dy as f64) * (w as f64) * (xv as f64))
+        .sum();
+    let coeff = (dot_dy_w_x * inv_rms * inv_rms) / (d as f64);
+    let mut d_x = Vec::with_capacity(d);
+    for i in 0..d {
+        let g = inv_rms * ((d_y[i] as f64) * (weight[i] as f64) - (x[i] as f64) * coeff);
+        d_x.push(g as f32);
+    }
+    Ok(d_x)
+}
+
+/// Accumulates exact analytical LoRA `(dA, dB)` gradients for one token row:
+/// `delta = (h_in[d] @ A[d, r]) @ B[r, d]`.
+#[allow(clippy::too_many_arguments)]
+pub fn accumulate_lora_ab_grads(
+    h_in: &[f32],
+    d_out: &[f32],
+    a: &[f32],
+    b: &[f32],
+    d: usize,
+    rank: usize,
+    grad_a: &mut [f32],
+    grad_b: &mut [f32],
+) -> Result<(), String> {
+    if h_in.len() != d
+        || d_out.len() != d
+        || a.len() != d * rank
+        || b.len() != rank * d
+        || grad_a.len() != d * rank
+        || grad_b.len() != rank * d
+    {
+        return Err("accumulate_lora_ab_grads shape mismatch.".to_string());
+    }
+    // 1. hidden[r] = sum_i h_in[i] * A[i, r]
+    let mut hidden = vec![0.0f32; rank];
+    for i in 0..d {
+        let hi = h_in[i];
+        let a_row = &a[i * rank..(i + 1) * rank];
+        for r in 0..rank {
+            hidden[r] += hi * a_row[r];
+        }
+    }
+    // 2. grad_b[r, j] += hidden[r] * d_out[j], and d_hidden[r] = sum_j d_out[j] * B[r, j]
+    let mut d_hidden = vec![0.0f32; rank];
+    for r in 0..rank {
+        let hr = hidden[r];
+        let b_row = &b[r * d..(r + 1) * d];
+        let gb_row = &mut grad_b[r * d..(r + 1) * d];
+        let mut dh = 0.0f32;
+        for j in 0..d {
+            let dj = d_out[j];
+            gb_row[j] += hr * dj;
+            dh += dj * b_row[j];
+        }
+        d_hidden[r] = dh;
+    }
+    // 3. grad_a[i, r] += h_in[i] * d_hidden[r]
+    for i in 0..d {
+        let hi = h_in[i];
+        let ga_row = &mut grad_a[i * rank..(i + 1) * rank];
+        for r in 0..rank {
+            ga_row[r] += hi * d_hidden[r];
+        }
+    }
+    Ok(())
+}
+
+/// Global-L2-norm gradient clipping + decoupled AdamW update on one parameter slice.
+#[allow(clippy::too_many_arguments)]
+pub fn adamw_step_clipped(
+    param: &mut [f32],
+    grad: &[f32],
+    m: &mut [f32],
+    v: &mut [f32],
+    step: u32,
+    lr: f32,
+    weight_decay: f32,
+    max_grad_norm: f32,
+) -> f32 {
+    let n = param.len().min(grad.len()).min(m.len()).min(v.len());
+    if n == 0 || !lr.is_finite() || !weight_decay.is_finite() {
+        return 0.0;
+    }
+    let norm_sq: f64 = grad[..n]
+        .iter()
+        .filter(|g| g.is_finite())
+        .map(|&g| (g as f64) * (g as f64))
+        .sum();
+    let norm = norm_sq.sqrt() as f32;
+    let clip_scale = if max_grad_norm > 0.0 && norm.is_finite() && norm > max_grad_norm {
+        max_grad_norm / norm
+    } else {
+        1.0
+    };
+    const BETA1: f32 = 0.9;
+    const BETA2: f32 = 0.999;
+    const EPS: f32 = 1e-8;
+    let t = step.max(1) as i32;
+    let bc1 = 1.0 - BETA1.powi(t);
+    let bc2 = 1.0 - BETA2.powi(t);
+
+    for i in 0..n {
+        let g = grad[i] * clip_scale;
+        if !g.is_finite() {
+            continue;
+        }
+        m[i] = BETA1 * m[i] + (1.0 - BETA1) * g;
+        v[i] = BETA2 * v[i] + (1.0 - BETA2) * g * g;
+        let m_hat = m[i] / bc1;
+        let v_hat = v[i] / bc2;
+        param[i] -= lr * (m_hat / (v_hat.sqrt() + EPS) + weight_decay * param[i]);
+    }
+    norm
+}

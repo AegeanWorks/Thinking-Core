@@ -235,6 +235,8 @@ fn print_help() {
     println!("  reset [port]                    Clear the daemon multi-turn conversation history");
     println!("  train [waves] [port]            Run verified-task expert micro-waves on a running daemon");
     println!("  inspect-model <dir> [--json]    Inspect downloaded HF safetensors model directory");
+    println!("  eval <dir> [opts]               Run held-out math + Rust + KL + tok/s scorecard (--quant q4|bf16 --experts P --think --json)");
+    println!("  self-improve <dir> [opts]       Run Train self-play + GPU LoRA + Validation McNemar gate (--baseline P --steps N --lr F --json)");
     println!("  generate <dir> <prompt> [opts]  Run live KV-cached generation (--max-tokens N --think --temp F --top-p F --seed U --json)");
     println!("  config [--json]                 Print active Wave 0 trunk config and VRAM KV budget");
     println!("  bench-base                      Print Wave 0 KV/VRAM comparison (SmolLM3-3B vs Qwen3-1.7B)");
@@ -1412,6 +1414,523 @@ fn main() -> ExitCode {
                     );
                 }
                 ExitCode::SUCCESS
+            }
+        }
+        "eval" => {
+            let mut dir_arg: Option<String> = None;
+            let mut quant_str = "q4";
+            let mut experts_path: Option<PathBuf> = None;
+            let mut suite_path: Option<PathBuf> = None;
+            let mut split = thinking_core::eval::benchmark::EvalSplit::Validation;
+            let mut save_outcomes: Option<PathBuf> = None;
+            let mut compare_path: Option<PathBuf> = None;
+            let mut compare_files: Option<(PathBuf, PathBuf)> = None;
+            let mut alpha: f64 = 0.05;
+            let mut comparisons: usize = 1;
+            let mut think = false;
+            let mut math_count: usize = 6;
+            let mut pair_count: usize = 3;
+            let mut code_count: usize = 8;
+            let mut max_tokens: usize = 256;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--json" => {}
+                    "--think" => think = true,
+                    "--quant" => {
+                        let Some(q) = args.get(i + 1).map(|s| s.as_str()) else {
+                            eprintln!("Error: '--quant' requires 'bf16' or 'q4'.\nWhy: missing quantization mode.\nFix: pass '--quant q4' or '--quant bf16'.");
+                            return ExitCode::from(2);
+                        };
+                        if q != "bf16" && q != "q4" {
+                            eprintln!("Error: invalid '--quant' value '{q}'.\nWhy: only 'bf16' and 'q4' are supported.\nFix: pass '--quant q4' or '--quant bf16'.");
+                            return ExitCode::from(2);
+                        }
+                        quant_str = q;
+                        i += 1;
+                    }
+                    "--experts" => {
+                        let Some(p) = args.get(i + 1) else {
+                            eprintln!("Error: '--experts' requires a checkpoint path.\nWhy: missing path.\nFix: pass '--experts experts.tc'.");
+                            return ExitCode::from(2);
+                        };
+                        experts_path = Some(PathBuf::from(p));
+                        i += 1;
+                    }
+                    "--suite" => {
+                        let Some(p) = args.get(i + 1) else {
+                            eprintln!("Error: '--suite' requires a JSONL file path.\nWhy: missing path.\nFix: pass '--suite benchmark.jsonl'.");
+                            return ExitCode::from(2);
+                        };
+                        suite_path = Some(PathBuf::from(p));
+                        i += 1;
+                    }
+                    "--split" => {
+                        let Some(s) = args.get(i + 1).map(|x| x.as_str()) else {
+                            eprintln!("Error: '--split' requires val|test|all|train.\nWhy: missing split name.\nFix: pass '--split val' or '--split test'.");
+                            return ExitCode::from(2);
+                        };
+                        split = match s {
+                            "val" => thinking_core::eval::benchmark::EvalSplit::Validation,
+                            "test" => thinking_core::eval::benchmark::EvalSplit::LockedTest,
+                            "all" => thinking_core::eval::benchmark::EvalSplit::AllHeldOut,
+                            "train" => thinking_core::eval::benchmark::EvalSplit::Train,
+                            other => {
+                                eprintln!("Error: invalid '--split' value '{other}'.\nWhy: expected val|test|all|train.\nFix: pass '--split val'.");
+                                return ExitCode::from(2);
+                            }
+                        };
+                        i += 1;
+                    }
+                    "--comparisons" => {
+                        let Some(n) = args.get(i + 1).and_then(|s| s.parse::<usize>().ok()).filter(|&n| n >= 1) else {
+                            eprintln!("Error: '--comparisons' requires an integer >= 1.\nWhy: invalid Bonferroni comparison count.\nFix: pass e.g. '--comparisons 10'.");
+                            return ExitCode::from(2);
+                        };
+                        comparisons = n;
+                        i += 1;
+                    }
+                    "--save-outcomes" => {
+                        let Some(p) = args.get(i + 1) else {
+                            eprintln!("Error: '--save-outcomes' requires a file path.\nWhy: missing path.\nFix: pass '--save-outcomes wave0.tsv'.");
+                            return ExitCode::from(2);
+                        };
+                        save_outcomes = Some(PathBuf::from(p));
+                        i += 1;
+                    }
+                    "--compare" => {
+                        let Some(p) = args.get(i + 1) else {
+                            eprintln!("Error: '--compare' requires a baseline outcomes file.\nWhy: missing path.\nFix: pass '--compare wave0.tsv'.");
+                            return ExitCode::from(2);
+                        };
+                        compare_path = Some(PathBuf::from(p));
+                        i += 1;
+                    }
+                    "--compare-files" => {
+                        let (Some(a), Some(b)) = (args.get(i + 1), args.get(i + 2)) else {
+                            eprintln!("Error: '--compare-files' requires two outcomes files.\nWhy: missing paths.\nFix: pass '--compare-files base.tsv cand.tsv'.");
+                            return ExitCode::from(2);
+                        };
+                        compare_files = Some((PathBuf::from(a), PathBuf::from(b)));
+                        i += 2;
+                    }
+                    "--alpha" => {
+                        let Some(v) = args.get(i + 1).and_then(|s| s.parse::<f64>().ok()).filter(|v| v.is_finite() && *v > 0.0 && *v < 1.0) else {
+                            eprintln!("Error: '--alpha' requires a finite number in (0, 1).\nWhy: invalid McNemar significance level.\nFix: pass e.g. '--alpha 0.05'.");
+                            return ExitCode::from(2);
+                        };
+                        alpha = v;
+                        i += 1;
+                    }
+                    "--math" => {
+                        let Some(n) = args.get(i + 1).and_then(|s| s.parse::<usize>().ok()) else {
+                            eprintln!("Error: '--math' requires an integer.\nWhy: invalid puzzle count.\nFix: pass e.g. '--math 20'.");
+                            return ExitCode::from(2);
+                        };
+                        math_count = n.min(200);
+                        i += 1;
+                    }
+                    "--pairs" => {
+                        let Some(n) = args.get(i + 1).and_then(|s| s.parse::<usize>().ok()) else {
+                            eprintln!("Error: '--pairs' requires an integer.\nWhy: invalid pair count.\nFix: pass e.g. '--pairs 10'.");
+                            return ExitCode::from(2);
+                        };
+                        pair_count = n.min(50);
+                        i += 1;
+                    }
+                    "--code" => {
+                        let Some(n) = args.get(i + 1).and_then(|s| s.parse::<usize>().ok()) else {
+                            eprintln!("Error: '--code' requires an integer.\nWhy: invalid coding task count.\nFix: pass e.g. '--code 15'.");
+                            return ExitCode::from(2);
+                        };
+                        code_count = n.min(25);
+                        i += 1;
+                    }
+                    "--max-tokens" => {
+                        let Some(n) = args.get(i + 1).and_then(|s| s.parse::<usize>().ok()) else {
+                            eprintln!("Error: '--max-tokens' requires an integer.\nWhy: invalid token limit.\nFix: pass e.g. '--max-tokens 256'.");
+                            return ExitCode::from(2);
+                        };
+                        max_tokens = n.clamp(16, 2048);
+                        i += 1;
+                    }
+                    other if other.starts_with("--") => {
+                        eprintln!("Error: unknown flag '{other}' for 'eval'.\nWhy: unrecognized option.\nFix: valid flags are --quant, --experts, --think, --math, --pairs, --code, --max-tokens, --save-outcomes, --compare, --compare-files, --alpha, --json.");
+                        return ExitCode::from(2);
+                    }
+                    other => dir_arg = Some(other.to_string()),
+                }
+                i += 1;
+            }
+            if let Some((base_p, cand_p)) = compare_files {
+                use thinking_core::eval::mcnemar::mcnemar_by_task_id_adjusted;
+                use thinking_core::shell::eval_runner::load_eval_outcomes;
+                let base = match load_eval_outcomes(&base_p) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("Error: {e}");
+                        return ExitCode::from(1);
+                    }
+                };
+                let cand = match load_eval_outcomes(&cand_p) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("Error: {e}");
+                        return ExitCode::from(1);
+                    }
+                };
+                match mcnemar_by_task_id_adjusted(&base, &cand, alpha, comparisons) {
+                    Ok(rep) => {
+                        if json_mode {
+                            println!("{}", rep.to_json());
+                        } else {
+                            println!(
+                                "McNemar (n={}): b(regress)={}, c(improve)={}, delta={:+.1}% (95% CI [{:+.1}%, {:+.1}%]), chi2={:.4}, p_one={:.5}, p_two={:.5}, alpha={:.4}, verdict={}",
+                                rep.counts.total(), rep.counts.regressions, rep.counts.improvements,
+                                rep.delta_rate * 100.0, rep.delta_ci_95.0 * 100.0, rep.delta_ci_95.1 * 100.0,
+                                rep.chi2_corrected, rep.p_one_sided_improve, rep.p_two_sided, rep.alpha, rep.verdict.as_str()
+                            );
+                        }
+                        return ExitCode::SUCCESS;
+                    }
+                    Err(e) => {
+                        eprintln!("Error: {e}");
+                        return ExitCode::from(1);
+                    }
+                }
+            }
+            let Some(dir_str) = dir_arg else {
+                eprintln!("Error: missing model directory.\nWhy: 'eval' requires a HuggingFace model directory (or '--compare-files <base> <cand>').\nFix: run 'thinking-core eval ~/.thinking-core/models/SmolLM3-3B --quant q4 --json'.");
+                return ExitCode::from(2);
+            };
+            #[cfg(feature = "rocm")]
+            {
+                use thinking_core::eval::mcnemar::mcnemar_by_task_id_adjusted;
+                use thinking_core::shell::eval_runner::rocm_eval::{run_gpu_eval, EvalOptions};
+                use thinking_core::shell::eval_runner::{load_eval_outcomes, save_eval_outcomes};
+                use thinking_core::shell::model_loader::GpuQuantMode;
+                let opts = EvalOptions {
+                    quant: if quant_str == "bf16" { GpuQuantMode::Bf16 } else { GpuQuantMode::Q4 },
+                    experts_path,
+                    suite_path,
+                    split,
+                    think,
+                    math_count,
+                    pair_count,
+                    code_count,
+                    max_tokens,
+                };
+                match run_gpu_eval(Path::new(&dir_str), &opts) {
+                    Ok(out) => {
+                        if let Some(save_p) = save_outcomes.as_deref() {
+                            if let Err(e) = save_eval_outcomes(save_p, &out.outcomes) {
+                                eprintln!("Error: {e}");
+                                return ExitCode::from(1);
+                            }
+                        }
+                        let mcnemar_rep = if let Some(cmp_p) = compare_path.as_deref() {
+                            match load_eval_outcomes(cmp_p)
+                                .and_then(|base| mcnemar_by_task_id_adjusted(&base, &out.outcomes, alpha, comparisons))
+                            {
+                                Ok(rep) => Some(rep),
+                                Err(e) => {
+                                    eprintln!("Error: {e}");
+                                    return ExitCode::from(1);
+                                }
+                            }
+                        } else {
+                            None
+                        };
+                        let card = &out.scorecard;
+                        if json_mode {
+                            if let Some(rep) = mcnemar_rep {
+                                let base_json = card.to_json();
+                                let trimmed = base_json.strip_suffix('}').unwrap_or(&base_json);
+                                println!("{trimmed},\"mcnemar\":{}}}", rep.to_json());
+                            } else {
+                                println!("{}", card.to_json());
+                            }
+                        } else {
+                            println!(
+                                "Eval {} ({}, think={}, experts={}): math={}/{} ({:.1}%), pairs={}/{}, rust_code={}/{} ({:.1}%), truncated={}, canary_kl={:.5}, pure_no_pld={:.2} tok/s, avg_decode={:.2} tok/s",
+                                card.model_id, card.quant, card.think_mode, card.active_experts,
+                                card.math_passed, card.math_total, card.math_pass_rate() * 100.0,
+                                card.pair_passed, card.pair_total,
+                                card.code_passed, card.code_total, card.code_pass_rate() * 100.0,
+                                card.truncated_thoughts, card.canary_kl,
+                                card.pure_no_pld_tok_per_sec, card.avg_decode_tok_per_sec
+                            );
+                            if let Some(rep) = mcnemar_rep {
+                                println!(
+                                    "McNemar (n={}): b(regress)={}, c(improve)={}, net={:+}, chi2={:.4}, p_one_improve={:.5}, p_two={:.5}, verdict={}",
+                                    rep.counts.total(), rep.counts.regressions, rep.counts.improvements,
+                                    rep.counts.net_gain(), rep.chi2_corrected,
+                                    rep.p_one_sided_improve, rep.p_two_sided, rep.verdict.as_str()
+                                );
+                            }
+                        }
+                        for f in &out.failures {
+                            eprintln!("[eval-fail][{}] {}: {}", f.category, f.task_id, f.diagnostics);
+                        }
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        eprintln!("Error: {e}");
+                        ExitCode::from(1)
+                    }
+                }
+            }
+            #[cfg(not(feature = "rocm"))]
+            {
+                let _ = (dir_str, quant_str, experts_path, suite_path, split, save_outcomes, compare_path, alpha, comparisons, think, math_count, pair_count, code_count, max_tokens);
+                eprintln!("Error: 'eval' requires a ROCm-enabled build.\nWhy: live 3B held-out evaluation runs on GPU (use '--compare-files <base.tsv> <cand.tsv>' for offline McNemar tests).\nFix: build and run in WSL2 Ubuntu 24.04 with 'cargo build --release --features rocm'.");
+                ExitCode::from(2)
+            }
+        }
+        "self-improve" => {
+            let mut dir_arg: Option<String> = None;
+            let mut quant_str = "q4".to_string();
+            let mut experts_path: Option<PathBuf> = None;
+            let mut baseline_path: Option<PathBuf> = None;
+            let mut save_traces_path: Option<PathBuf> = None;
+            let mut save_cand_path: Option<PathBuf> = None;
+            let mut train_math = 8usize;
+            let mut train_code = 4usize;
+            let mut samples = 2usize;
+            let mut steps = 4usize;
+            let mut lr = 5e-4f32;
+            let mut eval_math = 30usize;
+            let mut eval_pairs = 10usize;
+            let mut eval_code = 15usize;
+            let mut max_tokens = 256usize;
+            let mut alpha = 0.05f64;
+            let mut comparisons = 1usize;
+            let mut kl_budget = 0.05f32;
+            let mut think = false;
+            let mut i = 1;
+            let parse_usize = |flag: &str, val: Option<&String>, min: usize| -> Result<usize, String> {
+                let raw = val.ok_or_else(|| format!("missing value for '{flag}'."))?;
+                let n = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid integer '{raw}' for '{flag}'."))?;
+                if n < min {
+                    return Err(format!("'{flag}' must be >= {min}, got {n}."));
+                }
+                Ok(n)
+            };
+            while i < args.len() {
+                let flag = args[i].as_str();
+                match flag {
+                    "--json" => i += 1,
+                    "--think" => {
+                        think = true;
+                        i += 1;
+                    }
+                    "--no-think" => {
+                        think = false;
+                        i += 1;
+                    }
+                    "--quant" => {
+                        let Some(v) = args.get(i + 1) else {
+                            eprintln!("Error: missing value for '--quant'.\nWhy: expected q4|bf16.\nFix: pass '--quant q4' or '--quant bf16'.");
+                            return ExitCode::from(2);
+                        };
+                        quant_str = v.to_ascii_lowercase();
+                        if quant_str != "q4" && quant_str != "bf16" {
+                            eprintln!("Error: invalid '--quant' value '{v}'.\nWhy: expected q4|bf16.\nFix: pass '--quant q4' or '--quant bf16'.");
+                            return ExitCode::from(2);
+                        }
+                        i += 2;
+                    }
+                    "--experts" | "--baseline" | "--save-traces" | "--save-candidate" => {
+                        let Some(v) = args.get(i + 1) else {
+                            eprintln!("Error: missing path for '{flag}'.\nWhy: '{flag}' requires a file path argument.\nFix: pass '{flag} <path>'.");
+                            return ExitCode::from(2);
+                        };
+                        let p = PathBuf::from(v);
+                        match flag {
+                            "--experts" => experts_path = Some(p),
+                            "--baseline" => baseline_path = Some(p),
+                            "--save-traces" => save_traces_path = Some(p),
+                            "--save-candidate" => save_cand_path = Some(p),
+                            _ => {}
+                        }
+                        i += 2;
+                    }
+                    "--train-math" | "--train-code" | "--samples" | "--steps" | "--eval-math"
+                    | "--eval-pairs" | "--eval-code" | "--max-tokens" | "--comparisons" => {
+                        let min = match flag {
+                            "--samples" | "--steps" | "--max-tokens" | "--comparisons" => 1,
+                            _ => 0,
+                        };
+                        let val = match parse_usize(flag, args.get(i + 1), min) {
+                            Ok(n) => n,
+                            Err(msg) => {
+                                eprintln!("Error: {msg}\nWhy: invalid numeric argument for '{flag}'.\nFix: pass an integer >= {min} after '{flag}'.");
+                                return ExitCode::from(2);
+                            }
+                        };
+                        match flag {
+                            "--train-math" => train_math = val,
+                            "--train-code" => train_code = val,
+                            "--samples" => samples = val,
+                            "--steps" => steps = val,
+                            "--eval-math" => eval_math = val,
+                            "--eval-pairs" => eval_pairs = val,
+                            "--eval-code" => eval_code = val,
+                            "--max-tokens" => max_tokens = val,
+                            "--comparisons" => comparisons = val,
+                            _ => {}
+                        }
+                        i += 2;
+                    }
+                    "--lr" | "--kl-budget" => {
+                        let Some(raw) = args.get(i + 1) else {
+                            eprintln!("Error: missing value for '{flag}'.\nWhy: expected a positive finite float.\nFix: pass e.g. '{flag} 0.0005'.");
+                            return ExitCode::from(2);
+                        };
+                        let parsed = raw.parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0);
+                        let Some(v) = parsed else {
+                            eprintln!("Error: invalid float '{raw}' for '{flag}'.\nWhy: expected a positive finite float.\nFix: pass e.g. '{flag} 0.0005'.");
+                            return ExitCode::from(2);
+                        };
+                        if flag == "--lr" {
+                            lr = v;
+                        } else {
+                            kl_budget = v;
+                        }
+                        i += 2;
+                    }
+                    "--alpha" => {
+                        let Some(raw) = args.get(i + 1) else {
+                            eprintln!("Error: missing value for '--alpha'.\nWhy: expected a float in (0, 1).\nFix: pass '--alpha 0.05'.");
+                            return ExitCode::from(2);
+                        };
+                        let parsed = raw
+                            .parse::<f64>()
+                            .ok()
+                            .filter(|v| v.is_finite() && *v > 0.0 && *v < 1.0);
+                        let Some(v) = parsed else {
+                            eprintln!("Error: invalid '--alpha' value '{raw}'.\nWhy: significance level must be in (0, 1).\nFix: pass '--alpha 0.05'.");
+                            return ExitCode::from(2);
+                        };
+                        alpha = v;
+                        i += 2;
+                    }
+                    other if !other.starts_with("--") && dir_arg.is_none() => {
+                        dir_arg = Some(other.to_string());
+                        i += 1;
+                    }
+                    other => {
+                        eprintln!("Error: unrecognized or unexpected argument '{other}'.\nWhy: 'self-improve' rejects unknown flags and extra positional args.\nFix: run 'thinking-core --help' for valid 'self-improve' options.");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            let Some(dir_str) = dir_arg else {
+                eprintln!("Error: missing model directory.\nWhy: 'self-improve' requires a HuggingFace model directory.\nFix: run 'thinking-core self-improve ~/.thinking-core/models/SmolLM3-3B --quant q4 --baseline ~/.thinking-core/wave0_val.tsv'.");
+                return ExitCode::from(2);
+            };
+            #[cfg(feature = "rocm")]
+            {
+                use thinking_core::backend_rocm::RocmBackend;
+                use thinking_core::shell::gpu_lora_train::{
+                    run_self_improve_cycle, LoraTrainOptions, SelfImproveCycleOptions,
+                };
+                use thinking_core::shell::gpu_train::restore_experts;
+                use thinking_core::shell::model_loader::{load_gpu_resident, GpuQuantMode};
+                use thinking_core::shell::self_play::rocm_self_play::SelfPlayOptions;
+
+                let dir = Path::new(&dir_str);
+                let quant = if quant_str == "bf16" { GpuQuantMode::Bf16 } else { GpuQuantMode::Q4 };
+                let run = (|| -> Result<_, String> {
+                    let tok = load_tokenizer_from_dir(dir)?;
+                    let gpu = RocmBackend::new()?;
+                    let mut model = load_gpu_resident(dir, 16, 1, None, quant)?;
+                    if let Some(ep) = experts_path.as_deref() {
+                        if ep.exists() {
+                            let _ = restore_experts(&mut model, ep)?;
+                        }
+                    }
+                    let opts = SelfImproveCycleOptions {
+                        quant,
+                        self_play: SelfPlayOptions {
+                            math_tasks: train_math,
+                            rust_tasks: train_code,
+                            samples_per_task: samples,
+                            max_tokens,
+                            think,
+                            ..SelfPlayOptions::default()
+                        },
+                        lora: LoraTrainOptions {
+                            steps,
+                            lr,
+                            ..LoraTrainOptions::default()
+                        },
+                        eval_math,
+                        eval_pairs,
+                        eval_code,
+                        eval_max_tokens: max_tokens,
+                        alpha,
+                        num_comparisons: comparisons,
+                        kl_budget,
+                    };
+                    run_self_improve_cycle(
+                        &mut model,
+                        &gpu,
+                        &tok,
+                        &opts,
+                        baseline_path.as_deref(),
+                        save_traces_path.as_deref(),
+                        save_cand_path.as_deref(),
+                        experts_path.as_deref(),
+                    )
+                })();
+                match run {
+                    Ok(rep) => {
+                        let (init_nll, fin_nll, ans_toks) = rep
+                            .train_report
+                            .as_ref()
+                            .map_or((0.0, 0.0, 0), |t| (t.initial_nll, t.final_nll, t.total_answer_tokens));
+                        if json_mode {
+                            let mc_json = rep
+                                .mcnemar
+                                .as_ref()
+                                .map_or_else(|| "null".to_string(), |m| m.to_json());
+                            println!(
+                                "{{\"promoted\":{},\"traces_collected\":{},\"answer_tokens\":{},\"initial_nll\":{:.6},\"final_nll\":{:.6},\"canary_kl\":{:.6},\"mcnemar\":{},\"reason\":\"{}\"}}",
+                                rep.promoted,
+                                rep.traces_collected,
+                                ans_toks,
+                                init_nll,
+                                fin_nll,
+                                rep.canary_kl,
+                                mc_json,
+                                json_escape(&rep.reason)
+                            );
+                        } else {
+                            println!(
+                                "SelfImprove promoted={} traces={} answer_tokens={} nll={:.4}->{:.4} canary_kl={:.6} reason={}",
+                                rep.promoted, rep.traces_collected, ans_toks, init_nll, fin_nll, rep.canary_kl, rep.reason
+                            );
+                        }
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        eprintln!("Error: {e}");
+                        ExitCode::from(1)
+                    }
+                }
+            }
+            #[cfg(not(feature = "rocm"))]
+            {
+                let _ = (
+                    dir_str, quant_str, experts_path, baseline_path, save_traces_path, save_cand_path,
+                    train_math, train_code, samples, steps, lr, eval_math, eval_pairs, eval_code,
+                    max_tokens, alpha, comparisons, kl_budget, think,
+                );
+                eprintln!("Error: 'self-improve' requires a ROCm-enabled build.\nWhy: self-play trace collection and GPU LoRA training run on AMD ROCm.\nFix: build and run in WSL2 Ubuntu 24.04 with 'cargo build --release --features rocm'.");
+                ExitCode::from(2)
             }
         }
         other => {
