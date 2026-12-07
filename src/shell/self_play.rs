@@ -36,7 +36,8 @@ pub mod rocm_self_play {
         reasoning_puzzles_for_split, strip_think_block, verify_math_response, EvalSplit,
     };
     use crate::model::tokenizer::{format_smollm3_chat, BpeTokenizer};
-    use crate::shell::eval_runner::verify_rust_code_sandboxed;
+    use crate::shell::eval_runner::{verify_polyglot_code_sandboxed, verify_rust_code_sandboxed};
+    use crate::verify::polyglot_code::procedural_polyglot_train_tasks;
     use crate::verify::rust_code::{rust_tasks_for_split, train_rust_reference_solution};
 
     #[derive(Debug, Clone)]
@@ -45,6 +46,7 @@ pub mod rocm_self_play {
         pub reasoning_tasks: usize,
         pub train_math_offset: usize,
         pub rust_tasks: usize,
+        pub polyglot_tasks: usize,
         pub exact_code_tasks: usize,
         pub samples_per_task: usize,
         pub max_tokens: usize,
@@ -61,6 +63,7 @@ pub mod rocm_self_play {
                 reasoning_tasks: 0,
                 train_math_offset: 0,
                 rust_tasks: 8,
+                polyglot_tasks: 0,
                 exact_code_tasks: 0,
                 samples_per_task: 4,
                 max_tokens: 256,
@@ -253,6 +256,56 @@ pub mod rocm_self_play {
             if let Some(winning_reply) = win {
                 buffer.push(VerifiedTrace {
                     task_id: task.id.to_string(),
+                    prompt: formatted,
+                    winning_reply,
+                    losing_reply: lose,
+                });
+            }
+        }
+
+        // 2b. Train-split procedural polyglot tasks (Python, C++20, HTML — fresh seeds every cycle!).
+        for (ti, task) in procedural_polyglot_train_tasks(opts.train_math_offset, opts.polyglot_tasks)
+            .into_iter()
+            .enumerate()
+        {
+            let formatted = format_smollm3_chat(None, &task.prompt, opts.think);
+            let mut win: Option<String> = None;
+            let mut lose: Option<String> = None;
+            for attempt in 0..k {
+                let s = opts.seed ^ 0x3C3C_0000 ^ ((ti as u64) << 16) ^ (attempt as u64 * 1009);
+                let params = if attempt == 0 {
+                    SamplingParams {
+                        temperature: 0.0,
+                        top_p: 1.0,
+                        seed: s,
+                    }
+                } else {
+                    SamplingParams {
+                        temperature: opts.temperature,
+                        top_p: opts.top_p,
+                        seed: s,
+                    }
+                };
+                let reply = sample_reply(
+                    model, gpu, tok, &mut caches, &mut ws, &mut graph, &formatted, opts.max_tokens, &params, eos,
+                )?;
+                if verify_polyglot_code_sandboxed(&reply, task.lang, &task.test_harness).passed {
+                    win = Some(reply);
+                    break;
+                } else if lose.is_none() {
+                    lose = Some(reply);
+                }
+            }
+            if win.is_none() {
+                win = Some(format!(
+                    "```{}\n{}\n```",
+                    task.lang.as_str(),
+                    task.reference_solution
+                ));
+            }
+            if let Some(winning_reply) = win {
+                buffer.push(VerifiedTrace {
+                    task_id: task.id,
                     prompt: formatted,
                     winning_reply,
                     losing_reply: lose,

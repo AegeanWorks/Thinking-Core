@@ -559,6 +559,7 @@ pub struct SelfImproveCycleOptions {
     pub eval_reasoning: usize,
     pub eval_pairs: usize,
     pub eval_code: usize,
+    pub eval_polyglot: usize,
     pub eval_anvil: usize,
     pub suite_path: Option<std::path::PathBuf>,
     pub eval_max_tokens: usize,
@@ -578,6 +579,7 @@ impl Default for SelfImproveCycleOptions {
             eval_reasoning: 30,
             eval_pairs: 30,
             eval_code: 25,
+            eval_polyglot: 18,
             eval_anvil: 68,
             suite_path: None,
             eval_max_tokens: 256,
@@ -665,6 +667,7 @@ pub fn run_self_improve_cycle(
         reasoning_count: opts.eval_reasoning,
         pair_count: opts.eval_pairs,
         code_count: opts.eval_code,
+        polyglot_count: opts.eval_polyglot,
         anvil_count: opts.eval_anvil,
         max_anvil_prompt_chars: Some(8192),
         max_tokens: opts.eval_max_tokens,
@@ -879,6 +882,7 @@ pub fn run_continuous_self_improve(
         reasoning_count: opts.eval_reasoning,
         pair_count: opts.eval_pairs,
         code_count: opts.eval_code,
+        polyglot_count: opts.eval_polyglot,
         anvil_count: opts.eval_anvil,
         max_anvil_prompt_chars: Some(8192),
         max_tokens: opts.eval_max_tokens,
@@ -915,6 +919,7 @@ pub fn run_continuous_self_improve(
         if opts.self_play.math_tasks > 0
             || opts.self_play.reasoning_tasks > 0
             || opts.self_play.rust_tasks > 0
+            || opts.self_play.polyglot_tasks > 0
             || opts.self_play.exact_code_tasks > 0
         {
             let mut sp_opts = opts.self_play.clone();
@@ -922,6 +927,7 @@ pub fn run_continuous_self_improve(
                 .self_play
                 .math_tasks
                 .max(opts.self_play.reasoning_tasks)
+                .max(opts.self_play.polyglot_tasks)
                 .max(opts.self_play.exact_code_tasks)
                 .max(1);
             sp_opts.train_math_offset = opts

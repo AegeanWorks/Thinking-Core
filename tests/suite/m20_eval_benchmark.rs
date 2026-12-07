@@ -367,4 +367,38 @@ fn audit_regressions_mcnemar_benchmark_and_rust_extraction() {
     assert!(div_pairs.iter().any(|(a, b)| a.task.prompt.contains("even") && a.task.prompt != b.task.prompt));
     assert!(div_pairs.iter().any(|(a, b)| a.task.prompt.contains("depot") && a.exact_answer > b.exact_answer && b.exact_answer >= 0));
     assert!(div_pairs.iter().any(|(a, b)| a.task.prompt.contains("divisible by") && a.exact_answer <= b.exact_answer));
+
+    // 11. Polyglot (Python, C++20, HTML) 3-way split disjointness + procedural Train anti-overfitting.
+    use thinking_core::verify::polyglot_code::{
+        extract_fenced_code, polyglot_tasks_for_split, procedural_polyglot_train_tasks,
+        train_polyglot_reference_solution, PolyglotLang,
+    };
+    let p_tr = polyglot_tasks_for_split(EvalSplit::Train);
+    let p_va = polyglot_tasks_for_split(EvalSplit::Validation);
+    let p_te = polyglot_tasks_for_split(EvalSplit::LockedTest);
+    assert_eq!((p_tr.len(), p_va.len(), p_te.len()), (18, 18, 18));
+    let ps_tr: HashSet<_> = p_tr.iter().map(|t| t.id).collect();
+    let ps_va: HashSet<_> = p_va.iter().map(|t| t.id).collect();
+    let ps_te: HashSet<_> = p_te.iter().map(|t| t.id).collect();
+    assert_eq!((ps_tr.len(), ps_va.len(), ps_te.len()), (18, 18, 18));
+    assert!(ps_tr.is_disjoint(&ps_va) && ps_tr.is_disjoint(&ps_te) && ps_va.is_disjoint(&ps_te));
+    for t in &p_tr {
+        assert!(train_polyglot_reference_solution(t.id).is_some());
+    }
+    for t in p_va.iter().chain(p_te.iter()) {
+        assert!(train_polyglot_reference_solution(t.id).is_none());
+    }
+    let proc_poly = procedural_polyglot_train_tasks(0, 27);
+    assert_eq!(proc_poly.len(), 27);
+    assert!(proc_poly.iter().any(|t| t.lang == PolyglotLang::Python));
+    assert!(proc_poly.iter().any(|t| t.lang == PolyglotLang::Cpp));
+    assert!(proc_poly.iter().any(|t| t.lang == PolyglotLang::Html));
+    assert_eq!(
+        extract_fenced_code("```python\ndef f(): return 1\n```", PolyglotLang::Python).as_deref(),
+        Some("def f(): return 1")
+    );
+    assert_eq!(
+        extract_fenced_code("```html\n<p>ok</p>\n```", PolyglotLang::Html).as_deref(),
+        Some("<p>ok</p>")
+    );
 }

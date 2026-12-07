@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use crate::eval::mcnemar::{decode_task_outcomes, encode_task_outcomes};
 use crate::shell::store::write_atomic_with_bak;
 use crate::types::VerificationResult;
+use crate::verify::polyglot_code::{extract_fenced_code, PolyglotLang};
 use crate::verify::rust_code::{assemble_test_source, extract_rust_code};
 
 static EVAL_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -168,6 +169,187 @@ pub fn verify_rust_code_sandboxed(response: &str, harness: &str) -> Verification
     }
 }
 
+/// Verifies model-generated Python, C++20, or structural HTML in an isolated temp directory
+/// with hard subprocess timeouts (3s execution, 20s C++ compilation).
+pub fn verify_polyglot_code_sandboxed(
+    response: &str,
+    lang: PolyglotLang,
+    harness: &str,
+) -> VerificationResult {
+    let t0 = Instant::now();
+    let fail = |msg: String| VerificationResult {
+        passed: false,
+        score: 0.0,
+        elapsed_ms: t0.elapsed().as_millis() as u64,
+        diagnostics: msg,
+    };
+    let Some(code) = extract_fenced_code(response, lang) else {
+        return fail("No valid code block extracted (or truncated inside <think>).".to_string());
+    };
+    let tmp = match TempEvalDir::create() {
+        Ok(d) => d,
+        Err(e) => return fail(e),
+    };
+    let tmp_dir = &tmp.0;
+
+    let run_python = |script_path: &Path| -> Result<std::process::Output, String> {
+        let mut cmd = Command::new("python3");
+        cmd.arg("-I").arg(script_path).current_dir(tmp_dir);
+        match run_command_with_timeout(&mut cmd, Duration::from_secs(3)) {
+            Ok(out) => Ok(out),
+            Err(e) if e.contains("No such file") || e.contains("not found") || e.contains("os error 2") => {
+                let mut fb = Command::new("python");
+                fb.arg("-I").arg(script_path).current_dir(tmp_dir);
+                run_command_with_timeout(&mut fb, Duration::from_secs(3))
+            }
+            Err(e) => Err(e),
+        }
+    };
+
+    match lang {
+        PolyglotLang::Python => {
+            let py_path = tmp_dir.join("solution.py");
+            let full = format!("{code}\n\n{harness}\n");
+            if let Err(e) = fs::write(&py_path, full) {
+                return fail(format!("Failed writing Python source: {e}"));
+            }
+            match run_python(&py_path) {
+                Ok(out) if out.status.success() => VerificationResult {
+                    passed: true,
+                    score: 1.0,
+                    elapsed_ms: t0.elapsed().as_millis() as u64,
+                    diagnostics: "python tests passed".to_string(),
+                },
+                Ok(out) => {
+                    let err = String::from_utf8_lossy(&out.stderr);
+                    let brief = err.lines().rev().take(3).collect::<Vec<_>>().join(" | ");
+                    fail(format!("python failed: {brief}"))
+                }
+                Err(e) => fail(format!("python execution failed: {e}")),
+            }
+        }
+        PolyglotLang::Cpp => {
+            let cpp_path = tmp_dir.join("solution.cpp");
+            let bin_path = tmp_dir.join(if cfg!(windows) { "sol.exe" } else { "sol" });
+            let full = format!("{code}\n\n{harness}\n");
+            if let Err(e) = fs::write(&cpp_path, full) {
+                return fail(format!("Failed writing C++ source: {e}"));
+            }
+            let compile = |compiler: &str| {
+                let mut cmd = Command::new(compiler);
+                cmd.arg("-std=c++20")
+                    .arg("-O2")
+                    .arg(&cpp_path)
+                    .arg("-o")
+                    .arg(&bin_path)
+                    .current_dir(tmp_dir);
+                run_command_with_timeout(&mut cmd, Duration::from_secs(20))
+            };
+            let comp_res = match compile("g++") {
+                Err(e) if e.contains("No such file") || e.contains("not found") || e.contains("os error 2") => {
+                    compile("clang++")
+                }
+                other => other,
+            };
+            match comp_res {
+                Ok(out) if out.status.success() => {}
+                Ok(out) => {
+                    let err = String::from_utf8_lossy(&out.stderr);
+                    let brief = err.lines().take(3).collect::<Vec<_>>().join(" | ");
+                    return fail(format!("c++ compile error: {brief}"));
+                }
+                Err(e) => return fail(format!("c++ compiler failed: {e}")),
+            }
+            let mut run_cmd = Command::new(&bin_path);
+            run_cmd.current_dir(tmp_dir);
+            match run_command_with_timeout(&mut run_cmd, Duration::from_secs(3)) {
+                Ok(out) if out.status.success() => VerificationResult {
+                    passed: true,
+                    score: 1.0,
+                    elapsed_ms: t0.elapsed().as_millis() as u64,
+                    diagnostics: "c++ tests passed".to_string(),
+                },
+                Ok(out) => {
+                    let err = String::from_utf8_lossy(&out.stderr);
+                    let brief = err.lines().take(3).collect::<Vec<_>>().join(" | ");
+                    fail(format!("c++ test failed: {brief}"))
+                }
+                Err(e) => fail(format!("c++ execution failed: {e}")),
+            }
+        }
+        PolyglotLang::Html => {
+            let html_path = tmp_dir.join("snippet.html");
+            let check_path = tmp_dir.join("check_html.py");
+            if let Err(e) = fs::write(&html_path, &code) {
+                return fail(format!("Failed writing HTML snippet: {e}"));
+            }
+            let checker = format!(
+                r#"from html.parser import HTMLParser
+VOID = {{"area","base","br","col","embed","hr","img","input","link","meta","param","source","track","wbr"}}
+class P(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.tags = []
+        self.stack = []
+        self.balanced = True
+    def handle_starttag(self, tag, attrs):
+        t = tag.lower()
+        d = {{k.lower(): ("" if v is None else v) for k, v in attrs}}
+        self.tags.append((t, d))
+        if t not in VOID:
+            self.stack.append(t)
+    def handle_startendtag(self, tag, attrs):
+        t = tag.lower()
+        d = {{k.lower(): ("" if v is None else v) for k, v in attrs}}
+        self.tags.append((t, d))
+    def handle_endtag(self, tag):
+        t = tag.lower()
+        if t in VOID:
+            return
+        if not self.stack or self.stack[-1] != t:
+            self.balanced = False
+        else:
+            self.stack.pop()
+p = P()
+p.feed(open("snippet.html", encoding="utf-8").read())
+p.close()
+if p.stack:
+    p.balanced = False
+def assert_tag(t):
+    assert any(x == t for x, _ in p.tags), f"missing <{{t}}>"
+def assert_min_count(t, n):
+    c = sum(1 for x, _ in p.tags if x == t)
+    assert c >= n, f"expected >= {{n}} <{{t}}>, got {{c}}"
+def assert_has_attr(t, a):
+    assert any(x == t and a in d for x, d in p.tags), f"missing <{{t}} {{a}}>"
+def assert_attr(t, a, v):
+    assert any(x == t and d.get(a) == v for x, d in p.tags), f"missing <{{t}} {{a}}='{{v}}'>"
+def assert_balanced():
+    assert p.balanced, "unbalanced HTML tags"
+{harness}
+"#
+            );
+            if let Err(e) = fs::write(&check_path, checker) {
+                return fail(format!("Failed writing HTML verifier: {e}"));
+            }
+            match run_python(&check_path) {
+                Ok(out) if out.status.success() => VerificationResult {
+                    passed: true,
+                    score: 1.0,
+                    elapsed_ms: t0.elapsed().as_millis() as u64,
+                    diagnostics: "html checks passed".to_string(),
+                },
+                Ok(out) => {
+                    let err = String::from_utf8_lossy(&out.stderr);
+                    let brief = err.lines().rev().take(2).collect::<Vec<_>>().join(" | ");
+                    fail(format!("html check failed: {brief}"))
+                }
+                Err(e) => fail(format!("html verifier failed: {e}")),
+            }
+        }
+    }
+}
+
 /// Failure record for diagnostic failure-taxonomy reporting.
 #[derive(Debug, Clone)]
 pub struct EvalFailure {
@@ -206,9 +388,10 @@ pub mod rocm_eval {
     use crate::model::tokenizer::{format_smollm3_chat, BpeTokenizer};
     use crate::shell::gpu_train::restore_experts;
     use crate::shell::model_loader::{load_gpu_resident, load_tokenizer_from_dir, GpuQuantMode};
+    use crate::verify::polyglot_code::polyglot_tasks_for_split;
     use crate::verify::rust_code::rust_tasks_for_split;
 
-    use super::{verify_rust_code_sandboxed, EvalFailure};
+    use super::{verify_polyglot_code_sandboxed, verify_rust_code_sandboxed, EvalFailure};
 
     #[derive(Debug, Clone)]
     pub struct EvalOptions {
@@ -221,6 +404,7 @@ pub mod rocm_eval {
         pub reasoning_count: usize,
         pub pair_count: usize,
         pub code_count: usize,
+        pub polyglot_count: usize,
         pub anvil_count: usize,
         pub max_anvil_prompt_chars: Option<usize>,
         pub max_tokens: usize,
@@ -542,6 +726,7 @@ pub mod rocm_eval {
             opts.math_count.saturating_add(opts.reasoning_count),
             opts.pair_count.saturating_mul(2),
             opts.code_count,
+            opts.polyglot_count,
             anvil_tasks.len(),
         ]
         .into_iter()
@@ -594,11 +779,15 @@ pub mod rocm_eval {
             .into_iter()
             .take(opts.code_count)
             .collect();
+        let polyglot_tasks: Vec<_> = polyglot_tasks_for_split(opts.split)
+            .into_iter()
+            .take(opts.polyglot_count)
+            .collect();
         let mut math_passed = 0usize;
         let mut math_total = puzzles.len();
         let mut pair_passed = 0usize;
         let mut code_passed = 0usize;
-        let mut code_total = rust_tasks.len();
+        let mut code_total = rust_tasks.len() + polyglot_tasks.len();
         let mut anvil_passed = 0usize;
         let anvil_total = anvil_tasks.len();
 
@@ -730,6 +919,60 @@ pub mod rocm_eval {
                 }
                 if let Some(err) = first_err {
                     return Err(err);
+                }
+            }
+
+            // 4a. Held-out Polyglot coding tasks (Python, C++20, structural HTML: B=8 decode + <=4 parallel verify).
+            if !polyglot_tasks.is_empty() {
+                let poly_prompts: Vec<String> = polyglot_tasks
+                    .iter()
+                    .map(|t| format_smollm3_chat(None, t.prompt, opts.think))
+                    .collect();
+                let poly_res =
+                    ctx.generate_batch(&poly_prompts, opts.max_tokens, &batched_caches, &d_batch_pos)?;
+                let mut poly_pending = Vec::with_capacity(polyglot_tasks.len());
+                for (task, (resp, n, s)) in polyglot_tasks.iter().zip(poly_res) {
+                    total_toks += n;
+                    total_secs += s;
+                    if strip_think_block(&resp).is_none() {
+                        truncated_thoughts += 1;
+                    }
+                    poly_pending.push((task.id.to_string(), task.lang, task.test_harness, resp));
+                }
+                while !poly_pending.is_empty() {
+                    let take = poly_pending.len().min(4);
+                    let mut handles = Vec::with_capacity(take);
+                    for (task_id, lang, harness, resp) in poly_pending.drain(..take) {
+                        handles.push(std::thread::spawn(move || {
+                            (task_id, lang, verify_polyglot_code_sandboxed(&resp, lang, harness))
+                        }));
+                    }
+                    let mut first_err: Option<String> = None;
+                    for handle in handles {
+                        match handle.join() {
+                            Ok((task_id, lang, ver)) => {
+                                outcomes.push((task_id.clone(), ver.passed));
+                                if ver.passed {
+                                    code_passed += 1;
+                                } else {
+                                    failures.push(EvalFailure {
+                                        task_id,
+                                        category: lang.as_str(),
+                                        diagnostics: ver.diagnostics,
+                                    });
+                                }
+                            }
+                            Err(_) => {
+                                if first_err.is_none() {
+                                    first_err =
+                                        Some("Polyglot verifier worker thread panicked.".to_string());
+                                }
+                            }
+                        }
+                    }
+                    if let Some(err) = first_err {
+                        return Err(err);
+                    }
                 }
             }
 
