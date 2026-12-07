@@ -32,8 +32,9 @@ pub mod rocm_self_play {
     use crate::engine::spec_decode::run_greedy_speculative_streaming;
     use crate::engine::trace_buffer::{TraceBuffer, VerifiedTrace};
     use crate::eval::benchmark::{
-        exact_code_tasks_for_train_offset, math_puzzles_for_train_offset,
-        reasoning_puzzles_for_split, strip_think_block, verify_math_response, EvalSplit,
+        context_tasks_for_train_offset, exact_code_tasks_for_train_offset,
+        math_puzzles_for_train_offset, reasoning_puzzles_for_split, strip_think_block,
+        verify_math_response, EvalSplit,
     };
     use crate::model::tokenizer::{format_smollm3_chat, BpeTokenizer};
     use crate::shell::eval_runner::{verify_polyglot_code_sandboxed, verify_rust_code_sandboxed};
@@ -48,6 +49,7 @@ pub mod rocm_self_play {
         pub rust_tasks: usize,
         pub polyglot_tasks: usize,
         pub exact_code_tasks: usize,
+        pub context_tasks: usize,
         pub samples_per_task: usize,
         pub max_tokens: usize,
         pub temperature: f32,
@@ -65,6 +67,7 @@ pub mod rocm_self_play {
                 rust_tasks: 8,
                 polyglot_tasks: 0,
                 exact_code_tasks: 0,
+                context_tasks: 0,
                 samples_per_task: 4,
                 max_tokens: 256,
                 temperature: 0.7,
@@ -790,6 +793,48 @@ pub mod rocm_self_play {
                     winning_reply: format!("{prefix}{}", task.expected),
                     losing_reply: Some(reply),
                 });
+            }
+        }
+
+        // 4. Train-split procedural context tasks (KV recall, 2-hop cross-ref, state tracking).
+        if opts.context_tasks > 0 {
+            let ctx_tasks =
+                context_tasks_for_train_offset(opts.train_math_offset, opts.context_tasks);
+            let ctx_prompts: Vec<String> = ctx_tasks
+                .iter()
+                .map(|t| format_smollm3_chat(None, &t.prompt, opts.think))
+                .collect();
+            let ctx_replies = generate_greedy_batch(
+                model, gpu, tok, &mut caches, &batched_caches, &d_batch_pos, &mut ws, &mut graph,
+                &ctx_prompts, exact_max_tok, eos,
+            )?;
+            for ((task, formatted), reply) in ctx_tasks
+                .into_iter()
+                .zip(ctx_prompts)
+                .zip(ctx_replies)
+            {
+                let passed = strip_think_block(&reply).is_some_and(|body| {
+                    body.trim()
+                        .trim_matches('`')
+                        .trim()
+                        .eq_ignore_ascii_case(task.expected.trim())
+                });
+                if passed {
+                    buffer.push(VerifiedTrace {
+                        task_id: task.id,
+                        prompt: formatted,
+                        winning_reply: reply,
+                        losing_reply: None,
+                    });
+                } else {
+                    let prefix = if opts.think { "<think>\n</think>\n" } else { "" };
+                    buffer.push(VerifiedTrace {
+                        task_id: task.id,
+                        prompt: formatted,
+                        winning_reply: format!("{prefix}{}", task.expected.trim()),
+                        losing_reply: Some(reply),
+                    });
+                }
             }
         }
 

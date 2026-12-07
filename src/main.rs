@@ -1884,6 +1884,7 @@ fn main() -> ExitCode {
             let mut train_code = 4usize;
             let mut train_polyglot = 0usize;
             let mut train_exact = 0usize;
+            let mut train_context = 0usize;
             let mut samples = 2usize;
             let mut steps = 12usize;
             let mut train_layers = 1usize;
@@ -1959,7 +1960,8 @@ fn main() -> ExitCode {
                         i += 2;
                     }
                     "--cycles" | "--train-math" | "--train-reasoning" | "--train-offset"
-                    | "--train-code" | "--train-polyglot" | "--train-exact" | "--samples"
+                    | "--train-code" | "--train-polyglot" | "--train-exact" | "--train-context"
+                    | "--samples"
                     | "--steps" | "--train-layers" | "--rank" | "--eval-math"
                     | "--eval-reasoning" | "--eval-pairs" | "--eval-code" | "--eval-polyglot"
                     | "--eval-repo" | "--eval-context" | "--eval-anvil" | "--max-tokens" | "--comparisons" => {
@@ -1983,6 +1985,7 @@ fn main() -> ExitCode {
                             "--train-code" => train_code = val,
                             "--train-polyglot" => train_polyglot = val,
                             "--train-exact" => train_exact = val,
+                            "--train-context" => train_context = val,
                             "--samples" => samples = val,
                             "--steps" => steps = val,
                             "--train-layers" => train_layers = val,
@@ -2046,7 +2049,7 @@ fn main() -> ExitCode {
                         i += 1;
                     }
                     other => {
-                        eprintln!("Error: unrecognized or unexpected argument '{other}'.\nWhy: 'self-improve' rejects unknown flags and extra positional args.\nFix: valid flags are --cycles, --quant, --think, --no-think, --experts, --baseline, --suite, --load-traces, --save-traces, --save-candidate, --train-math, --train-reasoning, --train-offset, --train-code, --train-polyglot, --train-exact, --samples, --steps, --train-layers, --rank, --lr, --cpo-beta, --cpo-gamma, --sft-weight, --eval-math, --eval-reasoning, --eval-pairs, --eval-code, --eval-polyglot, --eval-anvil, --max-tokens, --alpha, --comparisons, --kl-budget, --json.");
+                        eprintln!("Error: unrecognized or unexpected argument '{other}'.\nWhy: 'self-improve' rejects unknown flags and extra positional args.\nFix: valid flags are --cycles, --quant, --think, --no-think, --experts, --baseline, --suite, --load-traces, --save-traces, --save-candidate, --train-math, --train-reasoning, --train-offset, --train-code, --train-polyglot, --train-exact, --train-context, --samples, --steps, --train-layers, --rank, --lr, --cpo-beta, --cpo-gamma, --sft-weight, --eval-math, --eval-reasoning, --eval-pairs, --eval-code, --eval-polyglot, --eval-repo, --eval-context, --eval-anvil, --max-tokens, --alpha, --comparisons, --kl-budget, --json.");
                         return ExitCode::from(2);
                     }
                 }
@@ -2085,6 +2088,7 @@ fn main() -> ExitCode {
                             rust_tasks: train_code,
                             polyglot_tasks: train_polyglot,
                             exact_code_tasks: train_exact,
+                            context_tasks: train_context,
                             samples_per_task: samples,
                             max_tokens,
                             think,
@@ -2188,7 +2192,7 @@ fn main() -> ExitCode {
                 let _ = (
                     dir_str, quant_str, experts_path, baseline_path, suite_path, load_traces_path,
                     save_traces_path, save_cand_path, cycles, train_math, train_reasoning,
-                    train_offset, train_code, train_polyglot, train_exact, samples, steps,
+                    train_offset, train_code, train_polyglot, train_exact, train_context, samples, steps,
                     train_layers, rank, lr, cpo_beta, cpo_gamma, sft_weight, eval_math,
                     eval_reasoning, eval_pairs, eval_code, eval_polyglot, eval_repo, eval_context, eval_anvil, max_tokens, alpha, comparisons, kl_budget, think,
                 );
