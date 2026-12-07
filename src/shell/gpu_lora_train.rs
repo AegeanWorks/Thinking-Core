@@ -908,7 +908,10 @@ pub fn run_continuous_self_improve(
     };
 
     for cycle in 1..=total_cycles {
-        if opts.self_play.math_tasks > 0 || opts.self_play.rust_tasks > 0 {
+        if opts.self_play.math_tasks > 0
+            || opts.self_play.rust_tasks > 0
+            || opts.self_play.exact_code_tasks > 0
+        {
             let mut sp_opts = opts.self_play.clone();
             sp_opts.train_math_offset = opts
                 .self_play

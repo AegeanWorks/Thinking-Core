@@ -32,7 +32,8 @@ pub mod rocm_self_play {
     use crate::engine::spec_decode::run_greedy_speculative_streaming;
     use crate::engine::trace_buffer::{TraceBuffer, VerifiedTrace};
     use crate::eval::benchmark::{
-        math_puzzles_for_train_offset, verify_math_response, EvalSplit,
+        exact_code_tasks_for_train_offset, math_puzzles_for_train_offset, strip_think_block,
+        verify_math_response, EvalSplit,
     };
     use crate::model::tokenizer::{format_smollm3_chat, BpeTokenizer};
     use crate::shell::eval_runner::verify_rust_code_sandboxed;
@@ -43,6 +44,7 @@ pub mod rocm_self_play {
         pub math_tasks: usize,
         pub train_math_offset: usize,
         pub rust_tasks: usize,
+        pub exact_code_tasks: usize,
         pub samples_per_task: usize,
         pub max_tokens: usize,
         pub temperature: f32,
@@ -57,6 +59,7 @@ pub mod rocm_self_play {
                 math_tasks: 12,
                 train_math_offset: 0,
                 rust_tasks: 8,
+                exact_code_tasks: 0,
                 samples_per_task: 4,
                 max_tokens: 256,
                 temperature: 0.7,
@@ -240,6 +243,49 @@ pub mod rocm_self_play {
                     prompt: formatted,
                     winning_reply,
                     losing_reply: lose,
+                });
+            }
+        }
+
+        // 3. Train-split exact-value code-reading tasks (1-pass on-policy hard-negative CPO pairs).
+        for (ti, task) in
+            exact_code_tasks_for_train_offset(opts.train_math_offset, opts.exact_code_tasks)
+                .into_iter()
+                .enumerate()
+        {
+            let formatted = format_smollm3_chat(None, &task.prompt, opts.think);
+            let params = SamplingParams {
+                temperature: 0.0,
+                top_p: 1.0,
+                seed: opts.seed ^ 0x5A5A_0000 ^ (ti as u64),
+            };
+            let reply = sample_reply(
+                model,
+                gpu,
+                tok,
+                &mut caches,
+                &mut ws,
+                &mut graph,
+                &formatted,
+                opts.max_tokens.min(64),
+                &params,
+                eos,
+            )?;
+            let passed = strip_think_block(&reply)
+                .is_some_and(|b| b.trim().eq_ignore_ascii_case(task.expected.trim()));
+            if passed {
+                buffer.push(VerifiedTrace {
+                    task_id: task.id,
+                    prompt: formatted,
+                    winning_reply: reply,
+                    losing_reply: None,
+                });
+            } else {
+                buffer.push(VerifiedTrace {
+                    task_id: task.id,
+                    prompt: formatted,
+                    winning_reply: task.expected,
+                    losing_reply: Some(reply),
                 });
             }
         }

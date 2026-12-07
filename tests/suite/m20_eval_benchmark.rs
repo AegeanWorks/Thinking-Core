@@ -301,4 +301,15 @@ fn audit_regressions_mcnemar_benchmark_and_rust_extraction() {
     }
     let max_off_batch = math_puzzles_for_train_offset(usize::MAX, 5);
     assert_eq!(max_off_batch.len(), 5);
+
+    // 8. Train-only exact-value code-reading tasks are deterministic and 100% disjoint from Anvil.
+    use thinking_core::eval::benchmark::exact_code_tasks_for_train_offset;
+    let train_exact = exact_code_tasks_for_train_offset(0, 16);
+    assert_eq!(train_exact.len(), 16);
+    assert_eq!(train_exact, exact_code_tasks_for_train_offset(0, 16));
+    for t in &train_exact {
+        assert!(!v_ids.contains(t.id.as_str()));
+        assert!(!t_ids.contains(t.id.as_str()));
+        assert!(!t.expected.is_empty());
+    }
 }

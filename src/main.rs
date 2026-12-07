@@ -1722,6 +1722,7 @@ fn main() -> ExitCode {
             let mut train_math = 8usize;
             let mut train_offset = 0usize;
             let mut train_code = 4usize;
+            let mut train_exact = 0usize;
             let mut samples = 2usize;
             let mut steps = 12usize;
             let mut train_layers = 1usize;
@@ -1792,9 +1793,10 @@ fn main() -> ExitCode {
                         }
                         i += 2;
                     }
-                    "--cycles" | "--train-math" | "--train-offset" | "--train-code" | "--samples"
-                    | "--steps" | "--train-layers" | "--rank" | "--eval-math" | "--eval-pairs"
-                    | "--eval-code" | "--eval-anvil" | "--max-tokens" | "--comparisons" => {
+                    "--cycles" | "--train-math" | "--train-offset" | "--train-code"
+                    | "--train-exact" | "--samples" | "--steps" | "--train-layers" | "--rank"
+                    | "--eval-math" | "--eval-pairs" | "--eval-code" | "--eval-anvil"
+                    | "--max-tokens" | "--comparisons" => {
                         let min = match flag {
                             "--cycles" | "--samples" | "--steps" | "--train-layers" | "--rank"
                             | "--max-tokens" | "--comparisons" => 1,
@@ -1812,6 +1814,7 @@ fn main() -> ExitCode {
                             "--train-math" => train_math = val,
                             "--train-offset" => train_offset = val,
                             "--train-code" => train_code = val,
+                            "--train-exact" => train_exact = val,
                             "--samples" => samples = val,
                             "--steps" => steps = val,
                             "--train-layers" => train_layers = val,
@@ -1907,6 +1910,7 @@ fn main() -> ExitCode {
                             math_tasks: train_math,
                             train_math_offset: train_offset,
                             rust_tasks: train_code,
+                            exact_code_tasks: train_exact,
                             samples_per_task: samples,
                             max_tokens,
                             think,
@@ -2006,7 +2010,7 @@ fn main() -> ExitCode {
                 let _ = (
                     dir_str, quant_str, experts_path, baseline_path, suite_path, load_traces_path,
                     save_traces_path, save_cand_path, cycles, train_math, train_offset, train_code,
-                    samples, steps, train_layers, rank, lr, cpo_beta, cpo_gamma, sft_weight,
+                    train_exact, samples, steps, train_layers, rank, lr, cpo_beta, cpo_gamma, sft_weight,
                     eval_math, eval_pairs, eval_code, eval_anvil, max_tokens, alpha, comparisons,
                     kl_budget, think,
                 );

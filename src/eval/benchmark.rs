@@ -130,6 +130,94 @@ pub fn math_puzzles_for_train_offset(offset: usize, count: usize) -> Vec<Procedu
         .collect()
 }
 
+/// Generates `count` deterministic `Train`-only exact-value code-reading tasks (100% disjoint from
+/// all `Validation` and `LockedTest` Anvil functions) to train strict instruction-following
+/// (`"Reply with only the value."`) and concise trace execution.
+pub fn exact_code_tasks_for_train_offset(offset: usize, count: usize) -> Vec<ExternalSuiteTask> {
+    const WORDS_A: [&str; 6] = ["red", "sun", "oak", "sky", "fox", "ice"];
+    const WORDS_B: [&str; 6] = ["box", "key", "map", "gem", "cup", "pen"];
+    (0..count)
+        .map(|i| {
+            let seed = (offset as u64).wrapping_add(i as u64);
+            let a = ((seed.wrapping_mul(17).wrapping_add(3)) % 9 + 2) as i64;
+            let b = ((seed.wrapping_mul(31).wrapping_add(5)) % 8 + 2) as i64;
+            let c = ((seed.wrapping_mul(13).wrapping_add(7)) % 11) as i64;
+            let (prompt, expected) = match seed % 8 {
+                0 => (
+                    format!(
+                        "Read this JavaScript function:\n\n```js\nfunction calcLinear(a, b, c) {{ return a * b + c; }}\n```\n\nWhat does calcLinear({a}, {b}, {c}) return? Reply with only the value."
+                    ),
+                    (a * b + c).to_string(),
+                ),
+                1 => (
+                    format!(
+                        "Read this JavaScript function:\n\n```js\nfunction subDiff(x, y) {{ return x - y; }}\n```\n\nWhat does subDiff({}, {}) return? Reply with only the value.",
+                        a + c,
+                        b
+                    ),
+                    (a + c - b).to_string(),
+                ),
+                2 => (
+                    format!(
+                        "Read this JavaScript function:\n\n```js\nfunction pickMin(p, q) {{ return p < q ? p : q; }}\n```\n\nWhat does pickMin({a}, {b}) return? Reply with only the value."
+                    ),
+                    a.min(b).to_string(),
+                ),
+                3 => {
+                    let v = if (seed / 8).is_multiple_of(2) { a } else { -b };
+                    (
+                        format!(
+                            "Read this JavaScript function:\n\n```js\nfunction isPositive(v) {{ return v > 0; }}\n```\n\nWhat does isPositive({v}) return? Reply with only the value."
+                        ),
+                        if v > 0 { "true" } else { "false" }.to_string(),
+                    )
+                }
+                4 => {
+                    let wa = WORDS_A[(seed as usize) % WORDS_A.len()];
+                    let wb = WORDS_B[((seed / 8) as usize) % WORDS_B.len()];
+                    (
+                        format!(
+                            "Read this JavaScript function:\n\n```js\nfunction concatPair(a, b) {{ return a + \"-\" + b; }}\n```\n\nWhat does concatPair(\"{wa}\", \"{wb}\") return? Reply with only the value."
+                        ),
+                        format!("{wa}-{wb}"),
+                    )
+                }
+                5 => {
+                    let len = (seed % 5 + 2) as usize;
+                    let elems: Vec<String> = (0..len).map(|k| ((a as usize) + k).to_string()).collect();
+                    (
+                        format!(
+                            "Read this JavaScript function:\n\n```js\nfunction listLen(arr) {{ return arr.length; }}\n```\n\nWhat does listLen([{}]) return? Reply with only the value.",
+                            elems.join(", ")
+                        ),
+                        len.to_string(),
+                    )
+                }
+                6 => (
+                    format!(
+                        "Read this JavaScript function:\n\n```js\nfunction remBy(n, d) {{ return n % d; }}\n```\n\nWhat does remBy({}, {b}) return? Reply with only the value.",
+                        a * 3 + c
+                    ),
+                    ((a * 3 + c) % b).to_string(),
+                ),
+                _ => (
+                    format!(
+                        "Read this JavaScript function:\n\n```js\nfunction tripleVal(k) {{ return 3 * k; }}\n```\n\nWhat does tripleVal({a}) return? Reply with only the value."
+                    ),
+                    (3 * a).to_string(),
+                ),
+            };
+            ExternalSuiteTask {
+                id: format!("train-code-read-{seed}"),
+                kind: ExternalTaskKind::Exact,
+                prompt,
+                expected,
+                harness: None,
+            }
+        })
+        .collect()
+}
+
 /// Embedded Anvil validation (`68` tasks) and locked-test (`67` tasks) JSONL suites (Zero-I/O Core).
 const ANVIL_VAL_JSONL: &str = include_str!("../../benchmarks/anvil_val.jsonl");
 const ANVIL_LOCKED_TEST_JSONL: &str = include_str!("../../benchmarks/anvil_locked_test.jsonl");
