@@ -923,13 +923,21 @@ pub fn run_continuous_self_improve(
             || opts.self_play.exact_code_tasks > 0
         {
             let mut sp_opts = opts.self_play.clone();
-            let stride = opts
+            let mut stride = opts
                 .self_play
                 .math_tasks
                 .max(opts.self_play.reasoning_tasks)
+                .max(opts.self_play.rust_tasks)
                 .max(opts.self_play.polyglot_tasks)
                 .max(opts.self_play.exact_code_tasks)
                 .max(1);
+            // Avoid mod-9 resonance when polyglot_tasks < 9 so Python/C++20/HTML all rotate.
+            if opts.self_play.polyglot_tasks > 0
+                && opts.self_play.polyglot_tasks < 9
+                && stride.is_multiple_of(9)
+            {
+                stride += 1;
+            }
             sp_opts.train_math_offset = opts
                 .self_play
                 .train_math_offset

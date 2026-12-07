@@ -1432,7 +1432,9 @@ fn main() -> ExitCode {
             let mut reasoning_count: usize = 20;
             let mut pair_count: usize = 20;
             let mut code_count: usize = 15;
+            let mut code_set = false;
             let mut polyglot_count: usize = 18;
+            let mut polyglot_set = false;
             let mut anvil_count: usize = 68;
             let mut max_tokens: usize = 256;
             let mut i = 1;
@@ -1555,6 +1557,7 @@ fn main() -> ExitCode {
                             return ExitCode::from(2);
                         };
                         code_count = n.min(30);
+                        code_set = true;
                         i += 1;
                     }
                     "--polyglot" => {
@@ -1563,6 +1566,7 @@ fn main() -> ExitCode {
                             return ExitCode::from(2);
                         };
                         polyglot_count = n.min(36);
+                        polyglot_set = true;
                         i += 1;
                     }
                     "--anvil" => {
@@ -1588,6 +1592,14 @@ fn main() -> ExitCode {
                     other => dir_arg = Some(other.to_string()),
                 }
                 i += 1;
+            }
+            if split == thinking_core::eval::benchmark::EvalSplit::AllHeldOut {
+                if !code_set {
+                    code_count = 30;
+                }
+                if !polyglot_set {
+                    polyglot_count = 36;
+                }
             }
             if let Some((base_p, cand_p)) = compare_files {
                 use thinking_core::eval::mcnemar::mcnemar_by_task_id_adjusted;
@@ -1693,7 +1705,7 @@ fn main() -> ExitCode {
                                 String::new()
                             };
                             println!(
-                                "Eval {} ({}, think={}, experts={}): math={}/{} ({:.1}%), pairs={}/{}, rust_code={}/{} ({:.1}%){}, truncated={}, canary_kl={:.5}, pure_no_pld={:.2} tok/s, avg_decode={:.2} tok/s",
+                                "Eval {} ({}, think={}, experts={}): math={}/{} ({:.1}%), pairs={}/{}, code={}/{} ({:.1}%){}, truncated={}, canary_kl={:.5}, pure_no_pld={:.2} tok/s, avg_decode={:.2} tok/s",
                                 card.model_id, card.quant, card.think_mode, card.active_experts,
                                 card.math_passed, card.math_total, card.math_pass_rate() * 100.0,
                                 card.pair_passed, card.pair_total,

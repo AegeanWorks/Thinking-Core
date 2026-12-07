@@ -144,9 +144,16 @@ pub fn perturbation_pairs_for_split(
                 }
                 _ => {
                     // Counterfactual combinatorics boundary flip: `i < j` vs `i <= j`.
-                    let h = s.wrapping_mul(1442695040888963407).wrapping_add(1);
-                    let n = (((h >> 4) % 6) + 6) as i64;
-                    let k = (((h >> 12) % 4) + 3) as i64;
+                    // Disjoint `n` bands per split (and disjoint from reasoning Family 3's 6..=12):
+                    // Train: 13..=18, Validation: 19..=24, LockedTest: 25..=30; k in 3..=7 (30 unique pairs/split).
+                    let n_base: i64 = match split {
+                        EvalSplit::Train => 13,
+                        EvalSplit::Validation => 19,
+                        EvalSplit::LockedTest | EvalSplit::AllHeldOut => 25,
+                    };
+                    let idx = i / 3;
+                    let n = n_base + (idx % 6) as i64;
+                    let k = 3 + ((idx / 6) % 5) as i64;
                     let mut cnt_strict = 0i64;
                     let mut cnt_incl = 0i64;
                     for x in 1..=n {

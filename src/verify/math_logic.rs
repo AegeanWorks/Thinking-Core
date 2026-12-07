@@ -41,14 +41,46 @@ pub fn generate_procedural_puzzle(seed: u64) -> ProceduralPuzzle {
     }
 }
 
-/// Generates a counterfactual perturbation pair (flips `<` <-> `<=` on the boundary)
-/// to test genuine reasoning adaptation vs. memorization.
+/// Generates a true 1-token counterfactual perturbation pair (identical `a, b, limit`, flipping
+/// only `<` <-> `<=` on the boundary) where `(a * limit + b)` is guaranteed even so
+/// `inclusive.exact_answer == strict.exact_answer + 1`.
 pub fn generate_perturbation_pair(seed: u64) -> (ProceduralPuzzle, ProceduralPuzzle) {
     let base_seed = seed & !1;
     let flipped_seed = base_seed | 1;
+    let a = ((base_seed.wrapping_mul(6364136223846793005).wrapping_add(1) >> 32) % 17 + 3) as i64;
+    let mut b =
+        ((base_seed.wrapping_mul(1442695040888963407).wrapping_add(7) >> 32) % 19 + 2) as i64;
+    let mut limit = ((base_seed >> 8) % 25 + 15) as i64;
+    // Guarantee the boundary x = limit itself satisfies (a * limit + b) % 2 == 0 so flipping
+    // `<` to `<=` always changes the exact answer by +1.
+    if (a * limit + b).rem_euclid(2) != 0 {
+        if a.rem_euclid(2) != 0 {
+            limit += 1;
+        } else {
+            b += 1;
+        }
+    }
+    let mut count_strict = 0i64;
+    for x in 1..limit {
+        if (a * x + b).rem_euclid(2) == 0 {
+            count_strict += 1;
+        }
+    }
+    let count_inclusive = count_strict + 1;
+    let make = |id_s: u64, op: &str, count: i64| ProceduralPuzzle {
+        task: Task {
+            id: format!("proc-math-{id_s}"),
+            kind: TaskKind::MathLogic,
+            prompt: format!(
+                "Count positive integers x with 1 <= x {op} {limit} such that ({a}*x + {b}) is even. Reply with the integer."
+            ),
+            expected_signal: Some(count.to_string()),
+        },
+        exact_answer: count,
+    };
     (
-        generate_procedural_puzzle(base_seed),
-        generate_procedural_puzzle(flipped_seed),
+        make(base_seed, "<", count_strict),
+        make(flipped_seed, "<=", count_inclusive),
     )
 }
 

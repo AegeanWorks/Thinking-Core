@@ -24,9 +24,9 @@ impl PolyglotLang {
 
     pub fn fence_tags(self) -> &'static [&'static str] {
         match self {
-            Self::Python => &["```python", "```py"],
-            Self::Cpp => &["```cpp", "```c++", "```cxx"],
-            Self::Html => &["```html", "```htm"],
+            Self::Python => &["python", "python3", "py"],
+            Self::Cpp => &["cpp", "c++", "cxx", "cc"],
+            Self::Html => &["html", "htm"],
         }
     }
 }
@@ -41,38 +41,55 @@ pub struct PolyglotTask {
 }
 
 /// Extracts source code for `lang` from a model response (stripping any `<think>...</think>` block).
+///
+/// Scans all fenced blocks case-insensitively with exact language-token matching, preferring the
+/// **last** non-empty block matching `lang` (so bug-fix responses that quote the original code first
+/// extract the final fix), then the last non-empty generic fenced block, then raw body text.
 pub fn extract_fenced_code(response: &str, lang: PolyglotLang) -> Option<String> {
     let body = strip_think_block(response)?.trim();
     if body.is_empty() {
         return None;
     }
-    for tag in lang.fence_tags() {
-        if let Some(start) = body.find(tag) {
-            let after = &body[start + tag.len()..];
-            let after = match after.find('\n') {
-                Some(nl) => &after[nl + 1..],
-                None => after,
-            };
-            let code = match after.find("```") {
-                Some(end) => &after[..end],
-                None => after,
-            };
-            let trimmed = code.trim();
-            return (!trimmed.is_empty()).then(|| trimmed.to_string());
+    let tags = lang.fence_tags();
+    let mut last_lang_match: Option<String> = None;
+    let mut last_any_block: Option<String> = None;
+    let mut saw_fence = false;
+    let mut rest = body;
+
+    while let Some(open_idx) = rest.find("```") {
+        saw_fence = true;
+        let after_open = &rest[open_idx + 3..];
+        let (header, code_start) = match after_open.find('\n') {
+            Some(nl) => (&after_open[..nl], &after_open[nl + 1..]),
+            None => (after_open, ""),
+        };
+        let (code_slice, next_rest) = match code_start.find("```") {
+            Some(close_idx) => (&code_start[..close_idx], &code_start[close_idx + 3..]),
+            None => (code_start, ""),
+        };
+        let lang_tok = header
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let trimmed = code_slice.trim();
+        if !trimmed.is_empty() {
+            if tags.contains(&lang_tok.as_str()) {
+                last_lang_match = Some(trimmed.to_string());
+            }
+            last_any_block = Some(trimmed.to_string());
         }
+        rest = next_rest;
     }
-    if let Some(start) = body.find("```") {
-        let after = &body[start + 3..];
-        let after = match after.find('\n') {
-            Some(nl) => &after[nl + 1..],
-            None => after,
-        };
-        let code = match after.find("```") {
-            Some(end) => &after[..end],
-            None => after,
-        };
-        let trimmed = code.trim();
-        return (!trimmed.is_empty()).then(|| trimmed.to_string());
+
+    if let Some(matched) = last_lang_match {
+        return Some(matched);
+    }
+    if let Some(any) = last_any_block {
+        return Some(any);
+    }
+    if saw_fence {
+        return None;
     }
     Some(body.to_string())
 }
@@ -159,25 +176,25 @@ pub fn train_polyglot_tasks() -> Vec<PolyglotTask> {
             id: "train-html-login-form",
             lang: PolyglotLang::Html,
             prompt: "Write an accessible HTML `<form>` containing a `<label for=\"email\">`, a required `<input id=\"email\" type=\"email\" required>`, and a `<button type=\"submit\">Sign in</button>`. Reply with only the HTML.",
-            test_harness: "assert_tag('form')\nassert_attr('label', 'for', 'email')\nassert_attr('input', 'id', 'email')\nassert_attr('input', 'type', 'email')\nassert_has_attr('input', 'required')\nassert_attr('button', 'type', 'submit')\n",
+            test_harness: "assert_tag('form')\nassert_attr('label', 'for', 'email')\nassert_attr('input', 'id', 'email')\nassert_attr('input', 'type', 'email')\nassert_has_attr('input', 'required')\nassert_attr('button', 'type', 'submit')\nassert_balanced()\n",
         },
         PolyglotTask {
             id: "train-html-nav-links",
             lang: PolyglotLang::Html,
             prompt: "Write a semantic HTML `<nav aria-label=\"Primary\">` containing a `<ul>` with at least 3 `<li>` items, each containing an `<a href=\"...\">` link. Reply with only the HTML.",
-            test_harness: "assert_attr('nav', 'aria-label', 'Primary')\nassert_tag('ul')\nassert_min_count('li', 3)\nassert_min_count('a', 3)\nassert_has_attr('a', 'href')\n",
+            test_harness: "assert_attr('nav', 'aria-label', 'Primary')\nassert_tag('ul')\nassert_min_count('li', 3)\nassert_min_count('a', 3)\nassert_has_attr('a', 'href')\nassert_balanced()\n",
         },
         PolyglotTask {
             id: "train-html-data-table",
             lang: PolyglotLang::Html,
             prompt: "Write a semantic HTML `<table>` with `<caption>`, `<thead>` containing at least 2 `<th>` cells, and `<tbody>` containing at least 2 `<tr>` rows with `<td>` cells. Reply with only the HTML.",
-            test_harness: "assert_tag('table')\nassert_tag('caption')\nassert_tag('thead')\nassert_min_count('th', 2)\nassert_tag('tbody')\nassert_min_count('td', 4)\n",
+            test_harness: "assert_tag('table')\nassert_tag('caption')\nassert_tag('thead')\nassert_min_count('th', 2)\nassert_tag('tbody')\nassert_min_count('td', 4)\nassert_balanced()\n",
         },
         PolyglotTask {
             id: "train-html-figure-img",
             lang: PolyglotLang::Html,
             prompt: "Write an HTML `<figure>` containing an `<img src=\"chart.png\" alt=\"Quarterly sales\">` and a `<figcaption>` with non-empty text. Reply with only the HTML.",
-            test_harness: "assert_tag('figure')\nassert_attr('img', 'src', 'chart.png')\nassert_attr('img', 'alt', 'Quarterly sales')\nassert_tag('figcaption')\n",
+            test_harness: "assert_tag('figure')\nassert_attr('img', 'src', 'chart.png')\nassert_attr('img', 'alt', 'Quarterly sales')\nassert_tag('figcaption')\nassert_balanced()\n",
         },
         PolyglotTask {
             id: "train-html-fix-nesting",
@@ -282,7 +299,7 @@ pub fn val_polyglot_tasks() -> Vec<PolyglotTask> {
             id: "val-html-search-form",
             lang: PolyglotLang::Html,
             prompt: "Write an accessible HTML `<form role=\"search\">` with `<label for=\"q\">`, `<input id=\"q\" type=\"search\" name=\"q\">`, and `<button type=\"submit\">Go</button>`. Reply with only the HTML.",
-            test_harness: "assert_attr('form', 'role', 'search')\nassert_attr('label', 'for', 'q')\nassert_attr('input', 'id', 'q')\nassert_attr('input', 'type', 'search')\nassert_attr('button', 'type', 'submit')\n",
+            test_harness: "assert_attr('form', 'role', 'search')\nassert_attr('label', 'for', 'q')\nassert_attr('input', 'id', 'q')\nassert_attr('input', 'type', 'search')\nassert_attr('input', 'name', 'q')\nassert_attr('button', 'type', 'submit')\nassert_balanced()\n",
         },
         PolyglotTask {
             id: "val-html-select-dropdown",
@@ -294,12 +311,12 @@ pub fn val_polyglot_tasks() -> Vec<PolyglotTask> {
             id: "val-html-fieldset-radio",
             lang: PolyglotLang::Html,
             prompt: "Write an HTML `<fieldset>` with a `<legend>` and at least 2 `<input type=\"radio\" name=\"plan\">` inputs. Reply with only the HTML.",
-            test_harness: "assert_tag('fieldset')\nassert_tag('legend')\nassert_min_count('input', 2)\nassert_attr('input', 'type', 'radio')\nassert_attr('input', 'name', 'plan')\n",
+            test_harness: "assert_tag('fieldset')\nassert_tag('legend')\nassert_min_count('input', 2)\nassert_attr('input', 'type', 'radio')\nassert_attr('input', 'name', 'plan')\nassert_balanced()\n",
         },
         PolyglotTask {
             id: "val-html-fix-unclosed-list",
             lang: PolyglotLang::Html,
-            prompt: "Fix the invalid nesting in this HTML snippet:\n```html\n<div><ul><li>One<li>Two</ul><span>Done</div></span>\n```\nReply with only the fixed HTML.",
+            prompt: "Fix the invalid nesting in this HTML snippet with explicit closing tags (including `</li>`):\n```html\n<div><ul><li>One<li>Two</ul><span>Done</div></span>\n```\nReply with only the fixed HTML.",
             test_harness: "assert_tag('div')\nassert_tag('ul')\nassert_min_count('li', 2)\nassert_tag('span')\nassert_balanced()\n",
         },
         PolyglotTask {
@@ -355,7 +372,7 @@ pub fn locked_test_polyglot_tasks() -> Vec<PolyglotTask> {
         PolyglotTask {
             id: "test-cpp-gcd",
             lang: PolyglotLang::Cpp,
-            prompt: "Write a C++20 function `unsigned long long gcd_u64(unsigned long long a, unsigned long long b)` returning the GCD (`gcd_u64(0, 0) == 0`). Reply with only the C++ code.",
+            prompt: "Write a C++20 function `unsigned long long gcd_u64(unsigned long long a, unsigned long long b)` returning the GCD (`gcd_u64(0, 0) == 0`). Include needed headers. Reply with only the C++ code.",
             test_harness: "#include <cassert>\nint main(){ assert(gcd_u64(48,18)==6); assert(gcd_u64(0,5)==5); assert(gcd_u64(0,0)==0); return 0; }\n",
         },
         PolyglotTask {
@@ -379,7 +396,7 @@ pub fn locked_test_polyglot_tasks() -> Vec<PolyglotTask> {
         PolyglotTask {
             id: "test-cpp-fix-div-zero",
             lang: PolyglotLang::Cpp,
-            prompt: "Fix the bug so `std::optional<long long> safe_div(long long a, long long b)` returns `std::nullopt` on `b == 0` or `LLONG_MIN / -1`:\n```cpp\n#include <optional>\nstd::optional<long long> safe_div(long long a, long long b) { return a / b; }\n```\nReply with only the fixed C++ code.",
+            prompt: "Fix the bug so `std::optional<long long> safe_div(long long a, long long b)` returns `std::nullopt` on `b == 0` or `LLONG_MIN / -1`:\n```cpp\n#include <climits>\n#include <optional>\nstd::optional<long long> safe_div(long long a, long long b) { return a / b; }\n```\nReply with only the fixed C++ code.",
             test_harness: "#include <cassert>\n#include <climits>\n#include <optional>\nint main(){ assert(safe_div(10,2)==5); assert(!safe_div(10,0).has_value()); assert(!safe_div(LLONG_MIN,-1).has_value()); return 0; }\n",
         },
         PolyglotTask {
@@ -393,7 +410,7 @@ pub fn locked_test_polyglot_tasks() -> Vec<PolyglotTask> {
             id: "test-html-signup-form",
             lang: PolyglotLang::Html,
             prompt: "Write an accessible HTML `<form>` with `<label for=\"pw\">`, `<input id=\"pw\" type=\"password\" minlength=\"8\" required>`, and `<button type=\"submit\">Create</button>`. Reply with only the HTML.",
-            test_harness: "assert_tag('form')\nassert_attr('label', 'for', 'pw')\nassert_attr('input', 'id', 'pw')\nassert_attr('input', 'type', 'password')\nassert_attr('input', 'minlength', '8')\nassert_has_attr('input', 'required')\nassert_attr('button', 'type', 'submit')\n",
+            test_harness: "assert_tag('form')\nassert_attr('label', 'for', 'pw')\nassert_attr('input', 'id', 'pw')\nassert_attr('input', 'type', 'password')\nassert_attr('input', 'minlength', '8')\nassert_has_attr('input', 'required')\nassert_attr('button', 'type', 'submit')\nassert_balanced()\n",
         },
         PolyglotTask {
             id: "test-html-breadcrumb-nav",
@@ -416,7 +433,7 @@ pub fn locked_test_polyglot_tasks() -> Vec<PolyglotTask> {
         PolyglotTask {
             id: "test-html-fix-table-nesting",
             lang: PolyglotLang::Html,
-            prompt: "Fix the broken tag nesting in this HTML table:\n```html\n<table><tr><td>A<td>B</tr><tr><td>C</td></tr></table>\n```\nReply with only the fixed HTML.",
+            prompt: "Fix the broken tag nesting in this HTML table with explicit closing `</td>` tags:\n```html\n<table><tr><td>A<td>B</tr><tr><td>C</td></tr></table>\n```\nReply with only the fixed HTML.",
             test_harness: "assert_tag('table')\nassert_min_count('tr', 2)\nassert_min_count('td', 3)\nassert_balanced()\n",
         },
         PolyglotTask {
@@ -520,10 +537,11 @@ pub fn procedural_polyglot_train_tasks(offset: usize, count: usize) -> Vec<Owned
                     }
                 }
                 1 => {
-                    // Python: sum pairs by key with threshold
+                    // Python: sum pairs by key with threshold (v2 = lo + a >= lo always)
                     let fn_name = format!("sum_keys_{seed}");
                     let k1 = FIELDS[(q as usize) % FIELDS.len()];
                     let k2 = FIELDS[((q as usize) + 1) % FIELDS.len()];
+                    let v2 = lo + a;
                     OwnedPolyglotTask {
                         id: format!("train-proc-py-{seed}"),
                         lang: PolyglotLang::Python,
@@ -531,9 +549,9 @@ pub fn procedural_polyglot_train_tasks(offset: usize, count: usize) -> Vec<Owned
                             "Write a Python function `def {fn_name}(pairs):` given `(key, val)` tuples, returning a dict summing `val` per `key` for entries where `val >= {lo}`. Reply with only the Python code."
                         ),
                         test_harness: format!(
-                            "assert {fn_name}([('{k1}', {hi}), ('{k2}', {}), ('{k1}', {a})]) == {{'{k1}': {}}}\nassert {fn_name}([]) == {{}}\n",
+                            "assert {fn_name}([('{k1}', {hi}), ('{k2}', {}), ('{k1}', {v2})]) == {{'{k1}': {}}}\nassert {fn_name}([]) == {{}}\n",
                             lo - 1,
-                            hi + a
+                            hi + v2
                         ),
                         reference_solution: format!(
                             "def {fn_name}(pairs):\n    out = {{}}\n    for k, v in pairs:\n        if v >= {lo}:\n            out[k] = out.get(k, 0) + v\n    return out"

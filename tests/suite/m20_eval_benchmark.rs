@@ -361,12 +361,43 @@ fn audit_regressions_mcnemar_benchmark_and_rust_extraction() {
     assert!(reas_tr.iter().any(|p| p.task.prompt.contains("unordered pairs")));
     assert!(reas_tr.iter().any(|p| p.task.prompt.contains("Five servers")));
 
-    // 10. Counterfactual perturbation pairs cover all 3 families (parity, depot swap, combinatorics).
-    let div_pairs = perturbation_pairs_for_split(EvalSplit::Validation, 30);
-    assert_eq!(div_pairs.len(), 30);
-    assert!(div_pairs.iter().any(|(a, b)| a.task.prompt.contains("even") && a.task.prompt != b.task.prompt));
-    assert!(div_pairs.iter().any(|(a, b)| a.task.prompt.contains("depot") && a.exact_answer > b.exact_answer && b.exact_answer >= 0));
-    assert!(div_pairs.iter().any(|(a, b)| a.task.prompt.contains("divisible by") && a.exact_answer <= b.exact_answer));
+    // 10. Counterfactual perturbation pairs cover all 3 families (parity, depot swap, combinatorics)
+    //     with strict a != b, zero internal duplicates, and zero cross-split prompt leakage.
+    let pairs_tr = perturbation_pairs_for_split(EvalSplit::Train, 30);
+    let pairs_va = perturbation_pairs_for_split(EvalSplit::Validation, 30);
+    let pairs_te = perturbation_pairs_for_split(EvalSplit::LockedTest, 30);
+    assert_eq!((pairs_tr.len(), pairs_va.len(), pairs_te.len()), (30, 30, 30));
+    for (split_name, ps) in [("train", &pairs_tr), ("val", &pairs_va), ("test", &pairs_te)] {
+        let mut seen_prompts = HashSet::new();
+        for (a, b) in ps {
+            assert_ne!(
+                a.exact_answer, b.exact_answer,
+                "{split_name} pair {} had identical answer {}",
+                a.task.id, a.exact_answer
+            );
+            assert!(
+                seen_prompts.insert(a.task.prompt.as_str()),
+                "duplicate prompt in {split_name} pairs: {}",
+                a.task.prompt
+            );
+            assert!(
+                seen_prompts.insert(b.task.prompt.as_str()),
+                "duplicate prompt in {split_name} pairs: {}",
+                b.task.prompt
+            );
+            if a.task.prompt.contains("even") {
+                assert_eq!(a.exact_answer + 1, b.exact_answer);
+                assert_eq!(a.task.prompt.replace(" < ", " <= "), b.task.prompt);
+            }
+        }
+    }
+    let va_prompts: HashSet<_> = pairs_va.iter().flat_map(|(a, b)| [a.task.prompt.as_str(), b.task.prompt.as_str()]).collect();
+    let te_prompts: HashSet<_> = pairs_te.iter().flat_map(|(a, b)| [a.task.prompt.as_str(), b.task.prompt.as_str()]).collect();
+    let tr_prompts: HashSet<_> = pairs_tr.iter().flat_map(|(a, b)| [a.task.prompt.as_str(), b.task.prompt.as_str()]).collect();
+    assert!(va_prompts.is_disjoint(&te_prompts), "Validation and LockedTest counterfactual pairs collided");
+    assert!(tr_prompts.is_disjoint(&va_prompts) && tr_prompts.is_disjoint(&te_prompts));
+    assert!(pairs_va.iter().any(|(a, b)| a.task.prompt.contains("depot") && a.exact_answer > b.exact_answer && b.exact_answer >= 0));
+    assert!(pairs_va.iter().any(|(a, b)| a.task.prompt.contains("divisible by") && a.exact_answer < b.exact_answer));
 
     // 11. Polyglot (Python, C++20, HTML) 3-way split disjointness + procedural Train anti-overfitting.
     use thinking_core::verify::polyglot_code::{
@@ -388,17 +419,44 @@ fn audit_regressions_mcnemar_benchmark_and_rust_extraction() {
     for t in p_va.iter().chain(p_te.iter()) {
         assert!(train_polyglot_reference_solution(t.id).is_none());
     }
-    let proc_poly = procedural_polyglot_train_tasks(0, 27);
-    assert_eq!(proc_poly.len(), 27);
-    assert!(proc_poly.iter().any(|t| t.lang == PolyglotLang::Python));
-    assert!(proc_poly.iter().any(|t| t.lang == PolyglotLang::Cpp));
-    assert!(proc_poly.iter().any(|t| t.lang == PolyglotLang::Html));
+    for t in p_tr.iter().chain(p_va.iter()).chain(p_te.iter()) {
+        if t.lang == PolyglotLang::Html {
+            assert!(
+                t.test_harness.contains("assert_balanced()"),
+                "HTML task '{}' missing assert_balanced()",
+                t.id
+            );
+        }
+    }
+    let proc_poly = procedural_polyglot_train_tasks(0, 180);
+    assert_eq!(proc_poly.len(), 180);
+    assert_eq!(proc_poly.iter().filter(|t| t.lang == PolyglotLang::Python).count(), 60);
+    assert_eq!(proc_poly.iter().filter(|t| t.lang == PolyglotLang::Cpp).count(), 60);
+    assert_eq!(proc_poly.iter().filter(|t| t.lang == PolyglotLang::Html).count(), 60);
+    let proc_ids: HashSet<_> = proc_poly.iter().map(|t| t.id.as_str()).collect();
+    assert_eq!(proc_ids.len(), 180);
     assert_eq!(
-        extract_fenced_code("```python\ndef f(): return 1\n```", PolyglotLang::Python).as_deref(),
+        extract_fenced_code("```Python\ndef f(): return 1\n```", PolyglotLang::Python).as_deref(),
         Some("def f(): return 1")
     );
     assert_eq!(
-        extract_fenced_code("```html\n<p>ok</p>\n```", PolyglotLang::Html).as_deref(),
+        extract_fenced_code(
+            "Buggy:\n```python\ndef f(): return 0\n```\nFixed:\n```python3\ndef f(): return 1\n```",
+            PolyglotLang::Python
+        )
+        .as_deref(),
+        Some("def f(): return 1")
+    );
+    assert_eq!(
+        extract_fenced_code("```python\n   \n```", PolyglotLang::Python),
+        None
+    );
+    assert_eq!(
+        extract_fenced_code("```HTML\n<p>ok</p>\n```", PolyglotLang::Html).as_deref(),
         Some("<p>ok</p>")
+    );
+    assert_eq!(
+        extract_fenced_code("```C++\nint f() { return 1; }\n```", PolyglotLang::Cpp).as_deref(),
+        Some("int f() { return 1; }")
     );
 }

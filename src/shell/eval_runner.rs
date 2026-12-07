@@ -193,12 +193,22 @@ pub fn verify_polyglot_code_sandboxed(
     let tmp_dir = &tmp.0;
 
     let run_python = |script_path: &Path| -> Result<std::process::Output, String> {
-        let mut cmd = Command::new("python3");
+        let (primary, fallback) = if cfg!(windows) {
+            ("python", "python3")
+        } else {
+            ("python3", "python")
+        };
+        let mut cmd = Command::new(primary);
         cmd.arg("-I").arg(script_path).current_dir(tmp_dir);
         match run_command_with_timeout(&mut cmd, Duration::from_secs(3)) {
-            Ok(out) => Ok(out),
-            Err(e) if e.contains("No such file") || e.contains("not found") || e.contains("os error 2") => {
-                let mut fb = Command::new("python");
+            Ok(out) if out.status.code() != Some(9009) => Ok(out),
+            Ok(_) => {
+                let mut fb = Command::new(fallback);
+                fb.arg("-I").arg(script_path).current_dir(tmp_dir);
+                run_command_with_timeout(&mut fb, Duration::from_secs(3))
+            }
+            Err(e) if !e.contains("timed out") => {
+                let mut fb = Command::new(fallback);
                 fb.arg("-I").arg(script_path).current_dir(tmp_dir);
                 run_command_with_timeout(&mut fb, Duration::from_secs(3))
             }
@@ -286,6 +296,7 @@ pub fn verify_polyglot_code_sandboxed(
             let checker = format!(
                 r#"from html.parser import HTMLParser
 VOID = {{"area","base","br","col","embed","hr","img","input","link","meta","param","source","track","wbr"}}
+CI_ATTRS = {{"type","role","method","dir"}}
 class P(HTMLParser):
     def __init__(self):
         super().__init__()
@@ -302,6 +313,8 @@ class P(HTMLParser):
         t = tag.lower()
         d = {{k.lower(): ("" if v is None else v) for k, v in attrs}}
         self.tags.append((t, d))
+        if t not in VOID:
+            self.balanced = False
     def handle_endtag(self, tag):
         t = tag.lower()
         if t in VOID:
@@ -311,7 +324,8 @@ class P(HTMLParser):
         else:
             self.stack.pop()
 p = P()
-p.feed(open("snippet.html", encoding="utf-8").read())
+with open("snippet.html", encoding="utf-8") as f:
+    p.feed(f.read())
 p.close()
 if p.stack:
     p.balanced = False
@@ -323,7 +337,10 @@ def assert_min_count(t, n):
 def assert_has_attr(t, a):
     assert any(x == t and a in d for x, d in p.tags), f"missing <{{t}} {{a}}>"
 def assert_attr(t, a, v):
-    assert any(x == t and d.get(a) == v for x, d in p.tags), f"missing <{{t}} {{a}}='{{v}}'>"
+    if a in CI_ATTRS:
+        assert any(x == t and d.get(a, "").lower() == v.lower() for x, d in p.tags), f"missing <{{t}} {{a}}='{{v}}'>"
+    else:
+        assert any(x == t and d.get(a) == v for x, d in p.tags), f"missing <{{t}} {{a}}='{{v}}'>"
 def assert_balanced():
     assert p.balanced, "unbalanced HTML tags"
 {harness}

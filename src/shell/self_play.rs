@@ -250,7 +250,8 @@ pub mod rocm_self_play {
             }
             if win.is_none() {
                 if let Some(ref_sol) = train_rust_reference_solution(task.id) {
-                    win = Some(format!("```rust\n{ref_sol}\n```"));
+                    let prefix = if opts.think { "<think>\n</think>\n" } else { "" };
+                    win = Some(format!("{prefix}```rust\n{ref_sol}\n```"));
                 }
             }
             if let Some(winning_reply) = win {
@@ -297,8 +298,9 @@ pub mod rocm_self_play {
                 }
             }
             if win.is_none() {
+                let prefix = if opts.think { "<think>\n</think>\n" } else { "" };
                 win = Some(format!(
-                    "```{}\n{}\n```",
+                    "{prefix}```{}\n{}\n```",
                     task.lang.as_str(),
                     task.reference_solution
                 ));
@@ -352,10 +354,11 @@ pub mod rocm_self_play {
                     losing_reply: None,
                 });
             } else {
+                let prefix = if opts.think { "<think>\n</think>\n" } else { "" };
                 buffer.push(VerifiedTrace {
                     task_id: task.id,
                     prompt: formatted,
-                    winning_reply: task.expected,
+                    winning_reply: format!("{prefix}{}", task.expected),
                     losing_reply: Some(reply),
                 });
             }
