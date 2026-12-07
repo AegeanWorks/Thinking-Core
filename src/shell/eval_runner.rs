@@ -1174,120 +1174,153 @@ pub mod rocm_eval {
             }
             let repair_enabled = opts.repair_turns > 0;
             let verify_bg = std::thread::spawn(move || -> Result<BgVerifyOut, String> {
-                let mut bg_outcomes = Vec::new();
+                use crate::types::VerificationResult;
+                use crate::verify::mini_repo::MiniRepoTask;
+                use crate::verify::polyglot_code::PolyglotLang;
+                enum BgVerifyJob {
+                    Rust {
+                        task_id: String,
+                        harness: &'static str,
+                        resp: String,
+                    },
+                    Poly {
+                        idx: usize,
+                        task_id: String,
+                        lang: PolyglotLang,
+                        harness: &'static str,
+                        resp: String,
+                    },
+                    Repo {
+                        task: MiniRepoTask,
+                        resp: String,
+                    },
+                }
+                enum BgVerifyItem {
+                    Rust(String, VerificationResult),
+                    Poly(usize, String, PolyglotLang, String, VerificationResult),
+                    Repo(String, VerificationResult),
+                }
+
+                let mut jobs: Vec<BgVerifyJob> =
+                    Vec::with_capacity(rust_pending.len() + poly_pending.len() + repo_pending.len());
+                for (task_id, harness, resp) in rust_pending {
+                    jobs.push(BgVerifyJob::Rust { task_id, harness, resp });
+                }
+                for (idx, task_id, lang, harness, resp) in poly_pending {
+                    jobs.push(BgVerifyJob::Poly { idx, task_id, lang, harness, resp });
+                }
+                for (task, resp) in repo_pending {
+                    jobs.push(BgVerifyJob::Repo { task, resp });
+                }
+
+                let total_jobs = jobs.len();
+                let mut results: Vec<Option<BgVerifyItem>> = (0..total_jobs).map(|_| None).collect();
+                if total_jobs > 0 {
+                    let workers = std::thread::available_parallelism()
+                        .map_or(4, |n| n.get().clamp(4, 8))
+                        .min(total_jobs);
+                    let queue = std::sync::Arc::new(std::sync::Mutex::new(
+                        jobs.into_iter().enumerate().collect::<std::collections::VecDeque<_>>(),
+                    ));
+                    let mut handles = Vec::with_capacity(workers);
+                    for _ in 0..workers {
+                        let q = std::sync::Arc::clone(&queue);
+                        handles.push(std::thread::spawn(move || {
+                            let mut local = Vec::new();
+                            loop {
+                                let next = {
+                                    let mut guard = q.lock().unwrap_or_else(|e| e.into_inner());
+                                    guard.pop_front()
+                                };
+                                let Some((slot, job)) = next else {
+                                    break;
+                                };
+                                let item = match job {
+                                    BgVerifyJob::Rust { task_id, harness, resp } => {
+                                        let ver = verify_rust_code_sandboxed(&resp, harness);
+                                        BgVerifyItem::Rust(task_id, ver)
+                                    }
+                                    BgVerifyJob::Poly { idx, task_id, lang, harness, resp } => {
+                                        let ver = verify_polyglot_code_sandboxed(&resp, lang, harness);
+                                        BgVerifyItem::Poly(idx, task_id, lang, resp, ver)
+                                    }
+                                    BgVerifyJob::Repo { task, resp } => {
+                                        let ver = verify_mini_repo_sandboxed(&resp, &task);
+                                        BgVerifyItem::Repo(task.id.to_string(), ver)
+                                    }
+                                };
+                                local.push((slot, item));
+                            }
+                            local
+                        }));
+                    }
+                    let mut first_err: Option<String> = None;
+                    for handle in handles {
+                        match handle.join() {
+                            Ok(items) => {
+                                for (slot, item) in items {
+                                    results[slot] = Some(item);
+                                }
+                            }
+                            Err(_) if first_err.is_none() => {
+                                first_err =
+                                    Some("Background verifier worker thread panicked.".to_string());
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                    if let Some(err) = first_err {
+                        return Err(err);
+                    }
+                }
+
+                let mut bg_outcomes = Vec::with_capacity(total_jobs);
                 let mut bg_failures = Vec::new();
                 let mut bg_code_passed = 0usize;
                 let mut bg_poly_failed = Vec::new();
-
-                let workers = std::thread::available_parallelism()
-                    .map_or(4, |n| n.get().clamp(4, 8));
-                while !rust_pending.is_empty() {
-                    let take = rust_pending.len().min(workers);
-                    let mut handles = Vec::with_capacity(take);
-                    for (task_id, harness, resp) in rust_pending.drain(..take) {
-                        handles.push(std::thread::spawn(move || {
-                            (task_id, verify_rust_code_sandboxed(&resp, harness))
-                        }));
-                    }
-                    let mut first_err: Option<String> = None;
-                    for handle in handles {
-                        match handle.join() {
-                            Ok((task_id, ver)) => {
-                                bg_outcomes.push((task_id.clone(), ver.passed));
-                                if ver.passed {
-                                    bg_code_passed += 1;
-                                } else {
-                                    bg_failures.push(EvalFailure {
-                                        task_id,
-                                        category: "rust_code",
-                                        diagnostics: ver.diagnostics,
-                                    });
-                                }
+                for item in results.into_iter().flatten() {
+                    match item {
+                        BgVerifyItem::Rust(task_id, ver) => {
+                            bg_outcomes.push((task_id.clone(), ver.passed));
+                            if ver.passed {
+                                bg_code_passed += 1;
+                            } else {
+                                bg_failures.push(EvalFailure {
+                                    task_id,
+                                    category: "rust_code",
+                                    diagnostics: ver.diagnostics,
+                                });
                             }
-                            Err(_) if first_err.is_none() => {
-                                first_err =
-                                    Some("Rust verifier worker thread panicked.".to_string());
-                            }
-                            Err(_) => {}
                         }
-                    }
-                    if let Some(err) = first_err {
-                        return Err(err);
-                    }
-                }
-                while !poly_pending.is_empty() {
-                    let take = poly_pending.len().min(workers);
-                    let mut handles = Vec::with_capacity(take);
-                    for (idx, task_id, lang, harness, resp) in poly_pending.drain(..take) {
-                        handles.push(std::thread::spawn(move || {
-                            let ver = verify_polyglot_code_sandboxed(&resp, lang, harness);
-                            (idx, task_id, lang, resp, ver)
-                        }));
-                    }
-                    let mut first_err: Option<String> = None;
-                    for handle in handles {
-                        match handle.join() {
-                            Ok((idx, task_id, lang, resp, ver)) => {
-                                bg_outcomes.push((task_id.clone(), ver.passed));
-                                if ver.passed {
-                                    bg_code_passed += 1;
-                                } else {
-                                    if repair_enabled {
-                                        let prev = strip_think_block(&resp)
-                                            .map(|b| b.trim().to_string())
-                                            .filter(|b| !b.is_empty())
-                                            .unwrap_or(resp);
-                                        bg_poly_failed.push((idx, prev, ver.diagnostics.clone()));
-                                    }
-                                    bg_failures.push(EvalFailure {
-                                        task_id,
-                                        category: lang.as_str(),
-                                        diagnostics: ver.diagnostics,
-                                    });
+                        BgVerifyItem::Poly(idx, task_id, lang, resp, ver) => {
+                            bg_outcomes.push((task_id.clone(), ver.passed));
+                            if ver.passed {
+                                bg_code_passed += 1;
+                            } else {
+                                if repair_enabled {
+                                    let prev = strip_think_block(&resp)
+                                        .map(|b| b.trim().to_string())
+                                        .filter(|b| !b.is_empty())
+                                        .unwrap_or(resp);
+                                    bg_poly_failed.push((idx, prev, ver.diagnostics.clone()));
                                 }
+                                bg_failures.push(EvalFailure {
+                                    task_id,
+                                    category: lang.as_str(),
+                                    diagnostics: ver.diagnostics,
+                                });
                             }
-                            Err(_) if first_err.is_none() => {
-                                first_err =
-                                    Some("Polyglot verifier worker thread panicked.".to_string());
-                            }
-                            Err(_) => {}
                         }
-                    }
-                    if let Some(err) = first_err {
-                        return Err(err);
-                    }
-                }
-                while !repo_pending.is_empty() {
-                    let take = repo_pending.len().min(4);
-                    let mut handles = Vec::with_capacity(take);
-                    for (task, resp) in repo_pending.drain(..take) {
-                        handles.push(std::thread::spawn(move || {
-                            let ver = verify_mini_repo_sandboxed(&resp, &task);
-                            (task.id.to_string(), ver)
-                        }));
-                    }
-                    let mut first_err: Option<String> = None;
-                    for handle in handles {
-                        match handle.join() {
-                            Ok((tid, ver)) => {
-                                bg_outcomes.push((tid.clone(), ver.passed));
-                                if !ver.passed {
-                                    bg_failures.push(EvalFailure {
-                                        task_id: tid,
-                                        category: "mini_repo",
-                                        diagnostics: ver.diagnostics,
-                                    });
-                                }
+                        BgVerifyItem::Repo(tid, ver) => {
+                            bg_outcomes.push((tid.clone(), ver.passed));
+                            if !ver.passed {
+                                bg_failures.push(EvalFailure {
+                                    task_id: tid,
+                                    category: "mini_repo",
+                                    diagnostics: ver.diagnostics,
+                                });
                             }
-                            Err(_) if first_err.is_none() => {
-                                first_err =
-                                    Some("Mini-repo verifier worker thread panicked.".to_string());
-                            }
-                            Err(_) => {}
                         }
-                    }
-                    if let Some(err) = first_err {
-                        return Err(err);
                     }
                 }
                 Ok(BgVerifyOut {
