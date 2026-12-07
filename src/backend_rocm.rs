@@ -901,10 +901,14 @@ impl RocmBackend {
                 "tc_q4_gemm_multirow_bf16_in_f32_out",
             );
         }
-        // For large prefill (M >= 9), dequantize Q4 once into reusable BF16 scratch and
+        // For large prefill (M >= 33), dequantize Q4 once into reusable BF16 scratch and
         // run RDNA 4 Tensor Cores; the BF16 copy then amortizes across many rows.
-        if m >= 4 {
-            let w_bytes = mat.out_features * mat.in_features * 2;
+        if m >= 33 {
+            let w_bytes = mat
+                .out_features
+                .checked_mul(mat.in_features)
+                .and_then(|n| n.checked_mul(2))
+                .ok_or_else(|| "Q4 dequant scratch byte size overflow.".to_string())?;
             Self::ensure_scratch(&self.scratch_dequant_bf16, w_bytes)?;
             let w_guard = self.scratch_dequant_bf16.borrow();
             let d_w = w_guard.as_ref().unwrap();
@@ -1073,7 +1077,11 @@ impl RocmBackend {
         w_gate_up: &GpuLinearWeight,
         num_rows: usize,
     ) -> Result<Vec<f32>, String> {
-        Self::ensure_scratch(&self.scratch_ce_out, gate_up.len() * 4)?;
+        let gu_bytes = gate_up
+            .len()
+            .checked_mul(std::mem::size_of::<f32>())
+            .ok_or_else(|| "mlp_swiglu_chain_backward_gpu gate_up size overflow.".to_string())?;
+        Self::ensure_scratch(&self.scratch_ce_out, gu_bytes)?;
         let gu_guard = self.scratch_ce_out.borrow();
         let gu_buf = gu_guard.as_ref().unwrap();
         gu_buf.upload_f32_slice(gate_up)?;
@@ -1106,10 +1114,78 @@ impl RocmBackend {
             GpuLinearWeight::Bf16(m) => (m.out_features, m.in_features),
             GpuLinearWeight::Q4(m) => (m.out_features, m.in_features),
         };
+        let (gu_out, gu_in) = match w_gate_up {
+            GpuLinearWeight::Bf16(m) => (m.out_features, m.in_features),
+            GpuLinearWeight::Q4(m) => (m.out_features, m.in_features),
+        };
+        let two_inter = inter
+            .checked_mul(2)
+            .ok_or_else(|| "mlp_swiglu_chain_backward_dev_gpu 2*inter overflow.".to_string())?;
+        if gu_out != two_inter || gu_in != d {
+            return Err(format!(
+                "mlp_swiglu_chain_backward_dev_gpu w_gate_up shape [{gu_out}x{gu_in}] != [{two_inter}x{d}]."
+            ));
+        }
+        let rows_d = num_rows
+            .checked_mul(d)
+            .ok_or_else(|| "mlp_swiglu_chain_backward_dev_gpu rows*d overflow.".to_string())?;
+        if num_rows == 0 || d_x_out.len() != rows_d {
+            return Err(format!(
+                "mlp_swiglu_chain_backward_dev_gpu d_x_out shape mismatch: got {}, expected {rows_d}.",
+                d_x_out.len()
+            ));
+        }
+        let need_gu_bytes = num_rows
+            .checked_mul(two_inter)
+            .and_then(|n| n.checked_mul(std::mem::size_of::<f32>()))
+            .ok_or_else(|| "mlp_swiglu_chain_backward_dev_gpu gate_up byte size overflow.".to_string())?;
+        if gate_up_dev.bytes < need_gu_bytes {
+            return Err(format!(
+                "mlp_swiglu_chain_backward_dev_gpu gate_up_dev too small: have {} bytes, need {need_gu_bytes} bytes.",
+                gate_up_dev.bytes
+            ));
+        }
+        let need_w_down_bytes = d
+            .checked_mul(inter)
+            .and_then(|n| n.checked_mul(std::mem::size_of::<u16>()))
+            .ok_or_else(|| "mlp_swiglu_chain_backward_dev_gpu w_down byte size overflow.".to_string())?;
+        if let Some(buf) = cached_w_down {
+            if buf.bytes < need_w_down_bytes {
+                return Err(format!(
+                    "mlp_swiglu_chain_backward_dev_gpu cached_w_down too small: have {} bytes, need {need_w_down_bytes} bytes.",
+                    buf.bytes
+                ));
+            }
+        }
+        let need_w_gu_bytes = two_inter
+            .checked_mul(d)
+            .and_then(|n| n.checked_mul(std::mem::size_of::<u16>()))
+            .ok_or_else(|| "mlp_swiglu_chain_backward_dev_gpu w_gate_up byte size overflow.".to_string())?;
+        if let Some(buf) = cached_w_gate_up {
+            if buf.bytes < need_w_gu_bytes {
+                return Err(format!(
+                    "mlp_swiglu_chain_backward_dev_gpu cached_w_gate_up too small: have {} bytes, need {need_w_gu_bytes} bytes.",
+                    buf.bytes
+                ));
+            }
+        }
         let d_y_bf16: Vec<u16> = d_x_out.iter().map(|&v| f32_to_bf16(v)).collect();
-        Self::ensure_scratch(&self.scratch_in, d_y_bf16.len() * 2)?;
-        Self::ensure_scratch(&self.scratch_out, num_rows * inter * 4)?;
-        Self::ensure_scratch(&self.scratch_ce_grad_bf16, num_rows * 2 * inter * 2)?;
+        let d_y_bytes = d_y_bf16
+            .len()
+            .checked_mul(std::mem::size_of::<u16>())
+            .ok_or_else(|| "mlp_swiglu_chain_backward_dev_gpu d_y byte size overflow.".to_string())?;
+        // Step 1 writes [num_rows, inter] f32 and step 3 reuses this buffer for [num_rows, d] f32.
+        let d_act_bytes = num_rows
+            .checked_mul(inter.max(d))
+            .and_then(|n| n.checked_mul(std::mem::size_of::<f32>()))
+            .ok_or_else(|| "mlp_swiglu_chain_backward_dev_gpu d_act byte size overflow.".to_string())?;
+        let d_gu_bf16_bytes = num_rows
+            .checked_mul(two_inter)
+            .and_then(|n| n.checked_mul(std::mem::size_of::<u16>()))
+            .ok_or_else(|| "mlp_swiglu_chain_backward_dev_gpu d_gu_bf16 byte size overflow.".to_string())?;
+        Self::ensure_scratch(&self.scratch_in, d_y_bytes)?;
+        Self::ensure_scratch(&self.scratch_out, d_act_bytes)?;
+        Self::ensure_scratch(&self.scratch_ce_grad_bf16, d_gu_bf16_bytes)?;
 
         let in_guard = self.scratch_in.borrow();
         let d_act_guard = self.scratch_out.borrow();
@@ -1168,7 +1244,11 @@ impl RocmBackend {
             match w {
                 GpuLinearWeight::Bf16(mat) => launch(mat.buf.ptr as *const c_void),
                 GpuLinearWeight::Q4(mat) => {
-                    Self::ensure_scratch(&self.scratch_dequant_bf16, out_f * in_f * 2)?;
+                    let w_bytes = out_f
+                        .checked_mul(in_f)
+                        .and_then(|n| n.checked_mul(std::mem::size_of::<u16>()))
+                        .ok_or_else(|| "mlp_swiglu_chain_backward_dev_gpu dequant size overflow.".to_string())?;
+                    Self::ensure_scratch(&self.scratch_dequant_bf16, w_bytes)?;
                     let w_guard = self.scratch_dequant_bf16.borrow();
                     let d_w = w_guard.as_ref().unwrap();
                     check_hip(
@@ -1212,16 +1292,16 @@ impl RocmBackend {
             },
             "tc_swiglu_backward_f32_to_bf16",
         )?;
-        // 3. d_h_mlp = d_gate_up_bf16 @ W_gate_up ([num_rows, d]) into d_act_buf (inter >= d)
+        // 3. d_h_mlp = d_gate_up_bf16 @ W_gate_up ([num_rows, d]) into d_act_buf (sized for max(inter, d))
         run_t_gemm(
             w_gate_up,
             cached_w_gate_up,
             d_gu_bf16_buf.ptr as *const c_void,
             d_act_buf.ptr,
-            2 * inter,
+            two_inter,
             d,
         )?;
-        let mut out = vec![0.0f32; num_rows * d];
+        let mut out = vec![0.0f32; rows_d];
         d_act_buf.copy_to_f32_slice(&mut out)?;
         Ok(out)
     }
@@ -1700,6 +1780,9 @@ impl GpuLayerKvCache {
 /// Max rows batched in a single `lm_head` projection (`8 * 128K * 4 = 4 MiB` bounded VRAM).
 const LM_HEAD_BATCH_CHUNK: usize = 8;
 
+/// Max rows batched in a single batched argmax decode step (`d_argmax_batch` capacity).
+const MAX_ARGMAX_BATCH: usize = 64;
+
 /// Reusable GPU-resident activation scratchpad shared across all 36 layers (zero per-token allocs).
 pub struct GpuWorkspace {
     generation: u64,
@@ -1723,7 +1806,7 @@ pub struct GpuWorkspace {
     /// Bounded batched logits `[LM_HEAD_BATCH_CHUNK, vocab]` for PLD & training `lm_head` batching.
     d_logits_batch: DeviceBuf,
     d_argmax: DeviceBuf,
-    /// Batched argmax indices `[LM_HEAD_BATCH_CHUNK]` for PLD verification.
+    /// Batched argmax indices `[MAX_ARGMAX_BATCH]` for PLD verification and batched decode.
     d_argmax_batch: DeviceBuf,
     /// 2-int GPU metadata `[start_pos, kv_len]` updated per decode step for static HIP Graphs.
     d_pos_len: DeviceBuf,
@@ -1761,7 +1844,7 @@ impl GpuWorkspace {
                     .ok_or_else(|| "GpuWorkspace batched logits size overflow.".to_string())?,
             )?,
             d_argmax: DeviceBuf::alloc_bytes(4)?,
-            d_argmax_batch: DeviceBuf::alloc_bytes(64 * 4)?,
+            d_argmax_batch: DeviceBuf::alloc_bytes(MAX_ARGMAX_BATCH * std::mem::size_of::<u32>())?,
             d_pos_len: DeviceBuf::alloc_bytes(8)?,
         })
     }
@@ -3142,7 +3225,12 @@ impl GpuResidentModel {
             match w {
                 GpuLinearWeight::Bf16(_) => Ok(None),
                 GpuLinearWeight::Q4(mat) => {
-                    let buf = DeviceBuf::alloc_bytes(mat.out_features * mat.in_features * 2)?;
+                    let bytes = mat
+                        .out_features
+                        .checked_mul(mat.in_features)
+                        .and_then(|n| n.checked_mul(std::mem::size_of::<u16>()))
+                        .ok_or_else(|| "cache_top_k_mlp_bf16_gpu byte size overflow.".to_string())?;
+                    let buf = DeviceBuf::alloc_bytes(bytes)?;
                     check_hip(
                         unsafe {
                             tc_dequant_q4_to_bf16(
@@ -3530,13 +3618,21 @@ impl GpuResidentModel {
                         .map(|(&xo, &m)| xo - m)
                         .collect();
                     // Keep `gate_up` strictly in VRAM via fast 320 GB/s D2D copy (zero PCIe bounce!).
-                    let gu_bytes = sel_rows * 2 * inter * std::mem::size_of::<f32>();
+                    let gu_bytes = sel_rows
+                        .checked_mul(2)
+                        .and_then(|n| n.checked_mul(inter))
+                        .and_then(|n| n.checked_mul(std::mem::size_of::<f32>()))
+                        .ok_or_else(|| "forward_top_k_ce_backward_gpu gate_up byte size overflow.".to_string())?;
+                    let gu_offset = row_start
+                        .checked_mul(2)
+                        .and_then(|n| n.checked_mul(inter))
+                        .ok_or_else(|| "forward_top_k_ce_backward_gpu gate_up offset overflow.".to_string())?;
                     let gu_dev = DeviceBuf::alloc_bytes(gu_bytes)?;
                     let src_ptr = unsafe {
                         ws.d_gate_up
                             .ptr
                             .cast::<f32>()
-                            .add(row_start * 2 * inter) as *const c_void
+                            .add(gu_offset) as *const c_void
                     };
                     check_hip(
                         unsafe {
@@ -3613,23 +3709,25 @@ impl GpuResidentModel {
         const _: () = assert!(LM_HEAD_BATCH_CHUNK <= 8);
         let max_chunk = sel_rows.min(LM_HEAD_BATCH_CHUNK);
         if compute_backward {
-            RocmBackend::ensure_scratch(
-                &gpu.scratch_ce_grad_bf16,
-                max_chunk * vocab * std::mem::size_of::<u16>(),
-            )?;
-            RocmBackend::ensure_scratch(
-                &gpu.scratch_ce_out,
-                sel_rows * d * std::mem::size_of::<f32>(),
-            )?;
+            let grad_bytes = max_chunk
+                .checked_mul(vocab)
+                .and_then(|n| n.checked_mul(std::mem::size_of::<u16>()))
+                .ok_or_else(|| "forward_top_k_ce_backward_gpu grad scratch size overflow.".to_string())?;
+            let out_bytes = sel_rows
+                .checked_mul(d)
+                .and_then(|n| n.checked_mul(std::mem::size_of::<f32>()))
+                .ok_or_else(|| "forward_top_k_ce_backward_gpu out scratch size overflow.".to_string())?;
+            RocmBackend::ensure_scratch(&gpu.scratch_ce_grad_bf16, grad_bytes)?;
+            RocmBackend::ensure_scratch(&gpu.scratch_ce_out, out_bytes)?;
         }
-        RocmBackend::ensure_scratch(
-            &gpu.scratch_ce_targets,
-            sel_rows * std::mem::size_of::<i32>(),
-        )?;
-        RocmBackend::ensure_scratch(
-            &gpu.scratch_ce_nll,
-            sel_rows * std::mem::size_of::<f32>(),
-        )?;
+        let targets_bytes = sel_rows
+            .checked_mul(std::mem::size_of::<i32>())
+            .ok_or_else(|| "forward_top_k_ce_backward_gpu targets scratch size overflow.".to_string())?;
+        let nll_bytes = sel_rows
+            .checked_mul(std::mem::size_of::<f32>())
+            .ok_or_else(|| "forward_top_k_ce_backward_gpu nll scratch size overflow.".to_string())?;
+        RocmBackend::ensure_scratch(&gpu.scratch_ce_targets, targets_bytes)?;
+        RocmBackend::ensure_scratch(&gpu.scratch_ce_nll, nll_bytes)?;
         let d_grad_guard = gpu.scratch_ce_grad_bf16.borrow();
         let d_out_guard = gpu.scratch_ce_out.borrow();
         let d_targets_guard = gpu.scratch_ce_targets.borrow();
@@ -3925,7 +4023,68 @@ impl GpuResidentModel {
             .collect()
     }
 
-    /// Steps `B` (`1..=8`) independent sequences forward by 1 decode token in ONE shared weight pass
+    /// Shared input/cache/slot validation for batched GPU decode entry points.
+    fn validate_batched_decode_inputs(
+        &self,
+        token_ids: &[u32],
+        positions: &[i32],
+        slot_ids: Option<&[i32]>,
+        batched_caches: &[GpuBatchedLayerKvCache],
+        d_slot_ids: Option<&DeviceBuf>,
+        max_batch: usize,
+    ) -> Result<(), String> {
+        let batch = token_ids.len();
+        if batch == 0 || batch > max_batch || positions.len() != batch {
+            return Err(format!(
+                "Invalid batched decode size: tokens={batch}, positions={}, max={max_batch}.",
+                positions.len()
+            ));
+        }
+        if let Some(sids) = slot_ids {
+            if sids.len() != batch || d_slot_ids.is_none() {
+                return Err("Batched decode slot_ids length/buffer mismatch.".to_string());
+            }
+        }
+        if batched_caches.len() != self.blocks.len() {
+            return Err("Batched KV cache layer count mismatch.".to_string());
+        }
+        for (layer_idx, (block, bcache)) in self.blocks.iter().zip(batched_caches.iter()).enumerate() {
+            let expected_kv_dim = block.num_kv_heads * block.head_dim;
+            if bcache.batch_size < batch {
+                return Err(format!(
+                    "Batched KV cache layer {layer_idx} batch_size {} < batch {batch}.",
+                    bcache.batch_size
+                ));
+            }
+            if bcache.kv_dim != expected_kv_dim {
+                return Err(format!(
+                    "Batched KV cache layer {layer_idx} kv_dim {} != expected {expected_kv_dim}.",
+                    bcache.kv_dim
+                ));
+            }
+            if let Some(sids) = slot_ids {
+                for (row, &sid) in sids.iter().enumerate() {
+                    if sid < 0 || (sid as usize) >= bcache.batch_size {
+                        return Err(format!(
+                            "Batched KV cache slot_id out of bounds at layer {layer_idx}, row {row}: slot_id={sid}, batch_size={}.",
+                            bcache.batch_size
+                        ));
+                    }
+                }
+            }
+            for (slot, &pos) in positions.iter().enumerate() {
+                if pos >= 0 && (pos as usize) >= bcache.max_seq {
+                    return Err(format!(
+                        "Batched KV cache overflow at layer {layer_idx}, slot {slot}: pos={pos} >= max_seq={}.",
+                        bcache.max_seq
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Steps `B` (`1..=MAX_ARGMAX_BATCH`) independent sequences forward by 1 decode token in ONE shared weight pass
     /// (hitting `tc_q4_gemm_multirow_bf16_in_f32_out` for Q4 models) and returns `B` greedy argmax IDs.
     pub fn forward_batched_decode_argmax_gpu(
         &mut self,
@@ -3962,44 +4121,15 @@ impl GpuResidentModel {
         d_slot_ids: Option<&DeviceBuf>,
         ws: &mut GpuWorkspace,
     ) -> Result<Vec<u32>, String> {
+        self.validate_batched_decode_inputs(
+            token_ids,
+            positions,
+            slot_ids,
+            batched_caches,
+            d_slot_ids,
+            MAX_ARGMAX_BATCH,
+        )?;
         let batch = token_ids.len();
-        if batch == 0 || batch > 64 || positions.len() != batch {
-            return Err(format!(
-                "Invalid batched decode size: tokens={batch}, positions={}, max=64.",
-                positions.len()
-            ));
-        }
-        if let Some(sids) = slot_ids {
-            if sids.len() != batch || d_slot_ids.is_none() {
-                return Err("Batched decode slot_ids length/buffer mismatch.".to_string());
-            }
-        }
-        if batched_caches.len() != self.blocks.len() {
-            return Err("Batched KV cache layer count mismatch.".to_string());
-        }
-        for (layer_idx, (block, bcache)) in self.blocks.iter().zip(batched_caches.iter()).enumerate() {
-            let expected_kv_dim = block.num_kv_heads * block.head_dim;
-            if bcache.batch_size < batch {
-                return Err(format!(
-                    "Batched KV cache layer {layer_idx} batch_size {} < batch {batch}.",
-                    bcache.batch_size
-                ));
-            }
-            if bcache.kv_dim != expected_kv_dim {
-                return Err(format!(
-                    "Batched KV cache layer {layer_idx} kv_dim {} != expected {expected_kv_dim}.",
-                    bcache.kv_dim
-                ));
-            }
-            for (slot, &pos) in positions.iter().enumerate() {
-                if pos >= 0 && (pos as usize) >= bcache.max_seq {
-                    return Err(format!(
-                        "Batched KV cache overflow at layer {layer_idx}, slot {slot}: pos={pos} >= max_seq={}.",
-                        bcache.max_seq
-                    ));
-                }
-            }
-        }
         let d = self.config.hidden_size;
         let q_dim = self.config.num_attention_heads * self.config.head_dim;
         let inter = self.config.intermediate_size;
@@ -4264,13 +4394,15 @@ impl GpuResidentModel {
         d_slot_ids: Option<&DeviceBuf>,
         ws: &mut GpuWorkspace,
     ) -> Result<Vec<f32>, String> {
+        self.validate_batched_decode_inputs(
+            token_ids,
+            positions,
+            slot_ids,
+            batched_caches,
+            d_slot_ids,
+            LM_HEAD_BATCH_CHUNK,
+        )?;
         let batch = token_ids.len();
-        if batch == 0 || batch > LM_HEAD_BATCH_CHUNK || positions.len() != batch {
-            return Err(format!(
-                "Invalid batched logits decode size: tokens={batch}, positions={}, max={LM_HEAD_BATCH_CHUNK}.",
-                positions.len()
-            ));
-        }
         let d = self.config.hidden_size;
         let q_dim = self.config.num_attention_heads * self.config.head_dim;
         let inter = self.config.intermediate_size;

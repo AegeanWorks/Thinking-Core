@@ -1155,20 +1155,30 @@ pub mod rocm_eval {
                             (task_id, verify_rust_code_sandboxed(&resp, harness))
                         }));
                     }
+                    let mut first_err: Option<String> = None;
                     for handle in handles {
-                        let (task_id, ver) = handle
-                            .join()
-                            .map_err(|_| "Rust verifier worker thread panicked.".to_string())?;
-                        bg_outcomes.push((task_id.clone(), ver.passed));
-                        if ver.passed {
-                            bg_code_passed += 1;
-                        } else {
-                            bg_failures.push(EvalFailure {
-                                task_id,
-                                category: "rust_code",
-                                diagnostics: ver.diagnostics,
-                            });
+                        match handle.join() {
+                            Ok((task_id, ver)) => {
+                                bg_outcomes.push((task_id.clone(), ver.passed));
+                                if ver.passed {
+                                    bg_code_passed += 1;
+                                } else {
+                                    bg_failures.push(EvalFailure {
+                                        task_id,
+                                        category: "rust_code",
+                                        diagnostics: ver.diagnostics,
+                                    });
+                                }
+                            }
+                            Err(_) if first_err.is_none() => {
+                                first_err =
+                                    Some("Rust verifier worker thread panicked.".to_string());
+                            }
+                            Err(_) => {}
                         }
+                    }
+                    if let Some(err) = first_err {
+                        return Err(err);
                     }
                 }
                 while !poly_pending.is_empty() {
@@ -1180,27 +1190,37 @@ pub mod rocm_eval {
                             (idx, task_id, lang, resp, ver)
                         }));
                     }
+                    let mut first_err: Option<String> = None;
                     for handle in handles {
-                        let (idx, task_id, lang, resp, ver) = handle
-                            .join()
-                            .map_err(|_| "Polyglot verifier worker thread panicked.".to_string())?;
-                        bg_outcomes.push((task_id.clone(), ver.passed));
-                        if ver.passed {
-                            bg_code_passed += 1;
-                        } else {
-                            if repair_enabled {
-                                let prev = strip_think_block(&resp)
-                                    .map(|b| b.trim().to_string())
-                                    .filter(|b| !b.is_empty())
-                                    .unwrap_or(resp);
-                                bg_poly_failed.push((idx, prev, ver.diagnostics.clone()));
+                        match handle.join() {
+                            Ok((idx, task_id, lang, resp, ver)) => {
+                                bg_outcomes.push((task_id.clone(), ver.passed));
+                                if ver.passed {
+                                    bg_code_passed += 1;
+                                } else {
+                                    if repair_enabled {
+                                        let prev = strip_think_block(&resp)
+                                            .map(|b| b.trim().to_string())
+                                            .filter(|b| !b.is_empty())
+                                            .unwrap_or(resp);
+                                        bg_poly_failed.push((idx, prev, ver.diagnostics.clone()));
+                                    }
+                                    bg_failures.push(EvalFailure {
+                                        task_id,
+                                        category: lang.as_str(),
+                                        diagnostics: ver.diagnostics,
+                                    });
+                                }
                             }
-                            bg_failures.push(EvalFailure {
-                                task_id,
-                                category: lang.as_str(),
-                                diagnostics: ver.diagnostics,
-                            });
+                            Err(_) if first_err.is_none() => {
+                                first_err =
+                                    Some("Polyglot verifier worker thread panicked.".to_string());
+                            }
+                            Err(_) => {}
                         }
+                    }
+                    if let Some(err) = first_err {
+                        return Err(err);
                     }
                 }
                 while !repo_pending.is_empty() {
@@ -1212,18 +1232,28 @@ pub mod rocm_eval {
                             (task.id.to_string(), ver)
                         }));
                     }
+                    let mut first_err: Option<String> = None;
                     for handle in handles {
-                        let (tid, ver) = handle
-                            .join()
-                            .map_err(|_| "Mini-repo verifier worker thread panicked.".to_string())?;
-                        bg_outcomes.push((tid.clone(), ver.passed));
-                        if !ver.passed {
-                            bg_failures.push(EvalFailure {
-                                task_id: tid,
-                                category: "mini_repo",
-                                diagnostics: ver.diagnostics,
-                            });
+                        match handle.join() {
+                            Ok((tid, ver)) => {
+                                bg_outcomes.push((tid.clone(), ver.passed));
+                                if !ver.passed {
+                                    bg_failures.push(EvalFailure {
+                                        task_id: tid,
+                                        category: "mini_repo",
+                                        diagnostics: ver.diagnostics,
+                                    });
+                                }
+                            }
+                            Err(_) if first_err.is_none() => {
+                                first_err =
+                                    Some("Mini-repo verifier worker thread panicked.".to_string());
+                            }
+                            Err(_) => {}
                         }
+                    }
+                    if let Some(err) = first_err {
+                        return Err(err);
                     }
                 }
                 Ok(BgVerifyOut {
@@ -1248,14 +1278,15 @@ pub mod rocm_eval {
             for t in &anvil_tasks {
                 short_prompts.push(format_smollm3_chat(None, &t.prompt, opts.think));
             }
-            let mut short_res = ctx
-                .generate_batch(&short_prompts, short_max_tok, &batched_caches, &d_batch_pos)?
-                .into_iter();
+            let short_res_raw =
+                ctx.generate_batch(&short_prompts, short_max_tok, &batched_caches, &d_batch_pos);
 
-            // Join background CPU code verifiers before merging outcomes in deterministic order.
-            let bg = verify_bg
+            // Always join background CPU code verifiers before propagating any GPU error.
+            let bg_join = verify_bg
                 .join()
-                .map_err(|_| "Background verifier coordinator panicked.".to_string())??;
+                .map_err(|_| "Background verifier coordinator panicked.".to_string());
+            let mut short_res = short_res_raw?.into_iter();
+            let bg = bg_join??;
             outcomes.extend(bg.outcomes);
             failures.extend(bg.failures);
             code_passed += bg.code_passed;
@@ -1302,10 +1333,20 @@ pub mod rocm_eval {
                             verify_polyglot_code_sandboxed(&resp, lang, harness).passed
                         }));
                     }
+                    let mut first_err: Option<String> = None;
                     for h in handles {
-                        if h.join().unwrap_or(false) {
-                            repair_passed += 1;
+                        match h.join() {
+                            Ok(true) => repair_passed += 1,
+                            Ok(false) => {}
+                            Err(_) if first_err.is_none() => {
+                                first_err =
+                                    Some("Repair@2 verifier worker thread panicked.".to_string());
+                            }
+                            Err(_) => {}
                         }
+                    }
+                    if let Some(err) = first_err {
+                        return Err(err);
                     }
                 }
             }

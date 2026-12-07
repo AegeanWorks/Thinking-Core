@@ -362,12 +362,39 @@ pub fn train_top_k_lora_pairs(
         .saturating_mul(model.config.intermediate_size)
         .saturating_mul(d)
         .saturating_mul(6);
+    let max_pair_sel_rows = pairs
+        .iter()
+        .map(|p| {
+            let w_sel = p.win.full.len().saturating_sub(p.win.prompt_len);
+            let l_sel = p
+                .lose
+                .as_ref()
+                .map_or(0, |l| l.full.len().saturating_sub(l.prompt_len));
+            w_sel.saturating_add(l_sel)
+        })
+        .max()
+        .unwrap_or(0);
+    let max_pair_acts_bytes = num_layers
+        .saturating_sub(1)
+        .saturating_mul(max_pair_sel_rows)
+        .saturating_mul(2)
+        .saturating_mul(model.config.intermediate_size)
+        .saturating_mul(std::mem::size_of::<f32>());
     let free_after_lm = crate::backend_rocm::rocm_device_info()
         .map_or(0, |info| info.free_vram_bytes);
     let cached_mlp = if num_layers > 1
-        && free_after_lm >= mlp_cache_bytes.saturating_add(512 * 1024 * 1024)
+        && free_after_lm
+            >= mlp_cache_bytes
+                .saturating_add(max_pair_acts_bytes)
+                .saturating_add(512 * 1024 * 1024)
     {
-        model.cache_top_k_mlp_bf16_gpu(start_layer).unwrap_or_default()
+        match model.cache_top_k_mlp_bf16_gpu(start_layer) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("[lora-train] warning: MLP BF16 VRAM cache skipped ({e}); falling back to on-the-fly Q4 dequant.");
+                Vec::new()
+            }
+        }
     } else {
         Vec::new()
     };
@@ -439,6 +466,7 @@ pub fn train_top_k_lora_pairs(
                     &mut grad_a_all,
                     &mut grad_b_all,
                 )?;
+                drop(w_acts);
                 backprop_acts_into_top_k(
                     model,
                     gpu,
@@ -513,6 +541,7 @@ pub fn train_top_k_lora_pairs(
     }
 
     drop(cached_lm_head);
+    drop(cached_mlp);
     gpu.release_scratch();
     let (final_nll, final_margin) =
         evaluate_pairs_metrics(model, gpu, &pairs, start_layer, &mut caches, &mut ws)?;

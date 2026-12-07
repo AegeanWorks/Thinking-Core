@@ -308,12 +308,26 @@ pub mod rocm_self_play {
             let mut generated: Vec<Vec<u32>> =
                 (0..b).map(|_| Vec::with_capacity(max_tokens)).collect();
             for (s, (_, prompt_ids, params)) in chunk.iter().enumerate() {
-                let logits = model.forward_last_logits_gpu(gpu, prompt_ids, 0, caches, ws)?;
+                let mut prefill_pos = 0usize;
+                let mut logits = Vec::new();
+                let total_len = prompt_ids.len();
+                while prefill_pos < total_len {
+                    let end = (prefill_pos + 512).min(total_len);
+                    let pchunk = &prompt_ids[prefill_pos..end];
+                    if end == total_len {
+                        logits =
+                            model.forward_last_logits_gpu(gpu, pchunk, prefill_pos, caches, ws)?;
+                    } else {
+                        let _ =
+                            model.forward_step_gpu_argmax(gpu, pchunk, prefill_pos, caches, ws)?;
+                    }
+                    prefill_pos = end;
+                }
                 for (bc, sc) in batched_caches.iter().zip(caches.iter()) {
-                    bc.copy_slot_from(s, sc, prompt_ids.len())?;
+                    bc.copy_slot_from(s, sc, total_len)?;
                 }
                 cur_toks[s] = sample_next_token(&logits, params, 0)?;
-                positions[s] = prompt_ids.len() as i32;
+                positions[s] = total_len as i32;
             }
             let d_slot_ids = DeviceBuf::alloc_bytes(b * std::mem::size_of::<i32>())?;
             let mut comp_toks = Vec::with_capacity(b);
@@ -518,10 +532,19 @@ pub mod rocm_self_play {
                     (idx, verify_rust_code_sandboxed(&r, h).passed)
                 }));
             }
+            let mut first_err: Option<String> = None;
             for h in handles {
-                if let Ok((idx, ok)) = h.join() {
-                    rust_pass0[idx] = ok;
+                match h.join() {
+                    Ok((idx, ok)) => rust_pass0[idx] = ok,
+                    Err(_) if first_err.is_none() => {
+                        first_err =
+                            Some("Self-play Rust verifier worker thread panicked.".to_string());
+                    }
+                    Err(_) => {}
                 }
+            }
+            if let Some(err) = first_err {
+                return Err(err);
             }
         }
         let mut rust_wins: Vec<Option<String>> = vec![None; train_rust.len()];
@@ -568,10 +591,20 @@ pub mod rocm_self_play {
                         (idx, verify_rust_code_sandboxed(&r, h).passed, r)
                     }));
                 }
+                let mut first_err: Option<String> = None;
                 for h in handles {
-                    if let Ok((idx, true, r)) = h.join() {
-                        rust_wins[idx] = Some(r);
+                    match h.join() {
+                        Ok((idx, true, r)) => rust_wins[idx] = Some(r),
+                        Ok((_, false, _)) => {}
+                        Err(_) if first_err.is_none() => {
+                            first_err =
+                                Some("Self-play Rust verifier worker thread panicked.".to_string());
+                        }
+                        Err(_) => {}
                     }
+                }
+                if let Some(err) = first_err {
+                    return Err(err);
                 }
             }
         }
@@ -618,10 +651,19 @@ pub mod rocm_self_play {
                     (idx, verify_polyglot_code_sandboxed(&r, lang, &h).passed)
                 }));
             }
+            let mut first_err: Option<String> = None;
             for h in handles {
-                if let Ok((idx, ok)) = h.join() {
-                    poly_pass0[idx] = ok;
+                match h.join() {
+                    Ok((idx, ok)) => poly_pass0[idx] = ok,
+                    Err(_) if first_err.is_none() => {
+                        first_err =
+                            Some("Self-play polyglot verifier worker thread panicked.".to_string());
+                    }
+                    Err(_) => {}
                 }
+            }
+            if let Some(err) = first_err {
+                return Err(err);
             }
         }
         let mut poly_wins: Vec<Option<String>> = vec![None; poly_tasks.len()];
@@ -669,10 +711,21 @@ pub mod rocm_self_play {
                         (idx, verify_polyglot_code_sandboxed(&r, lang, &h).passed, r)
                     }));
                 }
+                let mut first_err: Option<String> = None;
                 for h in handles {
-                    if let Ok((idx, true, r)) = h.join() {
-                        poly_wins[idx] = Some(r);
+                    match h.join() {
+                        Ok((idx, true, r)) => poly_wins[idx] = Some(r),
+                        Ok((_, false, _)) => {}
+                        Err(_) if first_err.is_none() => {
+                            first_err = Some(
+                                "Self-play polyglot verifier worker thread panicked.".to_string(),
+                            );
+                        }
+                        Err(_) => {}
                     }
+                }
+                if let Some(err) = first_err {
+                    return Err(err);
                 }
             }
         }

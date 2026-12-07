@@ -557,18 +557,31 @@ fn try_load_gpu_q4_from_cache(
         };
     let read_f32_vec =
         |r: &mut std::io::BufReader<File>, d: &mut Q4CacheDigest, count: usize| -> Result<Vec<f32>, String> {
-            let mut out = vec![0.0f32; count];
-            let byte_slice = unsafe {
-                std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), count * 4)
-            };
-            r.read_exact(byte_slice)
-                .map_err(|e| format!("Q4 cache truncated: {e}"))?;
-            d.update(byte_slice);
             #[cfg(target_endian = "big")]
-            for v in &mut out {
-                *v = f32::from_bits(u32::from_le(v.to_bits()));
+            {
+                let mut raw = vec![0u32; count];
+                let byte_slice = unsafe {
+                    std::slice::from_raw_parts_mut(raw.as_mut_ptr().cast::<u8>(), count * 4)
+                };
+                r.read_exact(byte_slice)
+                    .map_err(|e| format!("Q4 cache truncated: {e}"))?;
+                d.update(byte_slice);
+                return Ok(raw
+                    .into_iter()
+                    .map(|v| f32::from_bits(u32::from_le(v)))
+                    .collect());
             }
-            Ok(out)
+            #[cfg(not(target_endian = "big"))]
+            {
+                let mut out = vec![0.0f32; count];
+                let byte_slice = unsafe {
+                    std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), count * 4)
+                };
+                r.read_exact(byte_slice)
+                    .map_err(|e| format!("Q4 cache truncated: {e}"))?;
+                d.update(byte_slice);
+                Ok(out)
+            }
         };
     let read_gpu_q4 = |r: &mut std::io::BufReader<File>,
                        d: &mut Q4CacheDigest,

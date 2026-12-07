@@ -1,6 +1,7 @@
 // Fused RDNA 4 (gfx1200) HIP kernels for zero-round-trip GPU-resident Thinking Core inference
 // and static HIP Graph M=1 decode capture. Compiled strictly under `--features rocm`.
 
+#include <atomic>
 #include <hip/hip_runtime.h>
 #include <math.h>
 #include <stdint.h>
@@ -219,16 +220,26 @@ __global__ void k_gqa_sdpa_f32_to_bf16(
 // 3b. Zero-barrier Wave32 float4 FlashAttention SDPA for head_dim == 128 (SmolLM3-3B / Llama / Qwen).
 //     32 lanes x float4 = 128 dims in registers; 5-cycle __shfl_xor dot product; ZERO __syncthreads(), ZERO LDS!
 static inline bool tc_is_wave32() {
-    static int cached = 0;
-    if (cached == 0) {
-        int dev = 0;
-        int ws = 64;
-        if (hipGetDevice(&dev) == hipSuccess) {
-            (void)hipDeviceGetAttribute(&ws, hipDeviceAttributeWarpSize, dev);
-        }
-        cached = (ws == 32) ? 1 : -1;
+    static std::atomic<int> cached[64] = {};
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess) {
+        return false;
     }
-    return cached > 0;
+    if (dev >= 0 && dev < 64) {
+        int val = cached[dev].load(std::memory_order_relaxed);
+        if (val != 0) {
+            return val > 0;
+        }
+    }
+    int ws = 64;
+    if (hipDeviceGetAttribute(&ws, hipDeviceAttributeWarpSize, dev) != hipSuccess) {
+        return false;
+    }
+    int res = (ws == 32) ? 1 : -1;
+    if (dev >= 0 && dev < 64) {
+        cached[dev].store(res, std::memory_order_relaxed);
+    }
+    return res > 0;
 }
 
 __global__ void k_gqa_sdpa_hd128_wave32(
@@ -955,7 +966,7 @@ int tc_gqa_sdpa_f32_to_bf16(
     int head_dim,
     void* stream_ptr
 ) {
-    if (q_rows <= 0 || num_q_heads <= 0 || head_dim <= 0) return 0;
+    if (q_rows <= 0 || num_q_heads <= 0 || num_kv_heads <= 0 || head_dim <= 0) return 0;
     dim3 grid(q_rows, num_q_heads);
     hipStream_t s = static_cast<hipStream_t>(stream_ptr);
     if (head_dim == 128 && tc_is_wave32()) {
@@ -1255,6 +1266,7 @@ __global__ void k_split_qkv_rope_append_kv_batched(
 
         size_t src_base = static_cast<size_t>(b) * total_qkv + q_dim + static_cast<size_t>(h) * head_dim;
         int slot = (d_slot_ids != nullptr) ? d_slot_ids[b] : b;
+        if (slot < 0) return;
         size_t slot_base = (static_cast<size_t>(slot) * max_seq + static_cast<size_t>(pos)) * kv_dim;
         size_t dst_base = slot_base + static_cast<size_t>(h) * head_dim;
         float x0 = qkv[src_base + i];
@@ -1280,6 +1292,7 @@ __global__ void k_split_qkv_rope_append_kv_batched(
 
         size_t src_base = static_cast<size_t>(b) * total_qkv + q_dim + kv_dim + static_cast<size_t>(h) * head_dim;
         int slot = (d_slot_ids != nullptr) ? d_slot_ids[b] : b;
+        if (slot < 0) return;
         size_t slot_base = (static_cast<size_t>(slot) * max_seq + static_cast<size_t>(pos)) * kv_dim;
         size_t dst_base = slot_base + static_cast<size_t>(h) * head_dim;
         v_cache[dst_base + i] = qkv[src_base + i];
@@ -1325,6 +1338,12 @@ __global__ void k_gqa_sdpa_f32_to_bf16_batched(
         : 0.0f;
     float inv_sqrt_d = rsqrtf(static_cast<float>(head_dim));
     int slot = (d_slot_ids != nullptr) ? d_slot_ids[b] : b;
+    if (slot < 0) {
+        if (tid < head_dim) {
+            out_bf16[static_cast<size_t>(b) * q_dim + static_cast<size_t>(qh) * head_dim + tid] = 0;
+        }
+        return;
+    }
     size_t slot_origin = static_cast<size_t>(slot) * max_seq * kv_dim;
 
     int max_j = pos + 1;
@@ -1401,6 +1420,13 @@ __global__ void k_gqa_sdpa_hd128_wave32_batched(
     )[lane];
     constexpr float INV_SQRT_128 = 0.08838834764831845f;
     int slot = (d_slot_ids != nullptr) ? d_slot_ids[b] : b;
+    if (slot < 0) {
+        out_bf16[out_base + 0] = 0;
+        out_bf16[out_base + 1] = 0;
+        out_bf16[out_base + 2] = 0;
+        out_bf16[out_base + 3] = 0;
+        return;
+    }
     size_t slot_origin = static_cast<size_t>(slot) * max_seq * kv_dim;
 
     int max_j = pos + 1;
@@ -1605,14 +1631,15 @@ __global__ void k_swiglu_backward_f32_to_bf16(
     int rows,
     int inter
 ) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    int total = rows * inter;
+    size_t idx = static_cast<size_t>(blockIdx.x) * static_cast<size_t>(blockDim.x) + static_cast<size_t>(threadIdx.x);
+    size_t inter_sz = static_cast<size_t>(inter);
+    size_t total = static_cast<size_t>(rows) * inter_sz;
     if (idx >= total) return;
-    int r = idx / inter;
-    int j = idx % inter;
-    size_t gu_off = static_cast<size_t>(r) * static_cast<size_t>(2 * inter);
+    size_t r = idx / inter_sz;
+    size_t j = idx % inter_sz;
+    size_t gu_off = r * (inter_sz * 2);
     float g = gate_up[gu_off + j];
-    float u = gate_up[gu_off + inter + j];
+    float u = gate_up[gu_off + inter_sz + j];
     float silu, d_silu;
     if (isinf(g)) {
         silu = (g > 0.0f) ? INFINITY : 0.0f;
@@ -1622,9 +1649,9 @@ __global__ void k_swiglu_backward_f32_to_bf16(
         silu = g * sig;
         d_silu = sig * (1.0f + g * (1.0f - sig));
     }
-    float da = d_act[static_cast<size_t>(r) * static_cast<size_t>(inter) + j];
+    float da = d_act[r * inter_sz + j];
     d_gate_up_bf16[gu_off + j] = f32_to_bf16_rn(da * u * d_silu);
-    d_gate_up_bf16[gu_off + inter + j] = f32_to_bf16_rn(da * silu);
+    d_gate_up_bf16[gu_off + inter_sz + j] = f32_to_bf16_rn(da * silu);
 }
 
 extern "C" {
@@ -1660,15 +1687,17 @@ int tc_swiglu_backward_f32_to_bf16(
     int inter,
     void* stream_ptr
 ) {
-    int total = rows * inter;
-    if (total <= 0) return 0;
+    if (rows == 0) return 0;
+    if (rows < 0 || inter <= 0) return static_cast<int>(hipErrorInvalidValue);
+    size_t total = static_cast<size_t>(rows) * static_cast<size_t>(inter);
+    size_t threads = 256;
+    size_t blocks = (total + threads - 1) / threads;
+    if (blocks > 0x7fffffffu) return static_cast<int>(hipErrorInvalidValue);
     hipStream_t s = static_cast<hipStream_t>(stream_ptr);
-    int threads = 256;
-    int blocks = (total + threads - 1) / threads;
     hipLaunchKernelGGL(
         k_swiglu_backward_f32_to_bf16,
-        dim3(blocks),
-        dim3(threads),
+        dim3(static_cast<unsigned int>(blocks)),
+        dim3(static_cast<unsigned int>(threads)),
         0,
         s,
         d_act, gate_up, d_gate_up_bf16, rows, inter

@@ -1416,6 +1416,215 @@ fn rocm_batched_decode_matches_sequential_decode_bit_for_bit() {
     );
 }
 
+#[test]
+fn rocm_batched_decode_rejects_oob_slot_ids_and_invalid_caches() {
+    let gpu = lock_shared_gpu();
+    use thinking_core::backend_rocm::{DeviceBuf, GpuWorkspace};
+
+    let mut model = build_gpu_micro_model();
+    let batched_caches = model.new_gpu_batched_kv_caches(2, 16).unwrap();
+    let d_batch_pos = DeviceBuf::alloc_bytes(2 * std::mem::size_of::<i32>()).unwrap();
+    let d_slot_ids = DeviceBuf::alloc_bytes(2 * std::mem::size_of::<i32>()).unwrap();
+    let mut ws = GpuWorkspace::allocate(&model.config, 4).unwrap();
+
+    // Negative slot_id must fail in both argmax and logits paths.
+    assert!(model
+        .forward_batched_decode_argmax_slots_gpu(
+            &gpu,
+            &[1, 2],
+            &[0, 0],
+            Some(&[-1, 0]),
+            &batched_caches,
+            &d_batch_pos,
+            Some(&d_slot_ids),
+            &mut ws,
+        )
+        .is_err());
+    assert!(model
+        .forward_batched_decode_logits_slots_gpu(
+            &gpu,
+            &[1, 2],
+            &[0, 0],
+            Some(&[-1, 0]),
+            &batched_caches,
+            &d_batch_pos,
+            Some(&d_slot_ids),
+            &mut ws,
+        )
+        .is_err());
+
+    // Out-of-bounds slot_id (>= bcache.batch_size) must fail in both paths.
+    assert!(model
+        .forward_batched_decode_argmax_slots_gpu(
+            &gpu,
+            &[1, 2],
+            &[0, 0],
+            Some(&[0, 2]),
+            &batched_caches,
+            &d_batch_pos,
+            Some(&d_slot_ids),
+            &mut ws,
+        )
+        .is_err());
+    assert!(model
+        .forward_batched_decode_logits_slots_gpu(
+            &gpu,
+            &[1, 2],
+            &[0, 0],
+            Some(&[0, 2]),
+            &batched_caches,
+            &d_batch_pos,
+            Some(&d_slot_ids),
+            &mut ws,
+        )
+        .is_err());
+
+    // Some(slot_ids) with d_slot_ids=None, truncated caches, and pos >= max_seq must fail in logits path.
+    assert!(model
+        .forward_batched_decode_logits_slots_gpu(
+            &gpu,
+            &[1, 2],
+            &[0, 0],
+            Some(&[0, 1]),
+            &batched_caches,
+            &d_batch_pos,
+            None,
+            &mut ws,
+        )
+        .is_err());
+    assert!(model
+        .forward_batched_decode_logits_slots_gpu(
+            &gpu,
+            &[1, 2],
+            &[0, 0],
+            None,
+            &batched_caches[..1],
+            &d_batch_pos,
+            None,
+            &mut ws,
+        )
+        .is_err());
+    assert!(model
+        .forward_batched_decode_logits_slots_gpu(
+            &gpu,
+            &[1, 2],
+            &[16, 0],
+            None,
+            &batched_caches,
+            &d_batch_pos,
+            None,
+            &mut ws,
+        )
+        .is_err());
+}
+
+#[test]
+fn rocm_mlp_backward_dev_handles_bottleneck_inter_lt_d_and_rejects_undersized_bufs() {
+    let gpu = lock_shared_gpu();
+    use thinking_core::backend_rocm::{DeviceBuf, GpuTransformerBlock};
+    use thinking_core::model::gated_experts::GatedExpertBank;
+
+    // Bottleneck MLP where inter < d and num_rows * d * 4 > next_pow2(num_rows * inter * 4):
+    // d=64, inter=32, num_rows=32 -> inter buffer = 4096 B, d buffer = 8192 B.
+    let mut cfg = ModelConfig::micro_test();
+    cfg.hidden_size = 64;
+    cfg.intermediate_size = 32;
+    let d = cfg.hidden_size;
+    let q_dim = cfg.num_attention_heads * cfg.head_dim;
+    let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+    let inter = cfg.intermediate_size;
+    let make_bf16_raw = |rows: usize, cols: usize, seed: u64| {
+        let t = Tensor2D::seeded(rows, cols, seed, 0.05);
+        let mut raw = Vec::with_capacity(t.data.len() * 2);
+        for &v in &t.data {
+            raw.extend_from_slice(&f32_to_bf16(v).to_le_bytes());
+        }
+        raw
+    };
+    let rq = make_bf16_raw(q_dim, d, 21);
+    let rk = make_bf16_raw(kv_dim, d, 22);
+    let rv = make_bf16_raw(kv_dim, d, 23);
+    let w_qkv =
+        GpuBf16Matrix::from_concat_bf16_bytes(&[(&rq, q_dim), (&rk, kv_dim), (&rv, kv_dim)], d)
+            .unwrap();
+    let rg = make_bf16_raw(inter, d, 25);
+    let ru = make_bf16_raw(inter, d, 26);
+    let w_gate_up =
+        GpuBf16Matrix::from_concat_bf16_bytes(&[(&rg, inter), (&ru, inter)], d).unwrap();
+    let block = GpuTransformerBlock {
+        layer_idx: 0,
+        num_q_heads: cfg.num_attention_heads,
+        num_kv_heads: cfg.num_key_value_heads,
+        head_dim: cfg.head_dim,
+        rope_theta: cfg.rope_theta,
+        rms_norm_eps: cfg.rms_norm_eps,
+        use_rope: true,
+        norm1_gpu: DeviceBuf::from_f32_slice(&vec![1.0; d]).unwrap(),
+        norm2_gpu: DeviceBuf::from_f32_slice(&vec![1.0; d]).unwrap(),
+        w_qkv: w_qkv.into(),
+        w_o: GpuBf16Matrix::from_bf16_bytes(&make_bf16_raw(d, q_dim, 24), d, q_dim)
+            .unwrap()
+            .into(),
+        w_gate_up: w_gate_up.into(),
+        w_down: GpuBf16Matrix::from_bf16_bytes(&make_bf16_raw(d, inter, 27), d, inter)
+            .unwrap()
+            .into(),
+        q_experts: GatedExpertBank::new(d, q_dim, 4, 2, 1),
+        o_experts: GatedExpertBank::new(q_dim, d, 4, 2, 1),
+        mlp_experts: GatedExpertBank::new(d, d, 4, 2, 1),
+        gpu_experts: Default::default(),
+    };
+    let emb_raw = make_bf16_raw(cfg.vocab_size, d, 79);
+    let embed_tokens_bf16_host: Vec<u16> = emb_raw
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| u16::from_le_bytes(c))
+        .collect();
+    let lm_head_gpu = GpuBf16Matrix::from_bf16_bytes(&emb_raw, cfg.vocab_size, d)
+        .unwrap()
+        .into();
+    let model = thinking_core::backend_rocm::GpuResidentModel {
+        config: cfg,
+        blocks: vec![block],
+        final_norm_gpu: DeviceBuf::from_f32_slice(&vec![1.0; d]).unwrap(),
+        embed_tokens_bf16_host,
+        lm_head_gpu,
+    };
+
+    let num_rows = 32;
+    let d_x_out = vec![0.1f32; num_rows * d];
+    let x_mid = vec![0.2f32; num_rows * d];
+    let norm2_w = vec![1.0f32; d];
+    let gu_dev = DeviceBuf::from_f32_slice(&vec![0.05f32; num_rows * 2 * inter]).unwrap();
+
+    let grad = model
+        .mlp_backward_gpu_dev(
+            &gpu, 0, &d_x_out, &x_mid, &gu_dev, &norm2_w, None, None, &[], &[], 0, num_rows,
+        )
+        .expect("bottleneck inter < d MLP backward must succeed without VRAM overflow");
+    assert_eq!(grad.len(), num_rows * d);
+    assert!(grad.iter().all(|v| v.is_finite()));
+
+    // Undersized gate_up_dev, cached_w_down, and cached_w_gate_up must all be rejected cleanly.
+    let tiny = DeviceBuf::alloc_bytes(4).unwrap();
+    assert!(model
+        .mlp_backward_gpu_dev(
+            &gpu, 0, &d_x_out, &x_mid, &tiny, &norm2_w, None, None, &[], &[], 0, num_rows,
+        )
+        .is_err());
+    assert!(model
+        .mlp_backward_gpu_dev(
+            &gpu, 0, &d_x_out, &x_mid, &gu_dev, &norm2_w, Some(&tiny), None, &[], &[], 0, num_rows,
+        )
+        .is_err());
+    assert!(model
+        .mlp_backward_gpu_dev(
+            &gpu, 0, &d_x_out, &x_mid, &gu_dev, &norm2_w, None, Some(&tiny), &[], &[], 0, num_rows,
+        )
+        .is_err());
+}
+
 /// Manual live 3B verified-task wave (`--ignored`): proves the full GPU loop and persistence.
 #[test]
 #[ignore = "live 3B training wave; run manually in WSL2 with --ignored"]
