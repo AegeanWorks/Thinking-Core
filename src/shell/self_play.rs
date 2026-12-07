@@ -25,8 +25,8 @@ pub fn load_traces(path: &Path) -> Result<TraceBuffer, String> {
 #[cfg(feature = "rocm")]
 pub mod rocm_self_play {
     use crate::backend_rocm::{
-        GpuDecodeGraph, GpuGreedySpecBackend, GpuLayerKvCache, GpuResidentModel, GpuWorkspace,
-        RocmBackend,
+        DeviceBuf, GpuBatchedLayerKvCache, GpuDecodeGraph, GpuGreedySpecBackend, GpuLayerKvCache,
+        GpuResidentModel, GpuWorkspace, RocmBackend,
     };
     use crate::engine::sampler::{sample_next_token, SamplingParams};
     use crate::engine::spec_decode::run_greedy_speculative_streaming;
@@ -147,6 +147,109 @@ pub mod rocm_self_play {
         Ok(tok.decode(&generated, true))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn generate_greedy_batch(
+        model: &mut GpuResidentModel,
+        gpu: &RocmBackend,
+        tok: &BpeTokenizer,
+        caches: &mut [GpuLayerKvCache],
+        batched_caches: &[GpuBatchedLayerKvCache],
+        d_batch_pos: &DeviceBuf,
+        ws: &mut GpuWorkspace,
+        graph: &mut Option<GpuDecodeGraph>,
+        prompts: &[String],
+        max_tokens: usize,
+        eos: u32,
+    ) -> Result<Vec<String>, String> {
+        let mut results = vec![String::new(); prompts.len()];
+        if prompts.is_empty() || max_tokens == 0 {
+            return Ok(results);
+        }
+        let b_cap = batched_caches.first().map_or(0, |c| c.batch_size);
+        let b_max_seq = batched_caches.first().map_or(0, |c| c.max_seq);
+        let greedy_params = SamplingParams {
+            temperature: 0.0,
+            top_p: 1.0,
+            seed: 0,
+        };
+        let mut short: Vec<(usize, Vec<u32>)> = Vec::new();
+        for (idx, p) in prompts.iter().enumerate() {
+            let ids = tok.encode(p);
+            if b_cap >= 2 && !ids.is_empty() && ids.len() + max_tokens + 2 <= b_max_seq {
+                short.push((idx, ids));
+            } else {
+                results[idx] = sample_reply(
+                    model, gpu, tok, caches, ws, graph, p, max_tokens, &greedy_params, eos,
+                )?;
+            }
+        }
+        for chunk in short.chunks(b_cap.max(1)) {
+            if chunk.len() == 1 {
+                let (idx, _) = &chunk[0];
+                results[*idx] = sample_reply(
+                    model, gpu, tok, caches, ws, graph, &prompts[*idx], max_tokens, &greedy_params, eos,
+                )?;
+                continue;
+            }
+            let b = chunk.len();
+            let mut cur_toks = vec![0u32; b];
+            let mut positions = vec![0i32; b];
+            let mut active = vec![true; b];
+            let mut generated: Vec<Vec<u32>> =
+                (0..b).map(|_| Vec::with_capacity(max_tokens)).collect();
+            for (s, (_, prompt_ids)) in chunk.iter().enumerate() {
+                let mut prefill_pos = 0usize;
+                let mut first_id = 0u32;
+                for pchunk in prompt_ids.chunks(512) {
+                    first_id =
+                        model.forward_step_gpu_argmax(gpu, pchunk, prefill_pos, caches, ws)?;
+                    prefill_pos += pchunk.len();
+                }
+                for (bc, sc) in batched_caches.iter().zip(caches.iter()) {
+                    bc.copy_slot_from(s, sc, prompt_ids.len())?;
+                }
+                cur_toks[s] = first_id;
+                positions[s] = prompt_ids.len() as i32;
+            }
+            for step in 0..max_tokens {
+                let mut any_active = false;
+                for s in 0..b {
+                    if !active[s] {
+                        continue;
+                    }
+                    if cur_toks[s] == eos {
+                        active[s] = false;
+                        positions[s] = -1;
+                    } else {
+                        generated[s].push(cur_toks[s]);
+                        any_active = true;
+                    }
+                }
+                if !any_active || step + 1 >= max_tokens {
+                    break;
+                }
+                let next_toks = model.forward_batched_decode_argmax_gpu(
+                    gpu,
+                    &cur_toks,
+                    &positions,
+                    batched_caches,
+                    d_batch_pos,
+                    ws,
+                )?;
+                for s in 0..b {
+                    if active[s] {
+                        cur_toks[s] = next_toks[s];
+                        positions[s] += 1;
+                    }
+                }
+            }
+            for (s, (orig_idx, _)) in chunk.iter().enumerate() {
+                results[*orig_idx] = tok.decode(&generated[s], true);
+            }
+        }
+        Ok(results)
+    }
+
     /// Collects verified winning traces (and optional losing attempts for CPO/SimPO) strictly from
     /// `EvalSplit::Train` (never touches `Validation` or `LockedTest`).
     pub fn collect_train_traces(
@@ -156,8 +259,46 @@ pub mod rocm_self_play {
         opts: &SelfPlayOptions,
     ) -> Result<TraceBuffer, String> {
         let max_seq = (opts.max_tokens + 512).max(1024);
+        gpu.release_scratch();
         let mut caches = model.new_gpu_kv_caches(max_seq)?;
         let mut ws = GpuWorkspace::allocate(&model.config, 512)?;
+        let max_batch = [
+            opts.math_tasks.saturating_add(opts.reasoning_tasks),
+            opts.rust_tasks,
+            opts.polyglot_tasks,
+            opts.exact_code_tasks,
+        ]
+        .into_iter()
+        .max()
+        .unwrap_or(0)
+        .min(32);
+        let batched_max_seq = (opts.max_tokens + 512).min(1536);
+        let per_slot_bytes = model
+            .config
+            .num_hidden_layers
+            .checked_mul(2)
+            .and_then(|v| v.checked_mul(batched_max_seq))
+            .and_then(|v| v.checked_mul(model.config.num_key_value_heads))
+            .and_then(|v| v.checked_mul(model.config.head_dim))
+            .and_then(|v| v.checked_mul(std::mem::size_of::<f32>()))
+            .unwrap_or(usize::MAX);
+        let free_vram = crate::backend_rocm::rocm_device_info()
+            .map_or(0, |info| info.free_vram_bytes);
+        let fit_batch = free_vram
+            .saturating_sub(384 * 1024 * 1024)
+            .checked_div(per_slot_bytes)
+            .unwrap_or(0)
+            .min(max_batch);
+        let batched_caches = if fit_batch >= 2 && opts.max_tokens + 2 < batched_max_seq {
+            model
+                .new_gpu_batched_kv_caches(fit_batch, batched_max_seq)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let d_batch_pos = DeviceBuf::alloc_bytes(
+            batched_caches.first().map_or(1, |c| c.batch_size) * std::mem::size_of::<i32>(),
+        )?;
         let mut graph: Option<GpuDecodeGraph> = None;
         let eos = tok
             .token_to_id("<|im_end|>")
@@ -165,7 +306,7 @@ pub mod rocm_self_play {
         let k = opts.samples_per_task.max(1);
         let mut buffer = TraceBuffer::new();
 
-        // 1. Train-split procedural math + 5-family reasoning tasks (strictly inside Train band).
+        // 1. Train-split procedural math + 5-family reasoning tasks (batched B<=32 greedy Attempt 0).
         let mut train_puzzles = math_puzzles_for_train_offset(opts.train_math_offset, opts.math_tasks);
         if opts.reasoning_tasks > 0 {
             train_puzzles.extend(reasoning_puzzles_for_split(
@@ -174,33 +315,40 @@ pub mod rocm_self_play {
                 opts.reasoning_tasks,
             ));
         }
-        for (ti, puzzle) in train_puzzles.into_iter().enumerate() {
-            let formatted = format_smollm3_chat(None, &puzzle.task.prompt, opts.think);
+        let puzzle_prompts: Vec<String> = train_puzzles
+            .iter()
+            .map(|p| format_smollm3_chat(None, &p.task.prompt, opts.think))
+            .collect();
+        let puzzle_greedy = generate_greedy_batch(
+            model, gpu, tok, &mut caches, &batched_caches, &d_batch_pos, &mut ws, &mut graph,
+            &puzzle_prompts, opts.max_tokens, eos,
+        )?;
+        for (ti, ((puzzle, formatted), reply0)) in train_puzzles
+            .into_iter()
+            .zip(puzzle_prompts)
+            .zip(puzzle_greedy)
+            .enumerate()
+        {
             let mut win: Option<String> = None;
             let mut lose: Option<String> = None;
-            for attempt in 0..k {
-                let s = opts.seed ^ ((ti as u64) << 16) ^ (attempt as u64 * 1009);
-                let params = if attempt == 0 {
-                    SamplingParams {
-                        temperature: 0.0,
-                        top_p: 1.0,
-                        seed: s,
-                    }
-                } else {
-                    SamplingParams {
+            if verify_math_response(&reply0, puzzle.exact_answer).passed {
+                win = Some(reply0);
+            } else {
+                lose = Some(reply0);
+                for attempt in 1..k {
+                    let s = opts.seed ^ ((ti as u64) << 16) ^ (attempt as u64 * 1009);
+                    let params = SamplingParams {
                         temperature: opts.temperature,
                         top_p: opts.top_p,
                         seed: s,
+                    };
+                    let reply = sample_reply(
+                        model, gpu, tok, &mut caches, &mut ws, &mut graph, &formatted, opts.max_tokens, &params, eos,
+                    )?;
+                    if verify_math_response(&reply, puzzle.exact_answer).passed {
+                        win = Some(reply);
+                        break;
                     }
-                };
-                let reply = sample_reply(
-                    model, gpu, tok, &mut caches, &mut ws, &mut graph, &formatted, opts.max_tokens, &params, eos,
-                )?;
-                if verify_math_response(&reply, puzzle.exact_answer).passed {
-                    win = Some(reply);
-                    break;
-                } else if lose.is_none() {
-                    lose = Some(reply);
                 }
             }
             if let Some(winning_reply) = win {
@@ -213,39 +361,64 @@ pub mod rocm_self_play {
             }
         }
 
-        // 2. Train-split Rust coding tasks (rotated by offset across cycles).
+        // 2. Train-split Rust coding tasks (batched greedy Attempt 0 + parallel rustc verify).
         let mut train_rust = rust_tasks_for_split(EvalSplit::Train);
         if !train_rust.is_empty() {
             let rot = opts.train_math_offset % train_rust.len();
             train_rust.rotate_left(rot);
         }
-        for (ti, task) in train_rust.into_iter().take(opts.rust_tasks).enumerate() {
-            let formatted = format_smollm3_chat(None, task.prompt, opts.think);
+        let train_rust: Vec<_> = train_rust.into_iter().take(opts.rust_tasks).collect();
+        let rust_prompts: Vec<String> = train_rust
+            .iter()
+            .map(|t| format_smollm3_chat(None, t.prompt, opts.think))
+            .collect();
+        let rust_greedy = generate_greedy_batch(
+            model, gpu, tok, &mut caches, &batched_caches, &d_batch_pos, &mut ws, &mut graph,
+            &rust_prompts, opts.max_tokens, eos,
+        )?;
+        let mut rust_pass0 = vec![false; train_rust.len()];
+        for chunk_start in (0..train_rust.len()).step_by(2) {
+            let chunk_end = (chunk_start + 2).min(train_rust.len());
+            let mut handles = Vec::with_capacity(chunk_end - chunk_start);
+            for idx in chunk_start..chunk_end {
+                let r = rust_greedy[idx].clone();
+                let h = train_rust[idx].test_harness;
+                handles.push(std::thread::spawn(move || {
+                    (idx, verify_rust_code_sandboxed(&r, h).passed)
+                }));
+            }
+            for h in handles {
+                if let Ok((idx, ok)) = h.join() {
+                    rust_pass0[idx] = ok;
+                }
+            }
+        }
+        for (ti, ((task, formatted), reply0)) in train_rust
+            .into_iter()
+            .zip(rust_prompts)
+            .zip(rust_greedy)
+            .enumerate()
+        {
             let mut win: Option<String> = None;
             let mut lose: Option<String> = None;
-            for attempt in 0..k {
-                let s = opts.seed ^ 0xA5A5_0000 ^ ((ti as u64) << 16) ^ (attempt as u64 * 1009);
-                let params = if attempt == 0 {
-                    SamplingParams {
-                        temperature: 0.0,
-                        top_p: 1.0,
-                        seed: s,
-                    }
-                } else {
-                    SamplingParams {
+            if rust_pass0[ti] {
+                win = Some(reply0);
+            } else {
+                lose = Some(reply0);
+                for attempt in 1..k {
+                    let s = opts.seed ^ 0xA5A5_0000 ^ ((ti as u64) << 16) ^ (attempt as u64 * 1009);
+                    let params = SamplingParams {
                         temperature: opts.temperature,
                         top_p: opts.top_p,
                         seed: s,
+                    };
+                    let reply = sample_reply(
+                        model, gpu, tok, &mut caches, &mut ws, &mut graph, &formatted, opts.max_tokens, &params, eos,
+                    )?;
+                    if verify_rust_code_sandboxed(&reply, task.test_harness).passed {
+                        win = Some(reply);
+                        break;
                     }
-                };
-                let reply = sample_reply(
-                    model, gpu, tok, &mut caches, &mut ws, &mut graph, &formatted, opts.max_tokens, &params, eos,
-                )?;
-                if verify_rust_code_sandboxed(&reply, task.test_harness).passed {
-                    win = Some(reply);
-                    break;
-                } else if lose.is_none() {
-                    lose = Some(reply);
                 }
             }
             if win.is_none() {
@@ -264,37 +437,60 @@ pub mod rocm_self_play {
             }
         }
 
-        // 2b. Train-split procedural polyglot tasks (Python, C++20, HTML — fresh seeds every cycle!).
-        for (ti, task) in procedural_polyglot_train_tasks(opts.train_math_offset, opts.polyglot_tasks)
+        // 2b. Train-split procedural polyglot tasks (batched greedy Attempt 0 + parallel <=4 verify).
+        let poly_tasks = procedural_polyglot_train_tasks(opts.train_math_offset, opts.polyglot_tasks);
+        let poly_prompts: Vec<String> = poly_tasks
+            .iter()
+            .map(|t| format_smollm3_chat(None, &t.prompt, opts.think))
+            .collect();
+        let poly_greedy = generate_greedy_batch(
+            model, gpu, tok, &mut caches, &batched_caches, &d_batch_pos, &mut ws, &mut graph,
+            &poly_prompts, opts.max_tokens, eos,
+        )?;
+        let mut poly_pass0 = vec![false; poly_tasks.len()];
+        for chunk_start in (0..poly_tasks.len()).step_by(4) {
+            let chunk_end = (chunk_start + 4).min(poly_tasks.len());
+            let mut handles = Vec::with_capacity(chunk_end - chunk_start);
+            for idx in chunk_start..chunk_end {
+                let r = poly_greedy[idx].clone();
+                let lang = poly_tasks[idx].lang;
+                let h = poly_tasks[idx].test_harness.clone();
+                handles.push(std::thread::spawn(move || {
+                    (idx, verify_polyglot_code_sandboxed(&r, lang, &h).passed)
+                }));
+            }
+            for h in handles {
+                if let Ok((idx, ok)) = h.join() {
+                    poly_pass0[idx] = ok;
+                }
+            }
+        }
+        for (ti, ((task, formatted), reply0)) in poly_tasks
             .into_iter()
+            .zip(poly_prompts)
+            .zip(poly_greedy)
             .enumerate()
         {
-            let formatted = format_smollm3_chat(None, &task.prompt, opts.think);
             let mut win: Option<String> = None;
             let mut lose: Option<String> = None;
-            for attempt in 0..k {
-                let s = opts.seed ^ 0x3C3C_0000 ^ ((ti as u64) << 16) ^ (attempt as u64 * 1009);
-                let params = if attempt == 0 {
-                    SamplingParams {
-                        temperature: 0.0,
-                        top_p: 1.0,
-                        seed: s,
-                    }
-                } else {
-                    SamplingParams {
+            if poly_pass0[ti] {
+                win = Some(reply0);
+            } else {
+                lose = Some(reply0);
+                for attempt in 1..k {
+                    let s = opts.seed ^ 0x3C3C_0000 ^ ((ti as u64) << 16) ^ (attempt as u64 * 1009);
+                    let params = SamplingParams {
                         temperature: opts.temperature,
                         top_p: opts.top_p,
                         seed: s,
+                    };
+                    let reply = sample_reply(
+                        model, gpu, tok, &mut caches, &mut ws, &mut graph, &formatted, opts.max_tokens, &params, eos,
+                    )?;
+                    if verify_polyglot_code_sandboxed(&reply, task.lang, &task.test_harness).passed {
+                        win = Some(reply);
+                        break;
                     }
-                };
-                let reply = sample_reply(
-                    model, gpu, tok, &mut caches, &mut ws, &mut graph, &formatted, opts.max_tokens, &params, eos,
-                )?;
-                if verify_polyglot_code_sandboxed(&reply, task.lang, &task.test_harness).passed {
-                    win = Some(reply);
-                    break;
-                } else if lose.is_none() {
-                    lose = Some(reply);
                 }
             }
             if win.is_none() {
@@ -315,35 +511,27 @@ pub mod rocm_self_play {
             }
         }
 
-        // 3. Train-split exact-value code-reading tasks (1-pass on-policy hard-negative CPO pairs).
-        for (ti, task) in
-            exact_code_tasks_for_train_offset(opts.train_math_offset, opts.exact_code_tasks)
-                .into_iter()
-                .enumerate()
+        // 3. Train-split exact-value code-reading tasks (1-pass batched B<=32 greedy CPO pairs).
+        let exact_tasks =
+            exact_code_tasks_for_train_offset(opts.train_math_offset, opts.exact_code_tasks);
+        let exact_prompts: Vec<String> = exact_tasks
+            .iter()
+            .map(|t| format_smollm3_chat(None, &t.prompt, opts.think))
+            .collect();
+        let exact_max_tok = if opts.think {
+            opts.max_tokens
+        } else {
+            opts.max_tokens.min(64)
+        };
+        let exact_replies = generate_greedy_batch(
+            model, gpu, tok, &mut caches, &batched_caches, &d_batch_pos, &mut ws, &mut graph,
+            &exact_prompts, exact_max_tok, eos,
+        )?;
+        for ((task, formatted), reply) in exact_tasks
+            .into_iter()
+            .zip(exact_prompts)
+            .zip(exact_replies)
         {
-            let formatted = format_smollm3_chat(None, &task.prompt, opts.think);
-            let params = SamplingParams {
-                temperature: 0.0,
-                top_p: 1.0,
-                seed: opts.seed ^ 0x5A5A_0000 ^ (ti as u64),
-            };
-            let exact_max_tok = if opts.think {
-                opts.max_tokens
-            } else {
-                opts.max_tokens.min(64)
-            };
-            let reply = sample_reply(
-                model,
-                gpu,
-                tok,
-                &mut caches,
-                &mut ws,
-                &mut graph,
-                &formatted,
-                exact_max_tok,
-                &params,
-                eos,
-            )?;
             let passed = strip_think_block(&reply)
                 .is_some_and(|b| b.trim().eq_ignore_ascii_case(task.expected.trim()));
             if passed {

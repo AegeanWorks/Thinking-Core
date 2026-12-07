@@ -928,7 +928,7 @@ pub mod rocm_eval {
         .into_iter()
         .max()
         .unwrap_or(0)
-        .min(8);
+        .min(32);
         let batched_max_seq = (opts.max_tokens + 768).min(1536);
         let per_slot_bytes = model
             .config
@@ -1217,17 +1217,31 @@ pub mod rocm_eval {
                     &d_batch_pos,
                 )?;
                 repair_total += poly_failed_attempts.len();
+                let mut rep_pending: Vec<(usize, String)> = Vec::with_capacity(poly_failed_attempts.len());
                 for ((idx, _, _), (resp, n, s)) in poly_failed_attempts.into_iter().zip(rep_res) {
                     total_toks += n;
                     total_secs += s;
-                    let task = &polyglot_tasks[idx];
-                    if verify_polyglot_code_sandboxed(&resp, task.lang, task.test_harness).passed {
-                        repair_passed += 1;
+                    rep_pending.push((idx, resp));
+                }
+                while !rep_pending.is_empty() {
+                    let take = rep_pending.len().min(4);
+                    let mut handles = Vec::with_capacity(take);
+                    for (idx, resp) in rep_pending.drain(..take) {
+                        let lang = polyglot_tasks[idx].lang;
+                        let harness = polyglot_tasks[idx].test_harness;
+                        handles.push(std::thread::spawn(move || {
+                            verify_polyglot_code_sandboxed(&resp, lang, harness).passed
+                        }));
+                    }
+                    for h in handles {
+                        if h.join().unwrap_or(false) {
+                            repair_passed += 1;
+                        }
                     }
                 }
             }
 
-            // 4a1c. Localized multi-file mini-repo fault-localization & patch tasks (B=8 decode).
+            // 4a1c. Localized multi-file mini-repo fault-localization & patch tasks (B=32 decode + <=4 parallel verify).
             if !repo_tasks.is_empty() {
                 let repo_prompts: Vec<String> = repo_tasks
                     .iter()
@@ -1239,20 +1253,36 @@ pub mod rocm_eval {
                     &batched_caches,
                     &d_batch_pos,
                 )?;
+                let mut repo_pending = Vec::with_capacity(repo_tasks.len());
                 for (task, (resp, n, s)) in repo_tasks.iter().zip(repo_res) {
                     total_toks += n;
                     total_secs += s;
                     if strip_think_block(&resp).is_none() {
                         truncated_thoughts += 1;
                     }
-                    let ver = verify_mini_repo_sandboxed(&resp, task);
-                    outcomes.push((task.id.to_string(), ver.passed));
-                    if !ver.passed {
-                        failures.push(EvalFailure {
-                            task_id: task.id.to_string(),
-                            category: "mini_repo",
-                            diagnostics: ver.diagnostics,
-                        });
+                    repo_pending.push((task.clone(), resp));
+                }
+                while !repo_pending.is_empty() {
+                    let take = repo_pending.len().min(4);
+                    let mut handles = Vec::with_capacity(take);
+                    for (task, resp) in repo_pending.drain(..take) {
+                        handles.push(std::thread::spawn(move || {
+                            let ver = verify_mini_repo_sandboxed(&resp, &task);
+                            (task.id.to_string(), ver)
+                        }));
+                    }
+                    for h in handles {
+                        let (tid, ver) = h
+                            .join()
+                            .map_err(|_| "Mini-repo verifier worker thread panicked.".to_string())?;
+                        outcomes.push((tid.clone(), ver.passed));
+                        if !ver.passed {
+                            failures.push(EvalFailure {
+                                task_id: tid,
+                                category: "mini_repo",
+                                diagnostics: ver.diagnostics,
+                            });
+                        }
                     }
                 }
             }

@@ -747,6 +747,10 @@ pub struct RocmBackend {
     scratch_in: RefCell<Option<DeviceBuf>>,
     scratch_out: RefCell<Option<DeviceBuf>>,
     scratch_dequant_bf16: RefCell<Option<DeviceBuf>>,
+    scratch_ce_grad_bf16: RefCell<Option<DeviceBuf>>,
+    scratch_ce_targets: RefCell<Option<DeviceBuf>>,
+    scratch_ce_nll: RefCell<Option<DeviceBuf>>,
+    scratch_ce_out: RefCell<Option<DeviceBuf>>,
 }
 
 impl RocmBackend {
@@ -763,6 +767,10 @@ impl RocmBackend {
             scratch_in: RefCell::new(None),
             scratch_out: RefCell::new(None),
             scratch_dequant_bf16: RefCell::new(None),
+            scratch_ce_grad_bf16: RefCell::new(None),
+            scratch_ce_targets: RefCell::new(None),
+            scratch_ce_nll: RefCell::new(None),
+            scratch_ce_out: RefCell::new(None),
         })
     }
 
@@ -776,6 +784,10 @@ impl RocmBackend {
         *self.scratch_in.borrow_mut() = None;
         *self.scratch_out.borrow_mut() = None;
         *self.scratch_dequant_bf16.borrow_mut() = None;
+        *self.scratch_ce_grad_bf16.borrow_mut() = None;
+        *self.scratch_ce_targets.borrow_mut() = None;
+        *self.scratch_ce_nll.borrow_mut() = None;
+        *self.scratch_ce_out.borrow_mut() = None;
     }
 
     fn ensure_scratch(slot: &RefCell<Option<DeviceBuf>>, min_bytes: usize) -> Result<(), String> {
@@ -860,9 +872,9 @@ impl RocmBackend {
         m: usize,
         stream: HipStream,
     ) -> Result<(), String> {
-        // Speculative verification (1 + gamma rows) shares one Q4 weight pass: each
-        // block keeps up to 8 rows so a 5-row PLD batch reads the weights once.
-        if (2..=8).contains(&m) {
+        // Batched decode & speculative verification (2..=32 rows) share fused Q4 weight passes:
+        // 2..=8 uses 2-col x 8-row multirow, 9..=32 uses 1-col x 16-row wide16 (zero BF16 VRAM bounce!).
+        if (2..=32).contains(&m) {
             return check_hip(
                 unsafe {
                     tc_q4_gemm_multirow_bf16_in_f32_out(
@@ -3375,27 +3387,45 @@ impl GpuResidentModel {
         // Invariant: `linear_q4_dev` with `m <= 8` uses multi-row Q4 GEMM without touching `scratch_dequant_bf16`.
         const _: () = assert!(LM_HEAD_BATCH_CHUNK <= 8);
         let max_chunk = sel_rows.min(LM_HEAD_BATCH_CHUNK);
-        let d_grad_bf16 = if compute_backward {
-            Some(DeviceBuf::alloc_bytes(max_chunk * vocab * std::mem::size_of::<u16>())?)
-        } else {
-            None
-        };
-        let d_targets = DeviceBuf::alloc_bytes(max_chunk * std::mem::size_of::<i32>())?;
-        let d_nll = DeviceBuf::alloc_bytes(max_chunk * std::mem::size_of::<f32>())?;
-        let d_out_chunk = if compute_backward {
-            Some(DeviceBuf::alloc_bytes(max_chunk * d * std::mem::size_of::<f32>())?)
-        } else {
-            None
-        };
+        if compute_backward {
+            RocmBackend::ensure_scratch(
+                &gpu.scratch_ce_grad_bf16,
+                max_chunk * vocab * std::mem::size_of::<u16>(),
+            )?;
+            RocmBackend::ensure_scratch(
+                &gpu.scratch_ce_out,
+                sel_rows * d * std::mem::size_of::<f32>(),
+            )?;
+        }
+        RocmBackend::ensure_scratch(
+            &gpu.scratch_ce_targets,
+            sel_rows * std::mem::size_of::<i32>(),
+        )?;
+        RocmBackend::ensure_scratch(
+            &gpu.scratch_ce_nll,
+            sel_rows * std::mem::size_of::<f32>(),
+        )?;
+        let d_grad_guard = gpu.scratch_ce_grad_bf16.borrow();
+        let d_out_guard = gpu.scratch_ce_out.borrow();
+        let d_targets_guard = gpu.scratch_ce_targets.borrow();
+        let d_nll_guard = gpu.scratch_ce_nll.borrow();
+        let d_targets = d_targets_guard.as_ref().unwrap();
+        let d_nll = d_nll_guard.as_ref().unwrap();
+
+        let mut all_targets = Vec::with_capacity(sel_rows);
+        for &t in targets {
+            if (t as usize) >= vocab {
+                return Err(format!("Target token {t} out of bounds for vocab={vocab}."));
+            }
+            all_targets.push(t as i32);
+        }
+        d_targets.upload_i32_slice(&all_targets)?;
 
         let mut d_norm_h = if compute_backward {
             vec![0.0f32; sel_rows * d]
         } else {
             Vec::new()
         };
-        let mut nll_sum = 0.0f64;
-        let mut host_targets = vec![0i32; max_chunk];
-        let mut host_nll = vec![0.0f32; max_chunk];
         let alpha: f32 = 1.0;
         let beta: f32 = 0.0;
 
@@ -3425,23 +3455,20 @@ impl GpuResidentModel {
                 chunk,
                 ptr::null_mut(),
             )?;
-            for (k, &t) in targets[offset..offset + chunk].iter().enumerate() {
-                if (t as usize) >= vocab {
-                    return Err(format!("Target token {t} out of bounds for vocab={vocab}."));
-                }
-                host_targets[k] = t as i32;
-            }
-            d_targets.upload_i32_slice(&host_targets[..chunk])?;
-            let grad_ptr = d_grad_bf16
-                .as_ref()
-                .map_or(ptr::null_mut(), |b| b.ptr.cast::<u16>());
+            let grad_ptr = if compute_backward {
+                d_grad_guard.as_ref().unwrap().ptr.cast::<u16>()
+            } else {
+                ptr::null_mut()
+            };
+            let targets_off_ptr = unsafe { d_targets.ptr.cast::<i32>().add(offset) };
+            let nll_off_ptr = unsafe { d_nll.ptr.cast::<f32>().add(offset) };
             check_hip(
                 unsafe {
                     tc_cross_entropy_grad_f32_to_bf16(
                         ws.d_logits_batch.ptr.cast::<f32>(),
-                        d_targets.ptr.cast::<i32>(),
+                        targets_off_ptr,
                         grad_ptr,
-                        d_nll.ptr.cast::<f32>(),
+                        nll_off_ptr,
                         chunk as c_int,
                         vocab as c_int,
                         ptr::null_mut(),
@@ -3449,7 +3476,10 @@ impl GpuResidentModel {
                 },
                 "tc_cross_entropy_grad_f32_to_bf16",
             )?;
-            if let (Some(ref d_out_buf), Some(ref d_grad_buf)) = (&d_out_chunk, &d_grad_bf16) {
+            if compute_backward {
+                let d_out_buf = d_out_guard.as_ref().unwrap();
+                let d_grad_buf = d_grad_guard.as_ref().unwrap();
+                let d_out_off_ptr = unsafe { d_out_buf.ptr.cast::<f32>().add(offset * d) as *mut c_void };
                 let w_guard = gpu.scratch_dequant_bf16.borrow();
                 let d_w_ptr = if let Some(buf) = cached_lm_head_bf16 {
                     buf.ptr as *const c_void
@@ -3476,10 +3506,10 @@ impl GpuResidentModel {
                             ROCBLAS_DATATYPE_BF16_R,
                             vocab as c_int,
                             (&beta as *const f32).cast::<c_void>(),
-                            d_out_buf.ptr as *const c_void,
+                            d_out_off_ptr as *const c_void,
                             ROCBLAS_DATATYPE_F32_R,
                             d as c_int,
-                            d_out_buf.ptr,
+                            d_out_off_ptr,
                             ROCBLAS_DATATYPE_F32_R,
                             d as c_int,
                             ROCBLAS_DATATYPE_F32_R,
@@ -3490,23 +3520,16 @@ impl GpuResidentModel {
                     },
                     "rocblas_gemm_ex(fused_ce_lm_head_backward)",
                 )?;
-                check_hip(
-                    unsafe { hipDeviceSynchronize() },
-                    "hipDeviceSynchronize(fused_ce_backward)",
-                )?;
-                d_out_buf.copy_to_f32_slice(&mut d_norm_h[offset * d..(offset + chunk) * d])?;
-            } else {
-                check_hip(
-                    unsafe { hipDeviceSynchronize() },
-                    "hipDeviceSynchronize(fused_ce_nll)",
-                )?;
-            }
-            d_nll.copy_to_f32_slice(&mut host_nll[..chunk])?;
-            for &v in &host_nll[..chunk] {
-                nll_sum += v as f64;
             }
             offset += chunk;
         }
+        // Single D2H copy per trace (eliminates all per-chunk hipDeviceSynchronize() stalls!).
+        if compute_backward {
+            d_out_guard.as_ref().unwrap().copy_to_f32_slice(&mut d_norm_h)?;
+        }
+        let mut host_nll = vec![0.0f32; sel_rows];
+        d_nll.copy_to_f32_slice(&mut host_nll)?;
+        let nll_sum: f64 = host_nll.iter().map(|&v| v as f64).sum();
 
         Ok(TopKBackwardActivations {
             layer_indices,
@@ -3650,9 +3673,9 @@ impl GpuResidentModel {
         ws: &mut GpuWorkspace,
     ) -> Result<Vec<u32>, String> {
         let batch = token_ids.len();
-        if batch == 0 || batch > LM_HEAD_BATCH_CHUNK || positions.len() != batch {
+        if batch == 0 || batch > 64 || positions.len() != batch {
             return Err(format!(
-                "Invalid batched decode size: tokens={batch}, positions={}, max={LM_HEAD_BATCH_CHUNK}.",
+                "Invalid batched decode size: tokens={batch}, positions={}, max=64.",
                 positions.len()
             ));
         }
@@ -3871,7 +3894,7 @@ impl GpuResidentModel {
             )?;
         }
 
-        // 6. Final RMSNorm -> LM head -> batched row argmax
+        // 6. Final RMSNorm -> chunked LM head (chunks of LM_HEAD_BATCH_CHUNK) -> batched row argmax
         check_hip(
             unsafe {
                 tc_rms_norm_f32_to_bf16(
@@ -3886,27 +3909,34 @@ impl GpuResidentModel {
             },
             "tc_rms_norm_f32_to_bf16(batched_final)",
         )?;
-        gpu.linear_dev(
-            ws.d_h_bf16.ptr as *const c_void,
-            &self.lm_head_gpu,
-            ws.d_logits_batch.ptr,
-            batch,
-            stream,
-        )?;
-        check_hip(
-            unsafe {
-                tc_argmax_f32_rows(
-                    ws.d_logits_batch.ptr.cast::<f32>(),
-                    batch as c_int,
-                    vocab as c_int,
-                    ws.d_argmax_batch.ptr.cast::<u32>(),
-                    stream,
-                )
-            },
-            "tc_argmax_f32_rows(batched)",
-        )?;
         let mut out = vec![0u32; batch];
-        ws.d_argmax_batch.copy_to_u32_slice(&mut out)?;
+        let mut off = 0usize;
+        while off < batch {
+            let chunk = (batch - off).min(LM_HEAD_BATCH_CHUNK);
+            let h_ptr = unsafe { ws.d_h_bf16.ptr.cast::<u16>().add(off * d) as *const c_void };
+            gpu.linear_dev(
+                h_ptr,
+                &self.lm_head_gpu,
+                ws.d_logits_batch.ptr,
+                chunk,
+                stream,
+            )?;
+            check_hip(
+                unsafe {
+                    tc_argmax_f32_rows(
+                        ws.d_logits_batch.ptr.cast::<f32>(),
+                        chunk as c_int,
+                        vocab as c_int,
+                        ws.d_argmax_batch.ptr.cast::<u32>(),
+                        stream,
+                    )
+                },
+                "tc_argmax_f32_rows(batched)",
+            )?;
+            ws.d_argmax_batch
+                .copy_to_u32_slice(&mut out[off..off + chunk])?;
+            off += chunk;
+        }
         for &id in &out {
             if id == u32::MAX {
                 return Err("NaN logit detected on GPU batched decode argmax.".to_string());

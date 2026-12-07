@@ -216,6 +216,90 @@ __global__ void k_gqa_sdpa_f32_to_bf16(
     }
 }
 
+// 3b. Zero-barrier Wave32 float4 FlashAttention SDPA for head_dim == 128 (SmolLM3-3B / Llama / Qwen).
+//     32 lanes x float4 = 128 dims in registers; 5-cycle __shfl_xor dot product; ZERO __syncthreads(), ZERO LDS!
+static inline bool tc_is_wave32() {
+    static int cached = 0;
+    if (cached == 0) {
+        int dev = 0;
+        int ws = 64;
+        if (hipGetDevice(&dev) == hipSuccess) {
+            (void)hipDeviceGetAttribute(&ws, hipDeviceAttributeWarpSize, dev);
+        }
+        cached = (ws == 32) ? 1 : -1;
+    }
+    return cached > 0;
+}
+
+__global__ void k_gqa_sdpa_hd128_wave32(
+    const float* __restrict__ q,
+    const float* __restrict__ k_cache,
+    const float* __restrict__ v_cache,
+    uint16_t* __restrict__ out_bf16,
+    int host_kv_len,
+    int host_start_pos,
+    const int32_t* __restrict__ d_pos_len,
+    int num_q_heads,
+    int num_kv_heads
+) {
+    int start_pos = (d_pos_len != nullptr) ? d_pos_len[0] : host_start_pos;
+    int kv_len = (d_pos_len != nullptr) ? d_pos_len[1] : host_kv_len;
+
+    int row = blockIdx.x;
+    int qh = blockIdx.y;
+    int lane = threadIdx.x; // 0..31
+
+    int group_size = num_q_heads / (num_kv_heads > 0 ? num_kv_heads : 1);
+    if (group_size < 1) group_size = 1;
+    int kvh = qh / group_size;
+
+    int q_dim = num_q_heads * 128;
+    int kv_dim = num_kv_heads * 128;
+
+    float4 qv = reinterpret_cast<const float4*>(
+        q + static_cast<size_t>(row) * q_dim + static_cast<size_t>(qh) * 128
+    )[lane];
+    constexpr float INV_SQRT_128 = 0.08838834764831845f;
+
+    int max_j = start_pos + row + 1;
+    if (max_j > kv_len) max_j = kv_len;
+
+    float running_max = -INFINITY;
+    float running_sum = 0.0f;
+    float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+
+    for (int j = 0; j < max_j; ++j) {
+        size_t kv_base = static_cast<size_t>(j) * kv_dim + static_cast<size_t>(kvh) * 128;
+        float4 kv = reinterpret_cast<const float4*>(k_cache + kv_base)[lane];
+        float dot = qv.x * kv.x + qv.y * kv.y + qv.z * kv.z + qv.w * kv.w;
+        dot += __shfl_xor(dot, 16, 32);
+        dot += __shfl_xor(dot, 8, 32);
+        dot += __shfl_xor(dot, 4, 32);
+        dot += __shfl_xor(dot, 2, 32);
+        dot += __shfl_xor(dot, 1, 32);
+        float score = dot * INV_SQRT_128;
+
+        float new_max = fmaxf(running_max, score);
+        float alpha = (running_max == -INFINITY) ? 0.0f : expf(running_max - new_max);
+        float p = expf(score - new_max);
+        running_sum = running_sum * alpha + p;
+
+        float4 vv = reinterpret_cast<const float4*>(v_cache + kv_base)[lane];
+        acc.x = acc.x * alpha + p * vv.x;
+        acc.y = acc.y * alpha + p * vv.y;
+        acc.z = acc.z * alpha + p * vv.z;
+        acc.w = acc.w * alpha + p * vv.w;
+        running_max = new_max;
+    }
+
+    float inv_sum = (running_sum > 0.0f) ? (1.0f / running_sum) : 0.0f;
+    size_t out_base = static_cast<size_t>(row) * q_dim + static_cast<size_t>(qh) * 128 + lane * 4;
+    out_bf16[out_base + 0] = f32_to_bf16_rn(acc.x * inv_sum);
+    out_bf16[out_base + 1] = f32_to_bf16_rn(acc.y * inv_sum);
+    out_bf16[out_base + 2] = f32_to_bf16_rn(acc.z * inv_sum);
+    out_bf16[out_base + 3] = f32_to_bf16_rn(acc.w * inv_sum);
+}
+
 // 4. In-place residual add: x[i] += delta[i].
 __global__ void k_add_residual_f32(float* __restrict__ x, const float* __restrict__ delta, int n) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
@@ -647,6 +731,125 @@ __global__ void k_q4_gemm_multirow_bf16_in_f32_out(
 #endif
 }
 
+// 9b. Wide-batch (9..=32 rows) Q4_0 GEMM: 1 output col per warp x 16 rows per tile.
+//     Unpacks the 8 Q4 nibbles ONCE per weight word and reuses them across all 16 rows
+//     (zero BF16 VRAM dequant bounce; 7.2x less VRAM traffic per token than dequant + rocBLAS!).
+#define TC_Q4_WIDE_ROWS 16
+
+__global__ void k_q4_gemm_wide16_bf16_in_f32_out(
+    const uint16_t* __restrict__ a_bf16,
+    const uint32_t* __restrict__ qdata_u32,
+    const uint16_t* __restrict__ scales_bf16,
+    float* __restrict__ c_f32,
+    int rows,
+    int out_features,
+    int in_features
+) {
+    int tid = threadIdx.x;
+    int warp_id = tid >> 5;
+    int lane = tid & 31;
+    int out_col = blockIdx.x * 4 + warp_id;
+    int row0 = blockIdx.y * TC_Q4_WIDE_ROWS;
+    bool valid = out_col < out_features;
+
+    bool row_valid[TC_Q4_WIDE_ROWS];
+    float acc[TC_Q4_WIDE_ROWS];
+    #pragma unroll
+    for (int r = 0; r < TC_Q4_WIDE_ROWS; ++r) {
+        row_valid[r] = valid && ((row0 + r) < rows);
+        acc[r] = 0.0f;
+    }
+
+    if (valid) {
+        int groups_per_row = in_features >> 5;
+        int sub_group = lane >> 2;
+        int word_in_group = lane & 3;
+        size_t row_group_base = static_cast<size_t>(out_col) * static_cast<size_t>(groups_per_row);
+
+        for (int g_base = 0; g_base < groups_per_row; g_base += 8) {
+            int g = g_base + sub_group;
+            if (g < groups_per_row) {
+                size_t g_idx = row_group_base + static_cast<size_t>(g);
+                uint32_t packed = qdata_u32[g_idx * 4 + word_in_group];
+                float scale = bf16_to_f32_fast(scales_bf16[g_idx]);
+
+                // Unpack and pre-scale the 8 Q4 weights ONCE for all 16 rows!
+                float w[8];
+                #pragma unroll
+                for (int b = 0; b < 4; ++b) {
+                    uint32_t bv = (packed >> (b * 8)) & 0xFFu;
+                    w[b * 2 + 0] = static_cast<float>(static_cast<int>(bv & 0x0Fu) - 8) * scale;
+                    w[b * 2 + 1] = static_cast<float>(static_cast<int>((bv >> 4) & 0x0Fu) - 8) * scale;
+                }
+
+                size_t col_off = static_cast<size_t>(g) * 32 + static_cast<size_t>(word_in_group) * 8;
+                #pragma unroll
+                for (int r = 0; r < TC_Q4_WIDE_ROWS; ++r) {
+                    if (!row_valid[r]) continue;
+                    const uint16_t* a_row =
+                        a_bf16 + static_cast<size_t>(row0 + r) * static_cast<size_t>(in_features);
+                    uint4 av = *reinterpret_cast<const uint4*>(a_row + col_off);
+                    uint32_t ap0 = av.x, ap1 = av.y, ap2 = av.z, ap3 = av.w;
+                    float sum = acc[r];
+                    sum = fmaf(w[0], __uint_as_float((ap0 & 0xFFFFu) << 16), sum);
+                    sum = fmaf(w[1], __uint_as_float(ap0 & 0xFFFF0000u), sum);
+                    sum = fmaf(w[2], __uint_as_float((ap1 & 0xFFFFu) << 16), sum);
+                    sum = fmaf(w[3], __uint_as_float(ap1 & 0xFFFF0000u), sum);
+                    sum = fmaf(w[4], __uint_as_float((ap2 & 0xFFFFu) << 16), sum);
+                    sum = fmaf(w[5], __uint_as_float(ap2 & 0xFFFF0000u), sum);
+                    sum = fmaf(w[6], __uint_as_float((ap3 & 0xFFFFu) << 16), sum);
+                    sum = fmaf(w[7], __uint_as_float(ap3 & 0xFFFF0000u), sum);
+                    acc[r] = sum;
+                }
+            }
+        }
+    }
+
+#if defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 32)
+    #pragma unroll
+    for (int r = 0; r < TC_Q4_WIDE_ROWS; ++r) {
+        if (!row_valid[r]) continue;
+        acc[r] += __shfl_down(acc[r], 16, 32);
+        acc[r] += __shfl_down(acc[r], 8, 32);
+        acc[r] += __shfl_down(acc[r], 4, 32);
+        acc[r] += __shfl_down(acc[r], 2, 32);
+        acc[r] += __shfl_down(acc[r], 1, 32);
+    }
+    if (lane == 0 && valid) {
+        #pragma unroll
+        for (int r = 0; r < TC_Q4_WIDE_ROWS; ++r) {
+            if (!row_valid[r]) continue;
+            size_t row_off = static_cast<size_t>(row0 + r) * static_cast<size_t>(out_features);
+            c_f32[row_off + static_cast<size_t>(out_col)] = acc[r];
+        }
+    }
+#else
+    __shared__ float smem[TC_Q4_WIDE_ROWS][128];
+    #pragma unroll
+    for (int r = 0; r < TC_Q4_WIDE_ROWS; ++r) {
+        smem[r][tid] = acc[r];
+    }
+    __syncthreads();
+    for (int stride = 16; stride > 0; stride >>= 1) {
+        if (lane < stride) {
+            #pragma unroll
+            for (int r = 0; r < TC_Q4_WIDE_ROWS; ++r) {
+                smem[r][tid] += smem[r][tid + stride];
+            }
+        }
+        __syncthreads();
+    }
+    if (lane == 0 && valid) {
+        #pragma unroll
+        for (int r = 0; r < TC_Q4_WIDE_ROWS; ++r) {
+            if (!row_valid[r]) continue;
+            size_t row_off = static_cast<size_t>(row0 + r) * static_cast<size_t>(out_features);
+            c_f32[row_off + static_cast<size_t>(out_col)] = smem[r][tid];
+        }
+    }
+#endif
+}
+
 // 11. BF16 -> F32 cast for device-resident expert GEMMs (single-slot fast path).
 __global__ void k_cast_bf16_to_f32(const uint16_t* __restrict__ in, float* __restrict__ out, int n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -753,9 +956,22 @@ int tc_gqa_sdpa_f32_to_bf16(
     void* stream_ptr
 ) {
     if (q_rows <= 0 || num_q_heads <= 0 || head_dim <= 0) return 0;
-    int threads = next_pow2_clamped(head_dim);
     dim3 grid(q_rows, num_q_heads);
     hipStream_t s = static_cast<hipStream_t>(stream_ptr);
+    if (head_dim == 128 && tc_is_wave32()) {
+        hipLaunchKernelGGL(
+            k_gqa_sdpa_hd128_wave32,
+            grid,
+            dim3(32),
+            0,
+            s,
+            q, k_cache, v_cache, out_bf16,
+            host_kv_len, host_start_pos, d_pos_len,
+            num_q_heads, num_kv_heads
+        );
+        return static_cast<int>(hipGetLastError());
+    }
+    int threads = next_pow2_clamped(head_dim);
     hipLaunchKernelGGL(
         k_gqa_sdpa_f32_to_bf16,
         grid,
@@ -863,9 +1079,28 @@ int tc_q4_gemm_multirow_bf16_in_f32_out(
     if (rows <= 0 || out_features <= 0 || in_features <= 0 || (in_features & 31) != 0) {
         return static_cast<int>(hipErrorInvalidValue);
     }
+    hipStream_t s = static_cast<hipStream_t>(stream_ptr);
+    if (rows > TC_Q4_MAX_ROWS) {
+        int blocks_x = (out_features + 3) / 4;
+        int blocks_y = (rows + TC_Q4_WIDE_ROWS - 1) / TC_Q4_WIDE_ROWS;
+        hipLaunchKernelGGL(
+            k_q4_gemm_wide16_bf16_in_f32_out,
+            dim3(blocks_x, blocks_y),
+            dim3(128),
+            0,
+            s,
+            a_bf16,
+            reinterpret_cast<const uint32_t*>(qdata),
+            scales_bf16,
+            c_f32,
+            rows,
+            out_features,
+            in_features
+        );
+        return static_cast<int>(hipGetLastError());
+    }
     int blocks_x = (out_features + 7) / 8;
     int blocks_y = (rows + TC_Q4_MAX_ROWS - 1) / TC_Q4_MAX_ROWS;
-    hipStream_t s = static_cast<hipStream_t>(stream_ptr);
     hipLaunchKernelGGL(
         k_q4_gemm_multirow_bf16_in_f32_out,
         dim3(blocks_x, blocks_y),
@@ -1123,6 +1358,80 @@ __global__ void k_gqa_sdpa_f32_to_bf16_batched(
     }
 }
 
+// 11b. Zero-barrier Wave32 float4 Batched GQA SDPA for head_dim == 128.
+__global__ void k_gqa_sdpa_hd128_wave32_batched(
+    const float* __restrict__ q,
+    const float* __restrict__ k_cache,
+    const float* __restrict__ v_cache,
+    uint16_t* __restrict__ out_bf16,
+    int max_seq,
+    const int32_t* __restrict__ d_batch_pos,
+    int num_q_heads,
+    int num_kv_heads
+) {
+    int b = blockIdx.x;
+    int qh = blockIdx.y;
+    int lane = threadIdx.x; // 0..31
+
+    int group_size = num_q_heads / (num_kv_heads > 0 ? num_kv_heads : 1);
+    if (group_size < 1) group_size = 1;
+    int kvh = qh / group_size;
+
+    int q_dim = num_q_heads * 128;
+    int kv_dim = num_kv_heads * 128;
+
+    int pos = d_batch_pos[b];
+    size_t out_base = static_cast<size_t>(b) * q_dim + static_cast<size_t>(qh) * 128 + lane * 4;
+    if (pos < 0 || pos >= max_seq) {
+        out_bf16[out_base + 0] = 0;
+        out_bf16[out_base + 1] = 0;
+        out_bf16[out_base + 2] = 0;
+        out_bf16[out_base + 3] = 0;
+        return;
+    }
+
+    float4 qv = reinterpret_cast<const float4*>(
+        q + static_cast<size_t>(b) * q_dim + static_cast<size_t>(qh) * 128
+    )[lane];
+    constexpr float INV_SQRT_128 = 0.08838834764831845f;
+    size_t slot_origin = static_cast<size_t>(b) * max_seq * kv_dim;
+
+    int max_j = pos + 1;
+    float running_max = -INFINITY;
+    float running_sum = 0.0f;
+    float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+
+    for (int j = 0; j < max_j; ++j) {
+        size_t kv_base = slot_origin + static_cast<size_t>(j) * kv_dim + static_cast<size_t>(kvh) * 128;
+        float4 kv = reinterpret_cast<const float4*>(k_cache + kv_base)[lane];
+        float dot = qv.x * kv.x + qv.y * kv.y + qv.z * kv.z + qv.w * kv.w;
+        dot += __shfl_xor(dot, 16, 32);
+        dot += __shfl_xor(dot, 8, 32);
+        dot += __shfl_xor(dot, 4, 32);
+        dot += __shfl_xor(dot, 2, 32);
+        dot += __shfl_xor(dot, 1, 32);
+        float score = dot * INV_SQRT_128;
+
+        float new_max = fmaxf(running_max, score);
+        float alpha = (running_max == -INFINITY) ? 0.0f : expf(running_max - new_max);
+        float p = expf(score - new_max);
+        running_sum = running_sum * alpha + p;
+
+        float4 vv = reinterpret_cast<const float4*>(v_cache + kv_base)[lane];
+        acc.x = acc.x * alpha + p * vv.x;
+        acc.y = acc.y * alpha + p * vv.y;
+        acc.z = acc.z * alpha + p * vv.z;
+        acc.w = acc.w * alpha + p * vv.w;
+        running_max = new_max;
+    }
+
+    float inv_sum = (running_sum > 0.0f) ? (1.0f / running_sum) : 0.0f;
+    out_bf16[out_base + 0] = f32_to_bf16_rn(acc.x * inv_sum);
+    out_bf16[out_base + 1] = f32_to_bf16_rn(acc.y * inv_sum);
+    out_bf16[out_base + 2] = f32_to_bf16_rn(acc.z * inv_sum);
+    out_bf16[out_base + 3] = f32_to_bf16_rn(acc.w * inv_sum);
+}
+
 extern "C" {
 
 int tc_split_qkv_rope_append_kv_batched(
@@ -1179,6 +1488,18 @@ int tc_gqa_sdpa_f32_to_bf16_batched(
         return static_cast<int>(hipErrorInvalidValue);
     }
     hipStream_t s = static_cast<hipStream_t>(stream_ptr);
+    if (head_dim == 128 && tc_is_wave32()) {
+        hipLaunchKernelGGL(
+            k_gqa_sdpa_hd128_wave32_batched,
+            dim3(batch, num_q_heads),
+            dim3(32),
+            0,
+            s,
+            q, k_cache, v_cache, out_bf16,
+            max_seq, d_batch_pos, num_q_heads, num_kv_heads
+        );
+        return static_cast<int>(hipGetLastError());
+    }
     int threads = 1;
     while (threads < head_dim && threads < 256) threads <<= 1;
     hipLaunchKernelGGL(
