@@ -1148,7 +1148,7 @@ pub mod rocm_eval {
                 let mut bg_poly_failed = Vec::new();
 
                 while !rust_pending.is_empty() {
-                    let take = rust_pending.len().min(2);
+                    let take = rust_pending.len().min(4);
                     let mut handles = Vec::with_capacity(take);
                     for (task_id, harness, resp) in rust_pending.drain(..take) {
                         handles.push(std::thread::spawn(move || {

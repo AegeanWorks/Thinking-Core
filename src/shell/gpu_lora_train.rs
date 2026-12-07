@@ -645,7 +645,7 @@ impl Default for SelfImproveCycleOptions {
             alpha: 0.05,
             num_comparisons: 1,
             kl_budget: 0.05,
-            max_replay_traces: 64,
+            max_replay_traces: 128,
         }
     }
 }
@@ -986,6 +986,7 @@ pub fn run_continuous_self_improve(
             || opts.self_play.rust_tasks > 0
             || opts.self_play.polyglot_tasks > 0
             || opts.self_play.exact_code_tasks > 0
+            || opts.self_play.context_tasks > 0
         {
             let mut sp_opts = opts.self_play.clone();
             let mut stride = opts
@@ -995,6 +996,7 @@ pub fn run_continuous_self_improve(
                 .max(opts.self_play.rust_tasks)
                 .max(opts.self_play.polyglot_tasks)
                 .max(opts.self_play.exact_code_tasks)
+                .max(opts.self_play.context_tasks)
                 .max(1);
             // Avoid mod-9 resonance when polyglot_tasks < 9 so Python/C++20/HTML all rotate.
             if opts.self_play.polyglot_tasks > 0
@@ -1108,7 +1110,8 @@ pub fn run_continuous_self_improve(
                 Ok((rep, false, false, Some(cand_eval.outcomes)))
             } else {
                 rollback(model, &snapshot_ab)?;
-                let regressed = mc.verdict == McNemarVerdict::SignificantRegression;
+                let regressed = mc.verdict == McNemarVerdict::SignificantRegression
+                    || mc.counts.regressions > mc.counts.improvements;
                 let rep = SelfImproveCycleReport {
                     traces_collected: replay_buffer.len(),
                     train_report: Some(train_report),
