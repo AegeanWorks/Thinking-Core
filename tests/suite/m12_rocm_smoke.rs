@@ -1148,12 +1148,18 @@ fn rocm_multilayer_cpo_simpo_lora_and_frozen_prefix_parity() {
         rep.final_margin
     );
 
-    // 3. Snapshot + restore across top-K layers restores bit-for-bit identical logits.
-    let snap = model.snapshot_top_k_mlp_slots_ab(rep.train_layers).unwrap();
+    // 3. Both mlp_experts & o_experts received updates, and snapshot + restore restores exact logits.
+    let snap_mlp = model.snapshot_top_k_mlp_slots_ab(rep.train_layers).unwrap();
+    let snap_o = model.snapshot_top_k_o_slots_ab(rep.train_layers).unwrap();
+    assert!(
+        snap_o.iter().any(|(_, b)| b.iter().any(|&v| v != 0.0)),
+        "multi-layer LoRA training must update o_experts B matrices"
+    );
     let trained_logits = model.forward_last_logits_gpu(&gpu, &seq, 0, &mut c1, &mut ws).unwrap();
     assert_ne!(trained_logits, base_logits);
     model.reset_top_half_experts_to_zero();
-    model.restore_top_k_mlp_slots_ab(rep.train_layers, &snap).unwrap();
+    model.restore_top_k_mlp_slots_ab(rep.train_layers, &snap_mlp).unwrap();
+    model.restore_top_k_o_slots_ab(rep.train_layers, &snap_o).unwrap();
     let restored_logits = model.forward_last_logits_gpu(&gpu, &seq, 0, &mut c1, &mut ws).unwrap();
     assert_eq!(restored_logits, trained_logits);
 }
@@ -1342,7 +1348,9 @@ fn rocm_batched_decode_matches_sequential_decode_bit_for_bit() {
         .forward_top_k_ce_backward_gpu(&gpu, &x_pre0, 5, 2, targets, 0, None, true, &mut seq_caches, &mut ws)
         .unwrap();
     assert_eq!(acts2.layer_indices, vec![0, 1]);
-    assert!(acts2.x_mid_per_layer[0].is_empty());
+    assert_eq!(acts2.x_mid_per_layer[0].len(), targets.len() * m2.config.hidden_size);
+    assert_eq!(acts2.h_o_per_layer[0].len(), targets.len() * acts2.q_dim);
+    assert!(acts2.d_gate_up_per_layer[0].is_some());
     assert_eq!(acts2.x_mid_per_layer[1].len(), targets.len() * m2.config.hidden_size);
     let gu_dev = acts2.d_gate_up_per_layer[1].as_ref().expect("gpu gate_up");
     let d_x_mid = m2

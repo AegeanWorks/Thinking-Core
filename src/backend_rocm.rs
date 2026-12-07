@@ -3311,12 +3311,8 @@ impl GpuResidentModel {
             }
         };
         for li in 0..num_layers {
-            if li == 0 {
-                out.push((None, None));
-            } else {
-                let block = &self.blocks[start_layer + li];
-                out.push((dequant(&block.w_down)?, dequant(&block.w_gate_up)?));
-            }
+            let block = &self.blocks[start_layer + li];
+            out.push((dequant(&block.w_down)?, dequant(&block.w_gate_up)?));
         }
         check_hip(
             unsafe { hipDeviceSynchronize() },
@@ -3692,6 +3688,8 @@ impl GpuResidentModel {
         let mut h_mlp_per_layer = Vec::with_capacity(num_layers);
         let mut x_mid_per_layer = Vec::with_capacity(num_layers);
         let mut d_gate_up_per_layer: Vec<Option<DeviceBuf>> = Vec::with_capacity(num_layers);
+        let q_dim = self.config.num_attention_heads * self.config.head_dim;
+        let mut h_o_per_layer = Vec::with_capacity(num_layers);
         let mut norm2_w_per_layer = Vec::with_capacity(num_layers);
         let sel_elems = sel_rows
             .checked_mul(d)
@@ -3699,17 +3697,28 @@ impl GpuResidentModel {
         let row_start_elems = row_start
             .checked_mul(d)
             .ok_or_else(|| "forward_top_k_ce_backward_gpu row_start*d overflow.".to_string())?;
+        let sel_q_elems = sel_rows
+            .checked_mul(q_dim)
+            .ok_or_else(|| "forward_top_k_ce_backward_gpu sel_rows*q_dim overflow.".to_string())?;
+        let row_start_q_elems = row_start
+            .checked_mul(q_dim)
+            .ok_or_else(|| "forward_top_k_ce_backward_gpu row_start*q_dim overflow.".to_string())?;
         let mut h_sel_bf16 = if compute_backward {
             vec![0u16; sel_elems]
         } else {
             Vec::new()
         };
-        let mut x_sel = if compute_backward && num_layers > 1 {
+        let mut h_o_sel_bf16 = if compute_backward {
+            vec![0u16; sel_q_elems]
+        } else {
+            Vec::new()
+        };
+        let mut x_sel = if compute_backward {
             vec![0.0f32; sel_elems]
         } else {
             Vec::new()
         };
-        let mut mlp_sel = if compute_backward && num_layers > 1 {
+        let mut mlp_sel = if compute_backward {
             vec![0.0f32; sel_elems]
         } else {
             Vec::new()
@@ -3720,63 +3729,51 @@ impl GpuResidentModel {
             if compute_backward {
                 ws.d_h_bf16.copy_offset_to_u16_slice(row_start_elems, &mut h_sel_bf16)?;
                 let h_sel: Vec<f32> = h_sel_bf16.iter().map(|&bits| bf16_to_f32(bits)).collect();
+                ws.d_attn_bf16
+                    .copy_offset_to_u16_slice(row_start_q_elems, &mut h_o_sel_bf16)?;
+                let h_o_sel: Vec<f32> = h_o_sel_bf16.iter().map(|&bits| bf16_to_f32(bits)).collect();
                 layer_indices.push(idx);
                 h_mlp_per_layer.push(h_sel);
-                if num_layers > 1 && idx > start_layer {
-                    ws.d_x.copy_offset_to_f32_slice(row_start_elems, &mut x_sel)?;
-                    ws.d_mlp.copy_offset_to_f32_slice(row_start_elems, &mut mlp_sel)?;
-                    let x_mid: Vec<f32> = x_sel
-                        .iter()
-                        .zip(mlp_sel.iter())
-                        .map(|(&xo, &m)| xo - m)
-                        .collect();
-                    // Keep `gate_up` strictly in VRAM via fast 320 GB/s D2D copy (zero PCIe bounce!).
-                    let gu_bytes = sel_rows
-                        .checked_mul(2)
-                        .and_then(|n| n.checked_mul(inter))
-                        .and_then(|n| n.checked_mul(std::mem::size_of::<f32>()))
-                        .ok_or_else(|| "forward_top_k_ce_backward_gpu gate_up byte size overflow.".to_string())?;
-                    let gu_offset = row_start
-                        .checked_mul(2)
-                        .and_then(|n| n.checked_mul(inter))
-                        .ok_or_else(|| "forward_top_k_ce_backward_gpu gate_up offset overflow.".to_string())?;
-                    let gu_dev = DeviceBuf::alloc_bytes(gu_bytes)?;
-                    let src_ptr = unsafe {
-                        ws.d_gate_up
-                            .ptr
-                            .cast::<f32>()
-                            .add(gu_offset) as *const c_void
-                    };
-                    check_hip(
-                        unsafe {
-                            hipMemcpy(gu_dev.ptr, src_ptr, gu_bytes, HIP_MEMCPY_DEVICE_TO_DEVICE)
-                        },
-                        "hipMemcpyD2D(gate_up_sel)",
-                    )?;
-                    let mut n2w = vec![0.0f32; d];
-                    self.blocks[idx].norm2_gpu.copy_to_f32_slice(&mut n2w)?;
-                    x_mid_per_layer.push(x_mid);
-                    d_gate_up_per_layer.push(Some(gu_dev));
-                    norm2_w_per_layer.push(n2w);
-                } else {
-                    x_mid_per_layer.push(Vec::new());
-                    d_gate_up_per_layer.push(None);
-                    norm2_w_per_layer.push(Vec::new());
-                }
+                h_o_per_layer.push(h_o_sel);
+                ws.d_x.copy_offset_to_f32_slice(row_start_elems, &mut x_sel)?;
+                ws.d_mlp.copy_offset_to_f32_slice(row_start_elems, &mut mlp_sel)?;
+                let x_mid: Vec<f32> = x_sel
+                    .iter()
+                    .zip(mlp_sel.iter())
+                    .map(|(&xo, &m)| xo - m)
+                    .collect();
+                // Keep `gate_up` strictly in VRAM via fast 320 GB/s D2D copy (zero PCIe bounce!).
+                let gu_bytes = sel_rows
+                    .checked_mul(2)
+                    .and_then(|n| n.checked_mul(inter))
+                    .and_then(|n| n.checked_mul(std::mem::size_of::<f32>()))
+                    .ok_or_else(|| "forward_top_k_ce_backward_gpu gate_up byte size overflow.".to_string())?;
+                let gu_offset = row_start
+                    .checked_mul(2)
+                    .and_then(|n| n.checked_mul(inter))
+                    .ok_or_else(|| "forward_top_k_ce_backward_gpu gate_up offset overflow.".to_string())?;
+                let gu_dev = DeviceBuf::alloc_bytes(gu_bytes)?;
+                let src_ptr = unsafe {
+                    ws.d_gate_up
+                        .ptr
+                        .cast::<f32>()
+                        .add(gu_offset) as *const c_void
+                };
+                check_hip(
+                    unsafe {
+                        hipMemcpy(gu_dev.ptr, src_ptr, gu_bytes, HIP_MEMCPY_DEVICE_TO_DEVICE)
+                    },
+                    "hipMemcpyD2D(gate_up_sel)",
+                )?;
+                let mut n2w = vec![0.0f32; d];
+                self.blocks[idx].norm2_gpu.copy_to_f32_slice(&mut n2w)?;
+                x_mid_per_layer.push(x_mid);
+                d_gate_up_per_layer.push(Some(gu_dev));
+                norm2_w_per_layer.push(n2w);
             }
         }
 
-        let x_out = if compute_backward {
-            if num_layers > 1 {
-                x_sel
-            } else {
-                let mut x_out_sel = vec![0.0f32; sel_elems];
-                ws.d_x.copy_offset_to_f32_slice(row_start_elems, &mut x_out_sel)?;
-                x_out_sel
-            }
-        } else {
-            Vec::new()
-        };
+        let x_out = if compute_backward { x_sel } else { Vec::new() };
         let final_norm_w = if compute_backward {
             let mut w = vec![0.0f32; d];
             self.final_norm_gpu.copy_to_f32_slice(&mut w)?;
@@ -3970,11 +3967,13 @@ impl GpuResidentModel {
         Ok(TopKBackwardActivations {
             layer_indices,
             h_mlp_per_layer,
+            h_o_per_layer,
             x_mid_per_layer,
             d_gate_up_per_layer,
             norm2_w_per_layer,
             rows: sel_rows,
             hidden_size: d,
+            q_dim,
             x_out,
             final_norm_w,
             nll_sum,
@@ -4779,6 +4778,47 @@ impl GpuResidentModel {
         }
         Ok(())
     }
+
+    /// Snapshots `(A, B)` of the active (last) `o_experts` slot across the top `top_k` layers.
+    pub fn snapshot_top_k_o_slots_ab(&self, top_k: usize) -> Option<Vec<(Vec<f32>, Vec<f32>)>> {
+        if top_k == 0 || top_k > self.blocks.len() {
+            return None;
+        }
+        let start = self.blocks.len() - top_k;
+        let mut out = Vec::with_capacity(top_k);
+        for block in &self.blocks[start..] {
+            let exp = block.o_experts.experts.last()?;
+            out.push((exp.a.data.clone(), exp.b.data.clone()));
+        }
+        Some(out)
+    }
+
+    /// Atomically restores `(A, B)` of the active `o_experts` slot across the top `top_k` layers.
+    pub fn restore_top_k_o_slots_ab(
+        &mut self,
+        top_k: usize,
+        snap: &[(Vec<f32>, Vec<f32>)],
+    ) -> Result<(), String> {
+        if top_k == 0 || top_k > self.blocks.len() || snap.len() != top_k {
+            return Err("Top-K O-proj LoRA snapshot count mismatch.".to_string());
+        }
+        let start = self.blocks.len() - top_k;
+        for (block, (a, b)) in self.blocks[start..].iter_mut().zip(snap.iter()) {
+            let exp = block
+                .o_experts
+                .experts
+                .last_mut()
+                .ok_or_else(|| format!("Layer {} has no active o_experts slot.", block.layer_idx))?;
+            if exp.a.data.len() != a.len() || exp.b.data.len() != b.len() {
+                return Err(format!("Layer {} O-proj LoRA snapshot length mismatch.", block.layer_idx));
+            }
+            exp.a.data.copy_from_slice(a);
+            exp.b.data.copy_from_slice(b);
+            block.o_experts.bump_revision();
+            block.gpu_experts.o = None;
+        }
+        Ok(())
+    }
 }
 
 /// Captured final-layer activations and logits over answer-token rows for analytical LoRA backprop.
@@ -4880,11 +4920,13 @@ pub struct TopKLayerActivations {
 pub struct TopKBackwardActivations {
     pub layer_indices: Vec<usize>,
     pub h_mlp_per_layer: Vec<Vec<f32>>,
+    pub h_o_per_layer: Vec<Vec<f32>>,
     pub x_mid_per_layer: Vec<Vec<f32>>,
     pub d_gate_up_per_layer: Vec<Option<DeviceBuf>>,
     pub norm2_w_per_layer: Vec<Vec<f32>>,
     pub rows: usize,
     pub hidden_size: usize,
+    pub q_dim: usize,
     pub x_out: Vec<f32>,
     pub final_norm_w: Vec<f32>,
     pub nll_sum: f64,

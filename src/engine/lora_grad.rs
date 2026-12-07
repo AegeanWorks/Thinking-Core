@@ -80,7 +80,7 @@ pub fn rms_norm_backward_add_into(
     Ok(())
 }
 
-/// Accumulates exact analytical LoRA `(dA, dB)` gradients for one token row:
+/// Accumulates exact analytical LoRA `(dA, dB)` gradients for one token row with square dims:
 /// `delta = (h_in[d] @ A[d, r]) @ B[r, d]`.
 #[allow(clippy::too_many_arguments)]
 pub fn accumulate_lora_ab_grads(
@@ -93,12 +93,29 @@ pub fn accumulate_lora_ab_grads(
     grad_a: &mut [f32],
     grad_b: &mut [f32],
 ) -> Result<(), String> {
-    if h_in.len() != d
-        || d_out.len() != d
-        || a.len() != d * rank
-        || b.len() != rank * d
-        || grad_a.len() != d * rank
-        || grad_b.len() != rank * d
+    accumulate_lora_ab_grads_rect(h_in, d_out, a, b, d, d, rank, grad_a, grad_b)
+}
+
+/// Accumulates exact analytical LoRA `(dA, dB)` gradients for one token row with rectangular dims:
+/// `delta = (h_in[in_dim] @ A[in_dim, r]) @ B[r, out_dim]`.
+#[allow(clippy::too_many_arguments)]
+pub fn accumulate_lora_ab_grads_rect(
+    h_in: &[f32],
+    d_out: &[f32],
+    a: &[f32],
+    b: &[f32],
+    in_dim: usize,
+    out_dim: usize,
+    rank: usize,
+    grad_a: &mut [f32],
+    grad_b: &mut [f32],
+) -> Result<(), String> {
+    if h_in.len() != in_dim
+        || d_out.len() != out_dim
+        || a.len() != in_dim * rank
+        || b.len() != rank * out_dim
+        || grad_a.len() != in_dim * rank
+        || grad_b.len() != rank * out_dim
     {
         return Err("accumulate_lora_ab_grads shape mismatch.".to_string());
     }
@@ -111,7 +128,7 @@ pub fn accumulate_lora_ab_grads(
         hidden_heap = vec![0.0f32; rank];
         &mut hidden_heap
     };
-    for i in 0..d {
+    for i in 0..in_dim {
         let hi = h_in[i];
         let a_row = &a[i * rank..(i + 1) * rank];
         for r in 0..rank {
@@ -129,10 +146,10 @@ pub fn accumulate_lora_ab_grads(
     };
     for r in 0..rank {
         let hr = hidden[r];
-        let b_row = &b[r * d..(r + 1) * d];
-        let gb_row = &mut grad_b[r * d..(r + 1) * d];
+        let b_row = &b[r * out_dim..(r + 1) * out_dim];
+        let gb_row = &mut grad_b[r * out_dim..(r + 1) * out_dim];
         let mut dh = 0.0f32;
-        for j in 0..d {
+        for j in 0..out_dim {
             let dj = d_out[j];
             gb_row[j] += hr * dj;
             dh += dj * b_row[j];
@@ -140,7 +157,7 @@ pub fn accumulate_lora_ab_grads(
         d_hidden[r] = dh;
     }
     // 3. grad_a[i, r] += h_in[i] * d_hidden[r]
-    for i in 0..d {
+    for i in 0..in_dim {
         let hi = h_in[i];
         let ga_row = &mut grad_a[i * rank..(i + 1) * rank];
         for r in 0..rank {

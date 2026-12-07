@@ -240,3 +240,76 @@ fn cpo_simpo_grad_scales_match_f64_central_finite_differences() {
     assert!((next_cycle_lr(0.0, false, false) - 1e-5).abs() < 1e-9);
     assert!((next_cycle_lr(-1e-4, false, false) - 1e-5).abs() < 1e-9);
 }
+
+#[test]
+fn rectangular_lora_ab_gradients_match_finite_differences() {
+    use thinking_core::engine::lora_grad::accumulate_lora_ab_grads_rect;
+
+    let (in_dim, out_dim, rank) = (6usize, 4usize, 3usize);
+    let h_in = [0.3f32, -0.5, 0.8, -0.2, 0.4, 0.1];
+    let d_out = [0.2f32, -0.7, 0.5, 0.9];
+    let mut a = vec![0.0f32; in_dim * rank];
+    for (i, v) in a.iter_mut().enumerate() {
+        *v = ((i as f32) * 0.17 - 0.5) * 0.3;
+    }
+    let mut b = vec![0.0f32; rank * out_dim];
+    for (i, v) in b.iter_mut().enumerate() {
+        *v = ((i as f32) * 0.23 - 0.4) * 0.25;
+    }
+    let loss = |a_m: &[f32], b_m: &[f32]| -> f64 {
+        let mut hid = vec![0.0f64; rank];
+        for i in 0..in_dim {
+            for r in 0..rank {
+                hid[r] += (h_in[i] as f64) * (a_m[i * rank + r] as f64);
+            }
+        }
+        let mut s = 0.0f64;
+        for j in 0..out_dim {
+            let mut y = 0.0f64;
+            for r in 0..rank {
+                y += hid[r] * (b_m[r * out_dim + j] as f64);
+            }
+            s += y * (d_out[j] as f64);
+        }
+        s
+    };
+
+    let mut ga = vec![0.0f32; in_dim * rank];
+    let mut gb = vec![0.0f32; rank * out_dim];
+    accumulate_lora_ab_grads_rect(
+        &h_in, &d_out, &a, &b, in_dim, out_dim, rank, &mut ga, &mut gb,
+    )
+    .unwrap();
+
+    let eps = 1e-4f32;
+    for idx in 0..a.len() {
+        let orig = a[idx];
+        a[idx] = orig + eps;
+        let lp = loss(&a, &b);
+        a[idx] = orig - eps;
+        let lm = loss(&a, &b);
+        a[idx] = orig;
+        let num = ((lp - lm) / (2.0 * eps as f64)) as f32;
+        assert!(
+            (ga[idx] - num).abs() < 1e-3,
+            "rect grad_a[{idx}] mismatch: analytical={} numeric={}",
+            ga[idx],
+            num
+        );
+    }
+    for idx in 0..b.len() {
+        let orig = b[idx];
+        b[idx] = orig + eps;
+        let lp = loss(&a, &b);
+        b[idx] = orig - eps;
+        let lm = loss(&a, &b);
+        b[idx] = orig;
+        let num = ((lp - lm) / (2.0 * eps as f64)) as f32;
+        assert!(
+            (gb[idx] - num).abs() < 1e-3,
+            "rect grad_b[{idx}] mismatch: analytical={} numeric={}",
+            gb[idx],
+            num
+        );
+    }
+}

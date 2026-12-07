@@ -1904,6 +1904,7 @@ fn main() -> ExitCode {
             let mut max_tokens = 256usize;
             let mut alpha = 0.05f64;
             let mut comparisons = 1usize;
+            let mut promote_net_gain: Option<usize> = None;
             let mut kl_budget = 0.05f32;
             let mut think = false;
             let mut i = 1;
@@ -1964,10 +1965,11 @@ fn main() -> ExitCode {
                     | "--samples"
                     | "--steps" | "--train-layers" | "--rank" | "--eval-math"
                     | "--eval-reasoning" | "--eval-pairs" | "--eval-code" | "--eval-polyglot"
-                    | "--eval-repo" | "--eval-context" | "--eval-anvil" | "--max-tokens" | "--comparisons" => {
+                    | "--eval-repo" | "--eval-context" | "--eval-anvil" | "--max-tokens"
+                    | "--comparisons" | "--promote-net-gain" => {
                         let min = match flag {
                             "--cycles" | "--samples" | "--steps" | "--train-layers" | "--rank"
-                            | "--max-tokens" | "--comparisons" => 1,
+                            | "--max-tokens" | "--comparisons" | "--promote-net-gain" => 1,
                             _ => 0,
                         };
                         let val = match parse_usize(flag, args.get(i + 1), min) {
@@ -2000,6 +2002,7 @@ fn main() -> ExitCode {
                             "--eval-anvil" => eval_anvil = val.min(135),
                             "--max-tokens" => max_tokens = val,
                             "--comparisons" => comparisons = val,
+                            "--promote-net-gain" => promote_net_gain = Some(val),
                             _ => {}
                         }
                         i += 2;
@@ -2049,7 +2052,7 @@ fn main() -> ExitCode {
                         i += 1;
                     }
                     other => {
-                        eprintln!("Error: unrecognized or unexpected argument '{other}'.\nWhy: 'self-improve' rejects unknown flags and extra positional args.\nFix: valid flags are --cycles, --quant, --think, --no-think, --experts, --baseline, --suite, --load-traces, --save-traces, --save-candidate, --train-math, --train-reasoning, --train-offset, --train-code, --train-polyglot, --train-exact, --train-context, --samples, --steps, --train-layers, --rank, --lr, --cpo-beta, --cpo-gamma, --sft-weight, --eval-math, --eval-reasoning, --eval-pairs, --eval-code, --eval-polyglot, --eval-repo, --eval-context, --eval-anvil, --max-tokens, --alpha, --comparisons, --kl-budget, --json.");
+                        eprintln!("Error: unrecognized or unexpected argument '{other}'.\nWhy: 'self-improve' rejects unknown flags and extra positional args.\nFix: valid flags are --cycles, --quant, --think, --no-think, --experts, --baseline, --suite, --load-traces, --save-traces, --save-candidate, --train-math, --train-reasoning, --train-offset, --train-code, --train-polyglot, --train-exact, --train-context, --samples, --steps, --train-layers, --rank, --lr, --cpo-beta, --cpo-gamma, --sft-weight, --eval-math, --eval-reasoning, --eval-pairs, --eval-code, --eval-polyglot, --eval-repo, --eval-context, --eval-anvil, --max-tokens, --alpha, --comparisons, --promote-net-gain, --kl-budget, --json.");
                         return ExitCode::from(2);
                     }
                 }
@@ -2117,6 +2120,7 @@ fn main() -> ExitCode {
                         alpha,
                         num_comparisons: comparisons,
                         kl_budget,
+                        promote_min_net_gain: promote_net_gain,
                         ..SelfImproveCycleOptions::default()
                     };
                     run_continuous_self_improve(
@@ -2194,7 +2198,7 @@ fn main() -> ExitCode {
                     save_traces_path, save_cand_path, cycles, train_math, train_reasoning,
                     train_offset, train_code, train_polyglot, train_exact, train_context, samples, steps,
                     train_layers, rank, lr, cpo_beta, cpo_gamma, sft_weight, eval_math,
-                    eval_reasoning, eval_pairs, eval_code, eval_polyglot, eval_repo, eval_context, eval_anvil, max_tokens, alpha, comparisons, kl_budget, think,
+                    eval_reasoning, eval_pairs, eval_code, eval_polyglot, eval_repo, eval_context, eval_anvil, max_tokens, alpha, comparisons, promote_net_gain, kl_budget, think,
                 );
                 eprintln!("Error: 'self-improve' requires a ROCm-enabled build.\nWhy: self-play trace collection and GPU LoRA training run on AMD ROCm.\nFix: build and run in WSL2 Ubuntu 24.04 with 'cargo build --release --features rocm'.");
                 ExitCode::from(2)

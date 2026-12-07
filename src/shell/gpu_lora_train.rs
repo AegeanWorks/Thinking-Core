@@ -16,7 +16,8 @@ use crate::backend_rocm::{
 };
 use crate::engine::cpo_simpo::cpo_simpo_grad_scales;
 use crate::engine::lora_grad::{
-    accumulate_lora_ab_grads, adamw_step_clipped, next_cycle_lr, rms_norm_backward,
+    accumulate_lora_ab_grads, accumulate_lora_ab_grads_rect, adamw_step_clipped, next_cycle_lr,
+    rms_norm_backward,
 };
 use crate::engine::self_improve::kl_divergence_logits;
 use crate::engine::trace_buffer::{TraceBuffer, VerifiedTrace};
@@ -176,6 +177,9 @@ fn evaluate_pairs_metrics(
     Ok((mean_nll, mean_margin))
 }
 
+type AbPairList = Vec<(Vec<f32>, Vec<f32>)>;
+type TopKAbSnapshot = (AbPairList, AbPairList);
+
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn backprop_acts_into_top_k(
     model: &GpuResidentModel,
@@ -184,14 +188,19 @@ fn backprop_acts_into_top_k(
     cached_mlp: &[(Option<crate::backend_rocm::DeviceBuf>, Option<crate::backend_rocm::DeviceBuf>)],
     token_scale: f32,
     ab_cur: &[(Vec<f32>, Vec<f32>)],
+    ab_o_cur: &[(Vec<f32>, Vec<f32>)],
     rank: usize,
+    o_rank: usize,
     grad_a_all: &mut [Vec<f32>],
     grad_b_all: &mut [Vec<f32>],
+    grad_a_o_all: &mut [Vec<f32>],
+    grad_b_o_all: &mut [Vec<f32>],
 ) -> Result<(), String> {
     if token_scale == 0.0 || !token_scale.is_finite() {
         return Ok(());
     }
     let d = acts.hidden_size;
+    let q_dim = acts.q_dim;
     let num_layers = acts.h_mlp_per_layer.len();
     let mut d_normed_row = vec![0.0f32; d];
     let mut d_x = vec![0.0f32; acts.rows * d];
@@ -211,7 +220,7 @@ fn backprop_acts_into_top_k(
     }
 
     // Walk top-down through layers L-1..L-K, propagating exact MLP + SwiGLU + Norm2 + Residual
-    // gradients between adjacent trainable layers.
+    // gradients into both `mlp_experts` and `o_experts` (attention output projection LoRA).
     for li in (0..num_layers).rev() {
         let h_layer = &acts.h_mlp_per_layer[li];
         for row in 0..acts.rows {
@@ -226,26 +235,38 @@ fn backprop_acts_into_top_k(
                 &mut grad_b_all[li],
             )?;
         }
-        if li > 0 {
-            let gu_dev = acts.d_gate_up_per_layer[li]
-                .as_ref()
-                .ok_or_else(|| format!("Missing GPU gate_up buffer for layer index {li}."))?;
-            let (cw_down, cw_gu) = cached_mlp
-                .get(li)
-                .map_or((None, None), |(a, b)| (a.as_ref(), b.as_ref()));
-            d_x = model.mlp_backward_gpu_dev(
-                gpu,
-                acts.layer_indices[li],
-                &d_x,
-                &acts.x_mid_per_layer[li],
-                gu_dev,
-                &acts.norm2_w_per_layer[li],
-                cw_down,
-                cw_gu,
-                &ab_cur[li].0,
-                &ab_cur[li].1,
-                rank,
-                acts.rows,
+        let gu_dev = acts.d_gate_up_per_layer[li]
+            .as_ref()
+            .ok_or_else(|| format!("Missing GPU gate_up buffer for layer index {li}."))?;
+        let (cw_down, cw_gu) = cached_mlp
+            .get(li)
+            .map_or((None, None), |(a, b)| (a.as_ref(), b.as_ref()));
+        d_x = model.mlp_backward_gpu_dev(
+            gpu,
+            acts.layer_indices[li],
+            &d_x,
+            &acts.x_mid_per_layer[li],
+            gu_dev,
+            &acts.norm2_w_per_layer[li],
+            cw_down,
+            cw_gu,
+            &ab_cur[li].0,
+            &ab_cur[li].1,
+            rank,
+            acts.rows,
+        )?;
+        let h_o_layer = &acts.h_o_per_layer[li];
+        for row in 0..acts.rows {
+            accumulate_lora_ab_grads_rect(
+                &h_o_layer[row * q_dim..(row + 1) * q_dim],
+                &d_x[row * d..(row + 1) * d],
+                &ab_o_cur[li].0,
+                &ab_o_cur[li].1,
+                q_dim,
+                d,
+                o_rank,
+                &mut grad_a_o_all[li],
+                &mut grad_b_o_all[li],
             )?;
         }
     }
@@ -291,18 +312,24 @@ pub fn train_top_k_lora_pairs(
         model.spawn_zero_init_expert_slot_top_half("self_improve_lora", opts.rank.clamp(1, 64))?;
     }
     for block in &model.blocks[start_layer..] {
-        if block.mlp_experts.experts.len() != 1 || block.mlp_experts.masked_slot.is_some() {
+        if block.mlp_experts.experts.len() != 1
+            || block.mlp_experts.masked_slot.is_some()
+            || block.o_experts.experts.len() != 1
+            || block.o_experts.masked_slot.is_some()
+        {
             return Err(format!(
-                "Analytical top-K LoRA training requires 1 unmasked expert slot at layer {} (got slots={}, masked={:?}).",
+                "Analytical top-K LoRA training requires 1 unmasked mlp & o expert slot at layer {} (mlp={}, o={}).",
                 block.layer_idx,
                 block.mlp_experts.experts.len(),
-                block.mlp_experts.masked_slot
+                block.o_experts.experts.len()
             ));
         }
     }
 
     let d = model.config.hidden_size;
+    let q_dim = model.config.num_attention_heads * model.config.head_dim;
     let rank = model.blocks[start_layer].mlp_experts.rank;
+    let o_rank = model.blocks[start_layer].o_experts.rank;
     let mut caches = model.new_gpu_kv_caches(max_len)?;
     let mut ws = GpuWorkspace::allocate(&model.config, max_len)?;
 
@@ -369,7 +396,6 @@ pub fn train_top_k_lora_pairs(
         None
     };
     let mlp_cache_bytes = num_layers
-        .saturating_sub(1)
         .saturating_mul(model.config.intermediate_size)
         .saturating_mul(d)
         .saturating_mul(6);
@@ -386,18 +412,16 @@ pub fn train_top_k_lora_pairs(
         .max()
         .unwrap_or(0);
     let max_pair_acts_bytes = num_layers
-        .saturating_sub(1)
         .saturating_mul(max_pair_sel_rows)
         .saturating_mul(2)
         .saturating_mul(model.config.intermediate_size)
         .saturating_mul(std::mem::size_of::<f32>());
     let free_after_lm = crate::backend_rocm::rocm_device_info()
         .map_or(0, |info| info.free_vram_bytes);
-    let cached_mlp = if num_layers > 1
-        && free_after_lm
-            >= mlp_cache_bytes
-                .saturating_add(max_pair_acts_bytes)
-                .saturating_add(512 * 1024 * 1024)
+    let cached_mlp = if free_after_lm
+        >= mlp_cache_bytes
+            .saturating_add(max_pair_acts_bytes)
+            .saturating_add(512 * 1024 * 1024)
     {
         match model.cache_top_k_mlp_bf16_gpu(start_layer) {
             Ok(v) => v,
@@ -414,6 +438,10 @@ pub fn train_top_k_lora_pairs(
     let mut va_all = vec![vec![0.0f32; d * rank]; num_layers];
     let mut mb_all = vec![vec![0.0f32; rank * d]; num_layers];
     let mut vb_all = vec![vec![0.0f32; rank * d]; num_layers];
+    let mut ma_o_all = vec![vec![0.0f32; q_dim * o_rank]; num_layers];
+    let mut va_o_all = vec![vec![0.0f32; q_dim * o_rank]; num_layers];
+    let mut mb_o_all = vec![vec![0.0f32; o_rank * d]; num_layers];
+    let mut vb_o_all = vec![vec![0.0f32; o_rank * d]; num_layers];
 
     let mut final_grad_norm_a = 0.0f32;
     let mut final_grad_norm_b = 0.0f32;
@@ -421,10 +449,15 @@ pub fn train_top_k_lora_pairs(
     for step in 1..=opts.steps {
         let mut grad_a_all = vec![vec![0.0f32; d * rank]; num_layers];
         let mut grad_b_all = vec![vec![0.0f32; rank * d]; num_layers];
+        let mut grad_a_o_all = vec![vec![0.0f32; q_dim * o_rank]; num_layers];
+        let mut grad_b_o_all = vec![vec![0.0f32; o_rank * d]; num_layers];
 
         let ab_cur = model
             .snapshot_top_k_mlp_slots_ab(num_layers)
-            .ok_or_else(|| "Failed snapshotting top-K LoRA weights.".to_string())?;
+            .ok_or_else(|| "Failed snapshotting top-K MLP LoRA weights.".to_string())?;
+        let ab_o_cur = model
+            .snapshot_top_k_o_slots_ab(num_layers)
+            .ok_or_else(|| "Failed snapshotting top-K O-proj LoRA weights.".to_string())?;
 
         for pair in &pairs {
             let w_rows = pair.win.full.len() - 1;
@@ -473,9 +506,13 @@ pub fn train_top_k_lora_pairs(
                     &cached_mlp,
                     scale_w,
                     &ab_cur,
+                    &ab_o_cur,
                     rank,
+                    o_rank,
                     &mut grad_a_all,
                     &mut grad_b_all,
+                    &mut grad_a_o_all,
+                    &mut grad_b_o_all,
                 )?;
                 drop(w_acts);
                 backprop_acts_into_top_k(
@@ -485,9 +522,13 @@ pub fn train_top_k_lora_pairs(
                     &cached_mlp,
                     scale_l,
                     &ab_cur,
+                    &ab_o_cur,
                     rank,
+                    o_rank,
                     &mut grad_a_all,
                     &mut grad_b_all,
+                    &mut grad_a_o_all,
+                    &mut grad_b_o_all,
                 )?;
             } else {
                 let scale_w = opts.sft_weight / (w_acts.rows.max(1) as f32);
@@ -498,9 +539,13 @@ pub fn train_top_k_lora_pairs(
                     &cached_mlp,
                     scale_w,
                     &ab_cur,
+                    &ab_o_cur,
                     rank,
+                    o_rank,
                     &mut grad_a_all,
                     &mut grad_b_all,
+                    &mut grad_a_o_all,
+                    &mut grad_b_o_all,
                 )?;
             }
         }
@@ -514,6 +559,12 @@ pub fn train_top_k_lora_pairs(
                 *g *= inv_n;
             }
             for g in &mut grad_b_all[li] {
+                *g *= inv_n;
+            }
+            for g in &mut grad_a_o_all[li] {
+                *g *= inv_n;
+            }
+            for g in &mut grad_b_o_all[li] {
                 *g *= inv_n;
             }
             let block = &mut model.blocks[start_layer + li];
@@ -546,6 +597,36 @@ pub fn train_top_k_lora_pairs(
             norm_b_sq += (nb as f64) * (nb as f64);
             block.mlp_experts.bump_revision();
             block.gpu_experts.mlp = None;
+
+            let o_exp = block
+                .o_experts
+                .experts
+                .last_mut()
+                .ok_or_else(|| format!("Layer {} missing active o_experts slot.", block.layer_idx))?;
+            let na_o = adamw_step_clipped(
+                &mut o_exp.a.data,
+                &grad_a_o_all[li],
+                &mut ma_o_all[li],
+                &mut va_o_all[li],
+                step as u32,
+                opts.lr,
+                opts.weight_decay,
+                opts.max_grad_norm,
+            );
+            let nb_o = adamw_step_clipped(
+                &mut o_exp.b.data,
+                &grad_b_o_all[li],
+                &mut mb_o_all[li],
+                &mut vb_o_all[li],
+                step as u32,
+                opts.lr,
+                opts.weight_decay,
+                opts.max_grad_norm,
+            );
+            norm_a_sq += (na_o as f64) * (na_o as f64);
+            norm_b_sq += (nb_o as f64) * (nb_o as f64);
+            block.o_experts.bump_revision();
+            block.gpu_experts.o = None;
         }
         final_grad_norm_a = norm_a_sq.sqrt() as f32;
         final_grad_norm_b = norm_b_sq.sqrt() as f32;
@@ -635,6 +716,10 @@ pub struct SelfImproveCycleOptions {
     pub num_comparisons: usize,
     pub kl_budget: f32,
     pub max_replay_traces: usize,
+    /// Optional inner-loop hill-climbing promotion threshold (`improve - regress >= N` within
+    /// `kl_budget`), intended for multi-cycle accumulation followed by outer McNemar + LockedTest
+    /// verification. `None` (default) enforces exact Bonferroni-adjusted McNemar per cycle.
+    pub promote_min_net_gain: Option<usize>,
 }
 
 impl Default for SelfImproveCycleOptions {
@@ -657,6 +742,7 @@ impl Default for SelfImproveCycleOptions {
             num_comparisons: 1,
             kl_budget: 0.05,
             max_replay_traces: 128,
+            promote_min_net_gain: None,
         }
     }
 }
@@ -779,9 +865,12 @@ pub fn run_self_improve_cycle(
     if prev_slots == 0 {
         model.spawn_zero_init_expert_slot_top_half("self_improve_lora", opts.lora.rank.clamp(1, 64))?;
     }
-    let snapshot_ab = match model.snapshot_top_k_mlp_slots_ab(num_layers) {
-        Some(s) => s,
-        None => {
+    let snapshot_ab = match (
+        model.snapshot_top_k_mlp_slots_ab(num_layers),
+        model.snapshot_top_k_o_slots_ab(num_layers),
+    ) {
+        (Some(m), Some(o)) => (m, o),
+        _ => {
             if prev_slots == 0 {
                 model.trim_top_half_expert_slots(0);
             }
@@ -792,12 +881,13 @@ pub fn run_self_improve_cycle(
         }
     };
 
-    let rollback = |m: &mut GpuResidentModel, snap: &[(Vec<f32>, Vec<f32>)]| -> Result<(), String> {
+    let rollback = |m: &mut GpuResidentModel, snap: &TopKAbSnapshot| -> Result<(), String> {
         if prev_slots == 0 {
             m.trim_top_half_expert_slots(0);
             Ok(())
         } else {
-            m.restore_top_k_mlp_slots_ab(num_layers, snap)
+            m.restore_top_k_mlp_slots_ab(num_layers, &snap.0)?;
+            m.restore_top_k_o_slots_ab(num_layers, &snap.1)
         }
     };
 
@@ -842,20 +932,35 @@ pub fn run_self_improve_cycle(
             opts.num_comparisons.max(1),
         )?;
 
-        if mc.verdict == McNemarVerdict::SignificantImprovement {
+        let net_gain_ok = opts.promote_min_net_gain.is_some_and(|min_net| {
+            mc.verdict != McNemarVerdict::SignificantRegression
+                && mc.counts.regressions <= 3
+                && mc.counts.improvements >= mc.counts.regressions.saturating_add(min_net)
+        });
+        if mc.verdict == McNemarVerdict::SignificantImprovement || net_gain_ok {
             if let Some(p) = experts_path {
                 let ckpt = model.export_top_half_expert_banks(1, 1);
                 save_expert_checkpoint(p, &ckpt)?;
             }
+            let reason = if mc.verdict == McNemarVerdict::SignificantImprovement {
+                "Promoted: Validation McNemar significant improvement within Wave-0 KL budget."
+                    .to_string()
+            } else {
+                format!(
+                    "Promoted (net-gain gate): improve={}, regress={}, net=+{}, p_one={:.4} within Wave-0 KL budget.",
+                    mc.counts.improvements,
+                    mc.counts.regressions,
+                    mc.counts.improvements.saturating_sub(mc.counts.regressions),
+                    mc.p_one_sided_improve
+                )
+            };
             Ok(SelfImproveCycleReport {
                 traces_collected: traces.len(),
                 train_report: Some(train_report),
                 canary_kl,
                 mcnemar: Some(mc),
                 promoted: true,
-                reason:
-                    "Promoted: Validation McNemar significant improvement within Wave-0 KL budget."
-                        .to_string(),
+                reason,
             })
         } else {
             rollback(model, &snapshot_ab)?;
@@ -1045,9 +1150,12 @@ pub fn run_continuous_self_improve(
         if prev_slots == 0 {
             model.spawn_zero_init_expert_slot_top_half("self_improve_lora", opts.lora.rank.clamp(1, 64))?;
         }
-        let snapshot_ab = match model.snapshot_top_k_mlp_slots_ab(num_layers) {
-            Some(s) => s,
-            None => {
+        let snapshot_ab = match (
+            model.snapshot_top_k_mlp_slots_ab(num_layers),
+            model.snapshot_top_k_o_slots_ab(num_layers),
+        ) {
+            (Some(m), Some(o)) => (m, o),
+            _ => {
                 if prev_slots == 0 {
                     model.trim_top_half_expert_slots(0);
                 }
@@ -1057,12 +1165,13 @@ pub fn run_continuous_self_improve(
             );
             }
         };
-        let rollback = |m: &mut GpuResidentModel, snap: &[(Vec<f32>, Vec<f32>)]| -> Result<(), String> {
+        let rollback = |m: &mut GpuResidentModel, snap: &TopKAbSnapshot| -> Result<(), String> {
             if prev_slots == 0 {
                 m.trim_top_half_expert_slots(0);
                 Ok(())
             } else {
-                m.restore_top_k_mlp_slots_ab(num_layers, snap)
+                m.restore_top_k_mlp_slots_ab(num_layers, &snap.0)?;
+                m.restore_top_k_o_slots_ab(num_layers, &snap.1)
             }
         };
 
@@ -1101,12 +1210,22 @@ pub fn run_continuous_self_improve(
                 opts.alpha,
                 eff_comparisons,
             )?;
-            if mc.verdict == McNemarVerdict::SignificantImprovement {
+            let net_gain_ok = opts.promote_min_net_gain.is_some_and(|min_net| {
+                mc.verdict != McNemarVerdict::SignificantRegression
+                    && mc.counts.regressions <= 3
+                    && mc.counts.improvements >= mc.counts.regressions.saturating_add(min_net)
+            });
+            if mc.verdict == McNemarVerdict::SignificantImprovement || net_gain_ok {
                 let next_promos = promotions + 1;
                 if let Some(p) = experts_path {
                     let ckpt = model.export_top_half_expert_banks(cycle as u64, next_promos as u64);
                     save_expert_checkpoint(p, &ckpt)?;
                 }
+                let gate_tag = if mc.verdict == McNemarVerdict::SignificantImprovement {
+                    "mcnemar"
+                } else {
+                    "net-gain"
+                };
                 let rep = SelfImproveCycleReport {
                     traces_collected: replay_buffer.len(),
                     train_report: Some(train_report),
@@ -1114,7 +1233,7 @@ pub fn run_continuous_self_improve(
                     mcnemar: Some(mc),
                     promoted: true,
                     reason: format!(
-                        "Promoted wave {next_promos}: improve={}, regress={}, p_one={:.4}.",
+                        "Promoted wave {next_promos} ({gate_tag}): improve={}, regress={}, p_one={:.4}.",
                         mc.counts.improvements, mc.counts.regressions, mc.p_one_sided_improve
                     ),
                 };
