@@ -32,8 +32,8 @@ pub mod rocm_self_play {
     use crate::engine::spec_decode::run_greedy_speculative_streaming;
     use crate::engine::trace_buffer::{TraceBuffer, VerifiedTrace};
     use crate::eval::benchmark::{
-        exact_code_tasks_for_train_offset, math_puzzles_for_train_offset, strip_think_block,
-        verify_math_response, EvalSplit,
+        exact_code_tasks_for_train_offset, math_puzzles_for_train_offset,
+        reasoning_puzzles_for_split, strip_think_block, verify_math_response, EvalSplit,
     };
     use crate::model::tokenizer::{format_smollm3_chat, BpeTokenizer};
     use crate::shell::eval_runner::verify_rust_code_sandboxed;
@@ -42,6 +42,7 @@ pub mod rocm_self_play {
     #[derive(Debug, Clone)]
     pub struct SelfPlayOptions {
         pub math_tasks: usize,
+        pub reasoning_tasks: usize,
         pub train_math_offset: usize,
         pub rust_tasks: usize,
         pub exact_code_tasks: usize,
@@ -57,6 +58,7 @@ pub mod rocm_self_play {
         fn default() -> Self {
             Self {
                 math_tasks: 12,
+                reasoning_tasks: 0,
                 train_math_offset: 0,
                 rust_tasks: 8,
                 exact_code_tasks: 0,
@@ -160,11 +162,16 @@ pub mod rocm_self_play {
         let k = opts.samples_per_task.max(1);
         let mut buffer = TraceBuffer::new();
 
-        // 1. Train-split procedural math tasks (rotated offset stays strictly inside Train band).
-        for (ti, puzzle) in math_puzzles_for_train_offset(opts.train_math_offset, opts.math_tasks)
-            .into_iter()
-            .enumerate()
-        {
+        // 1. Train-split procedural math + 5-family reasoning tasks (strictly inside Train band).
+        let mut train_puzzles = math_puzzles_for_train_offset(opts.train_math_offset, opts.math_tasks);
+        if opts.reasoning_tasks > 0 {
+            train_puzzles.extend(reasoning_puzzles_for_split(
+                EvalSplit::Train,
+                opts.train_math_offset,
+                opts.reasoning_tasks,
+            ));
+        }
+        for (ti, puzzle) in train_puzzles.into_iter().enumerate() {
             let formatted = format_smollm3_chat(None, &puzzle.task.prompt, opts.think);
             let mut win: Option<String> = None;
             let mut lose: Option<String> = None;

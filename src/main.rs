@@ -1429,6 +1429,7 @@ fn main() -> ExitCode {
             let mut comparisons: usize = 1;
             let mut think = false;
             let mut math_count: usize = 6;
+            let mut reasoning_count: usize = 0;
             let mut pair_count: usize = 3;
             let mut code_count: usize = 8;
             let mut anvil_count: usize = 68;
@@ -1531,6 +1532,14 @@ fn main() -> ExitCode {
                         math_count = n.min(200);
                         i += 1;
                     }
+                    "--reasoning" => {
+                        let Some(n) = args.get(i + 1).and_then(|s| s.parse::<usize>().ok()) else {
+                            eprintln!("Error: '--reasoning' requires an integer.\nWhy: invalid reasoning puzzle count.\nFix: pass e.g. '--reasoning 50'.");
+                            return ExitCode::from(2);
+                        };
+                        reasoning_count = n.min(200);
+                        i += 1;
+                    }
                     "--pairs" => {
                         let Some(n) = args.get(i + 1).and_then(|s| s.parse::<usize>().ok()) else {
                             eprintln!("Error: '--pairs' requires an integer.\nWhy: invalid pair count.\nFix: pass e.g. '--pairs 10'.");
@@ -1564,7 +1573,7 @@ fn main() -> ExitCode {
                         i += 1;
                     }
                     other if other.starts_with("--") => {
-                        eprintln!("Error: unknown flag '{other}' for 'eval'.\nWhy: unrecognized option.\nFix: valid flags are --quant, --experts, --split, --suite, --think, --math, --pairs, --code, --anvil, --max-tokens, --save-outcomes, --compare, --compare-files, --alpha, --comparisons, --json.");
+                        eprintln!("Error: unknown flag '{other}' for 'eval'.\nWhy: unrecognized option.\nFix: valid flags are --quant, --experts, --split, --suite, --think, --math, --reasoning, --pairs, --code, --anvil, --max-tokens, --save-outcomes, --compare, --compare-files, --alpha, --comparisons, --json.");
                         return ExitCode::from(2);
                     }
                     other => dir_arg = Some(other.to_string()),
@@ -1625,6 +1634,7 @@ fn main() -> ExitCode {
                     split,
                     think,
                     math_count,
+                    reasoning_count,
                     pair_count,
                     code_count,
                     anvil_count,
@@ -1704,7 +1714,7 @@ fn main() -> ExitCode {
             }
             #[cfg(not(feature = "rocm"))]
             {
-                let _ = (dir_str, quant_str, experts_path, suite_path, split, save_outcomes, compare_path, alpha, comparisons, think, math_count, pair_count, code_count, anvil_count, max_tokens);
+                let _ = (dir_str, quant_str, experts_path, suite_path, split, save_outcomes, compare_path, alpha, comparisons, think, math_count, reasoning_count, pair_count, code_count, anvil_count, max_tokens);
                 eprintln!("Error: 'eval' requires a ROCm-enabled build.\nWhy: live 3B held-out evaluation runs on GPU (use '--compare-files <base.tsv> <cand.tsv>' for offline McNemar tests).\nFix: build and run in WSL2 Ubuntu 24.04 with 'cargo build --release --features rocm'.");
                 ExitCode::from(2)
             }
@@ -1720,6 +1730,7 @@ fn main() -> ExitCode {
             let mut save_cand_path: Option<PathBuf> = None;
             let mut cycles = 1usize;
             let mut train_math = 8usize;
+            let mut train_reasoning = 0usize;
             let mut train_offset = 0usize;
             let mut train_code = 4usize;
             let mut train_exact = 0usize;
@@ -1732,6 +1743,7 @@ fn main() -> ExitCode {
             let mut cpo_gamma = 0.5f32;
             let mut sft_weight = 0.10f32;
             let mut eval_math = 30usize;
+            let mut eval_reasoning = 0usize;
             let mut eval_pairs = 10usize;
             let mut eval_code = 15usize;
             let mut eval_anvil = 68usize;
@@ -1793,10 +1805,11 @@ fn main() -> ExitCode {
                         }
                         i += 2;
                     }
-                    "--cycles" | "--train-math" | "--train-offset" | "--train-code"
-                    | "--train-exact" | "--samples" | "--steps" | "--train-layers" | "--rank"
-                    | "--eval-math" | "--eval-pairs" | "--eval-code" | "--eval-anvil"
-                    | "--max-tokens" | "--comparisons" => {
+                    "--cycles" | "--train-math" | "--train-reasoning" | "--train-offset"
+                    | "--train-code" | "--train-exact" | "--samples" | "--steps"
+                    | "--train-layers" | "--rank" | "--eval-math" | "--eval-reasoning"
+                    | "--eval-pairs" | "--eval-code" | "--eval-anvil" | "--max-tokens"
+                    | "--comparisons" => {
                         let min = match flag {
                             "--cycles" | "--samples" | "--steps" | "--train-layers" | "--rank"
                             | "--max-tokens" | "--comparisons" => 1,
@@ -1812,6 +1825,7 @@ fn main() -> ExitCode {
                         match flag {
                             "--cycles" => cycles = val,
                             "--train-math" => train_math = val,
+                            "--train-reasoning" => train_reasoning = val,
                             "--train-offset" => train_offset = val,
                             "--train-code" => train_code = val,
                             "--train-exact" => train_exact = val,
@@ -1820,6 +1834,7 @@ fn main() -> ExitCode {
                             "--train-layers" => train_layers = val,
                             "--rank" => rank = val.clamp(1, 64),
                             "--eval-math" => eval_math = val,
+                            "--eval-reasoning" => eval_reasoning = val,
                             "--eval-pairs" => eval_pairs = val,
                             "--eval-code" => eval_code = val,
                             "--eval-anvil" => eval_anvil = val.min(135),
@@ -1908,6 +1923,7 @@ fn main() -> ExitCode {
                         quant,
                         self_play: SelfPlayOptions {
                             math_tasks: train_math,
+                            reasoning_tasks: train_reasoning,
                             train_math_offset: train_offset,
                             rust_tasks: train_code,
                             exact_code_tasks: train_exact,
@@ -1927,6 +1943,7 @@ fn main() -> ExitCode {
                             ..LoraTrainOptions::default()
                         },
                         eval_math,
+                        eval_reasoning,
                         eval_pairs,
                         eval_code,
                         eval_anvil,
@@ -2009,10 +2026,10 @@ fn main() -> ExitCode {
             {
                 let _ = (
                     dir_str, quant_str, experts_path, baseline_path, suite_path, load_traces_path,
-                    save_traces_path, save_cand_path, cycles, train_math, train_offset, train_code,
-                    train_exact, samples, steps, train_layers, rank, lr, cpo_beta, cpo_gamma, sft_weight,
-                    eval_math, eval_pairs, eval_code, eval_anvil, max_tokens, alpha, comparisons,
-                    kl_budget, think,
+                    save_traces_path, save_cand_path, cycles, train_math, train_reasoning,
+                    train_offset, train_code, train_exact, samples, steps, train_layers, rank, lr,
+                    cpo_beta, cpo_gamma, sft_weight, eval_math, eval_reasoning, eval_pairs,
+                    eval_code, eval_anvil, max_tokens, alpha, comparisons, kl_budget, think,
                 );
                 eprintln!("Error: 'self-improve' requires a ROCm-enabled build.\nWhy: self-play trace collection and GPU LoRA training run on AMD ROCm.\nFix: build and run in WSL2 Ubuntu 24.04 with 'cargo build --release --features rocm'.");
                 ExitCode::from(2)

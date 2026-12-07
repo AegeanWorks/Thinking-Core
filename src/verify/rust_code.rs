@@ -275,6 +275,36 @@ mod tests {
     }
 }"#,
         },
+        RustCodeTask {
+            id: "rust-fix-sliding-max",
+            prompt: "Fix the bug in this Rust function so `pub fn max_window_sum(nums: &[i32], k: usize) -> Option<i32>` returns the maximum sum of any contiguous window of length `k` (or `None` if `k == 0 || k > nums.len()`):\n```rust\npub fn max_window_sum(nums: &[i32], k: usize) -> Option<i32> {\n    if k == 0 || k > nums.len() { return None; }\n    let mut best = 0;\n    for w in nums.windows(k) {\n        let s: i32 = w.iter().sum();\n        if s > best { best = s; }\n    }\n    Some(best)\n}\n```\nReply with only the fixed Rust code.",
+            test_harness: r#"#[cfg(test)]
+mod tests { use super::*; #[test] fn t() { assert_eq!(max_window_sum(&[-5, -2, -8, -1], 2), Some(-7)); assert_eq!(max_window_sum(&[1, 4, 2, 9], 2), Some(11)); assert_eq!(max_window_sum(&[1], 2), None); } }"#,
+        },
+        RustCodeTask {
+            id: "rust-fix-binary-search-overflow",
+            prompt: "Fix the bug in this Rust function so `pub fn find_exact(sorted: &[i32], target: i32) -> Option<usize>` returns `Some(idx)` when `target` is present and `None` otherwise (including empty slices and target < sorted[0]):\n```rust\npub fn find_exact(sorted: &[i32], target: i32) -> Option<usize> {\n    let mut lo = 0usize;\n    let mut hi = sorted.len() - 1;\n    while lo <= hi {\n        let mid = lo + (hi - lo) / 2;\n        if sorted[mid] == target { return Some(mid); }\n        if sorted[mid] < target { lo = mid + 1; } else { hi = mid - 1; }\n    }\n    None\n}\n```\nReply with only the fixed Rust code.",
+            test_harness: r#"#[cfg(test)]
+mod tests { use super::*; #[test] fn t() { assert_eq!(find_exact(&[], 1), None); assert_eq!(find_exact(&[5, 10, 15], 1), None); assert_eq!(find_exact(&[5, 10, 15], 10), Some(1)); } }"#,
+        },
+        RustCodeTask {
+            id: "rust-partition-even-odd",
+            prompt: "Write a Rust function `pub fn partition_parity(nums: &[i32]) -> (Vec<i32>, Vec<i32>)` returning `(evens, odds)` preserving original relative order. Reply with only the Rust code.",
+            test_harness: r#"#[cfg(test)]
+mod tests { use super::*; #[test] fn t() { assert_eq!(partition_parity(&[3, 2, 5, 4, 0]), (vec![2, 4, 0], vec![3, 5])); } }"#,
+        },
+        RustCodeTask {
+            id: "rust-most-frequent-byte",
+            prompt: "Write a Rust function `pub fn mode_byte(bytes: &[u8]) -> Option<u8>` returning the most frequent byte in `bytes` (breaking ties by smallest byte value), or `None` if empty. Reply with only the Rust code.",
+            test_harness: r#"#[cfg(test)]
+mod tests { use super::*; #[test] fn t() { assert_eq!(mode_byte(b"bbcaa"), Some(b'a')); assert_eq!(mode_byte(b""), None); } }"#,
+        },
+        RustCodeTask {
+            id: "rust-rotate-right",
+            prompt: "Write a Rust function `pub fn rotate_vec_right(nums: &[i32], k: usize) -> Vec<i32>` returning a new Vec rotated right by `k` positions (handling `k >= nums.len()` and empty slices). Reply with only the Rust code.",
+            test_harness: r#"#[cfg(test)]
+mod tests { use super::*; #[test] fn t() { assert_eq!(rotate_vec_right(&[1, 2, 3, 4, 5], 7), vec![4, 5, 1, 2, 3]); assert_eq!(rotate_vec_right(&[], 3), vec![]); } }"#,
+        },
     ]
 }
 
@@ -340,6 +370,36 @@ mod tests { use super::*; #[test] fn t() { assert_eq!(parse_kv(" host = a=b "), 
             prompt: "Write a Rust function `pub fn prefix_sums(nums: &[i64]) -> Vec<i64>` returning the running cumulative sums (`prefix_sums(&[1, 2, 3]) == vec![1, 3, 6]`). Reply with only the Rust code.",
             test_harness: r#"#[cfg(test)]
 mod tests { use super::*; #[test] fn t() { assert_eq!(prefix_sums(&[1, 2, 3]), vec![1, 3, 6]); assert_eq!(prefix_sums(&[]), vec![]); } }"#,
+        },
+        RustCodeTask {
+            id: "test-rust-fix-running-max",
+            prompt: "Fix the bug in this Rust function so `pub fn running_max(nums: &[i32]) -> Vec<i32>` returns the cumulative maximum at each index (working for all-negative slices too):\n```rust\npub fn running_max(nums: &[i32]) -> Vec<i32> {\n    let mut best = 0;\n    nums.iter().map(|&x| { if x > best { best = x; } best }).collect()\n}\n```\nReply with only the fixed Rust code.",
+            test_harness: r#"#[cfg(test)]
+mod tests { use super::*; #[test] fn t() { assert_eq!(running_max(&[-5, -2, -8, -1]), vec![-5, -2, -2, -1]); assert_eq!(running_max(&[]), vec![]); } }"#,
+        },
+        RustCodeTask {
+            id: "test-rust-fix-slice-tail",
+            prompt: "Fix the bug in this Rust function so `pub fn last_n<'a>(nums: &'a [i32], n: usize) -> &'a [i32]` returns the last `n` elements (or all of `nums` if `n >= nums.len()`):\n```rust\npub fn last_n<'a>(nums: &'a [i32], n: usize) -> &'a [i32] {\n    &nums[nums.len() - n..]\n}\n```\nReply with only the fixed Rust code.",
+            test_harness: r#"#[cfg(test)]
+mod tests { use super::*; #[test] fn t() { assert_eq!(last_n(&[1, 2, 3], 2), &[2, 3]); assert_eq!(last_n(&[1, 2], 5), &[1, 2]); assert_eq!(last_n(&[], 1), &[]); } }"#,
+        },
+        RustCodeTask {
+            id: "test-rust-interleave",
+            prompt: "Write a Rust function `pub fn interleave(a: &[i32], b: &[i32]) -> Vec<i32>` alternating elements from `a` and `b`, appending any remaining tail from the longer slice. Reply with only the Rust code.",
+            test_harness: r#"#[cfg(test)]
+mod tests { use super::*; #[test] fn t() { assert_eq!(interleave(&[1, 3, 5], &[2, 4]), vec![1, 2, 3, 4, 5]); assert_eq!(interleave(&[], &[9]), vec![9]); } }"#,
+        },
+        RustCodeTask {
+            id: "test-rust-count-inversions",
+            prompt: "Write a Rust function `pub fn count_inversions(nums: &[i32]) -> usize` counting pairs `(i, j)` with `i < j` and `nums[i] > nums[j]`. Reply with only the Rust code.",
+            test_harness: r#"#[cfg(test)]
+mod tests { use super::*; #[test] fn t() { assert_eq!(count_inversions(&[3, 1, 2]), 2); assert_eq!(count_inversions(&[1, 2, 3]), 0); } }"#,
+        },
+        RustCodeTask {
+            id: "test-rust-parse-csv-ints",
+            prompt: "Write a Rust function `pub fn parse_csv_ints(s: &str) -> Option<Vec<i32>>` parsing comma-separated trimmed integers (returning `Some(vec![])` for whitespace-only input, `None` if any item is invalid). Reply with only the Rust code.",
+            test_harness: r#"#[cfg(test)]
+mod tests { use super::*; #[test] fn t() { assert_eq!(parse_csv_ints(" 1, -2 , 3 "), Some(vec![1, -2, 3])); assert_eq!(parse_csv_ints("   "), Some(vec![])); assert_eq!(parse_csv_ints("1, x"), None); } }"#,
         },
     ]
 }
@@ -408,10 +468,10 @@ mod tests { use super::*; #[test] fn t() { assert_eq!(count_greater(&[1, 5, 3, 7
 mod tests { use super::*; #[test] fn t() { assert_eq!(min_max(&[4, -1, 9, 2]), Some((-1, 9))); assert_eq!(min_max(&[]), None); } }"#,
         },
         RustCodeTask {
-            id: "train-rust-reverse-words",
-            prompt: "Write a Rust function `pub fn reverse_words(s: &str) -> String` reversing the order of whitespace-separated words joined by single spaces. Reply with only the Rust code.",
+            id: "train-rust-join-nonempty",
+            prompt: "Write a Rust function `pub fn join_nonempty(parts: &[&str], sep: &str) -> String` joining all trimmed non-empty strings in `parts` with `sep`. Reply with only the Rust code.",
             test_harness: r#"#[cfg(test)]
-mod tests { use super::*; #[test] fn t() { assert_eq!(reverse_words("  hello   world  rust "), "rust world hello"); assert_eq!(reverse_words("   "), ""); } }"#,
+mod tests { use super::*; #[test] fn t() { assert_eq!(join_nonempty(&[" a ", "", "  ", "b"], ","), "a,b"); assert_eq!(join_nonempty(&["  "], "-"), ""); } }"#,
         },
         RustCodeTask {
             id: "train-rust-sort-by-abs",
@@ -454,6 +514,42 @@ mod tests { use super::*; #[test] fn t() { assert_eq!(split_colon(" a : b:c "), 
             prompt: "Write a Rust function `pub fn sum_positive(nums: &[i64]) -> i64` returning the sum of all strictly positive numbers in `nums`. Reply with only the Rust code.",
             test_harness: r#"#[cfg(test)]
 mod tests { use super::*; #[test] fn t() { assert_eq!(sum_positive(&[-3, 0, 4, -1, 6]), 10); assert_eq!(sum_positive(&[-2, -5]), 0); } }"#,
+        },
+        RustCodeTask {
+            id: "train-rust-fix-min-val",
+            prompt: "Fix the bug in this Rust function so `pub fn min_val(nums: &[i32]) -> Option<i32>` returns the minimum value (working for all-positive slices too):\n```rust\npub fn min_val(nums: &[i32]) -> Option<i32> {\n    if nums.is_empty() { return None; }\n    let mut best = 0;\n    for &x in nums { if x < best { best = x; } }\n    Some(best)\n}\n```\nReply with only the fixed Rust code.",
+            test_harness: r#"#[cfg(test)]
+mod tests { use super::*; #[test] fn t() { assert_eq!(min_val(&[10, 4, 7]), Some(4)); assert_eq!(min_val(&[]), None); } }"#,
+        },
+        RustCodeTask {
+            id: "train-rust-fix-take-prefix",
+            prompt: "Fix the bug in this Rust function so `pub fn first_n<'a>(nums: &'a [i32], n: usize) -> &'a [i32]` returns the first `n` elements without panicking when `n > nums.len()`:\n```rust\npub fn first_n<'a>(nums: &'a [i32], n: usize) -> &'a [i32] {\n    &nums[..n]\n}\n```\nReply with only the fixed Rust code.",
+            test_harness: r#"#[cfg(test)]
+mod tests { use super::*; #[test] fn t() { assert_eq!(first_n(&[1, 2, 3], 2), &[1, 2]); assert_eq!(first_n(&[1, 2], 5), &[1, 2]); } }"#,
+        },
+        RustCodeTask {
+            id: "train-rust-fix-checked-mul",
+            prompt: "Fix the bug in this Rust function so `pub fn checked_product(nums: &[i64]) -> Option<i64>` returns `None` on overflow instead of panicking:\n```rust\npub fn checked_product(nums: &[i64]) -> Option<i64> {\n    Some(nums.iter().product())\n}\n```\nReply with only the fixed Rust code.",
+            test_harness: r#"#[cfg(test)]
+mod tests { use super::*; #[test] fn t() { assert_eq!(checked_product(&[2, 3, 4]), Some(24)); assert_eq!(checked_product(&[i64::MAX, 2]), None); } }"#,
+        },
+        RustCodeTask {
+            id: "train-rust-dedup-adjacent",
+            prompt: "Write a Rust function `pub fn dedup_adjacent(nums: &[i32]) -> Vec<i32>` removing only consecutive duplicate elements. Reply with only the Rust code.",
+            test_harness: r#"#[cfg(test)]
+mod tests { use super::*; #[test] fn t() { assert_eq!(dedup_adjacent(&[1, 1, 2, 1, 1, 3]), vec![1, 2, 1, 3]); assert_eq!(dedup_adjacent(&[]), vec![]); } }"#,
+        },
+        RustCodeTask {
+            id: "train-rust-count-words",
+            prompt: "Write a Rust function `pub fn word_count(s: &str) -> usize` returning the number of whitespace-separated words in `s`. Reply with only the Rust code.",
+            test_harness: r#"#[cfg(test)]
+mod tests { use super::*; #[test] fn t() { assert_eq!(word_count("  one   two\tthree\n"), 3); assert_eq!(word_count("   "), 0); } }"#,
+        },
+        RustCodeTask {
+            id: "train-rust-index-of-max",
+            prompt: "Write a Rust function `pub fn argmax(nums: &[i32]) -> Option<usize>` returning the first index of the maximum element in `nums`, or `None` if empty. Reply with only the Rust code.",
+            test_harness: r#"#[cfg(test)]
+mod tests { use super::*; #[test] fn t() { assert_eq!(argmax(&[3, 9, 4, 9]), Some(1)); assert_eq!(argmax(&[]), None); } }"#,
         },
     ]
 }

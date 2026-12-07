@@ -556,6 +556,7 @@ pub struct SelfImproveCycleOptions {
     pub self_play: SelfPlayOptions,
     pub lora: LoraTrainOptions,
     pub eval_math: usize,
+    pub eval_reasoning: usize,
     pub eval_pairs: usize,
     pub eval_code: usize,
     pub eval_anvil: usize,
@@ -574,6 +575,7 @@ impl Default for SelfImproveCycleOptions {
             self_play: SelfPlayOptions::default(),
             lora: LoraTrainOptions::default(),
             eval_math: 30,
+            eval_reasoning: 0,
             eval_pairs: 10,
             eval_code: 15,
             eval_anvil: 68,
@@ -660,6 +662,7 @@ pub fn run_self_improve_cycle(
         split: EvalSplit::Validation,
         think: opts.self_play.think,
         math_count: opts.eval_math,
+        reasoning_count: opts.eval_reasoning,
         pair_count: opts.eval_pairs,
         code_count: opts.eval_code,
         anvil_count: opts.eval_anvil,
@@ -873,6 +876,7 @@ pub fn run_continuous_self_improve(
         split: EvalSplit::Validation,
         think: opts.self_play.think,
         math_count: opts.eval_math,
+        reasoning_count: opts.eval_reasoning,
         pair_count: opts.eval_pairs,
         code_count: opts.eval_code,
         anvil_count: opts.eval_anvil,
@@ -909,6 +913,7 @@ pub fn run_continuous_self_improve(
 
     for cycle in 1..=total_cycles {
         if opts.self_play.math_tasks > 0
+            || opts.self_play.reasoning_tasks > 0
             || opts.self_play.rust_tasks > 0
             || opts.self_play.exact_code_tasks > 0
         {

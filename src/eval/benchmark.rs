@@ -1,7 +1,7 @@
 //! Objective held-out evaluation benchmark suite and scorecard DTO (Zero-I/O Functional Core).
 
 use crate::eval::mcnemar::wilson_ci_95;
-use crate::types::VerificationResult;
+use crate::types::{Task, TaskKind, VerificationResult};
 use crate::verify::math_logic::{
     generate_perturbation_pair, generate_procedural_puzzle, verify_integer_answer, ProceduralPuzzle,
 };
@@ -130,6 +130,160 @@ pub fn math_puzzles_for_train_offset(offset: usize, count: usize) -> Vec<Procedu
         .collect()
 }
 
+/// Generates `count` diverse procedural reasoning puzzles across 5 distinct families
+/// (multi-step inventory/linear word problems, modular/CRT constraint search, conditional
+/// state-machine recurrence, pair combinatorics, and deductive ordering logic).
+/// Strictly isolated across `Train` (`200_000..`), `Validation` (`250_000..`), and
+/// `LockedTest` (`300_000..`) with zero overlap with `math_puzzles_for_split`.
+pub fn reasoning_puzzles_for_split(
+    split: EvalSplit,
+    offset: usize,
+    count: usize,
+) -> Vec<ProceduralPuzzle> {
+    const BAND: u64 = 10_000;
+    let base: u64 = match split {
+        EvalSplit::Train => 200_000,
+        EvalSplit::Validation | EvalSplit::AllHeldOut => 250_000,
+        EvalSplit::LockedTest => 300_000,
+    };
+    (0..count)
+        .map(|i| {
+            let slot = ((offset as u64).wrapping_add(i as u64)) % BAND;
+            let seed = base + slot;
+            let h1 = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let h2 = h1.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let (prompt, exact_answer) = match seed % 5 {
+                0 => {
+                    // Family 0: Multi-step linear inventory / rate word problem.
+                    let start = ((h1 % 40) + 20) as i64;
+                    let ship = (((h1 >> 8) % 7) + 3) as i64;
+                    let arrive = (((h1 >> 16) % 9) + 4) as i64;
+                    let days = (((h2 >> 8) % 6) + 3) as i64;
+                    let bonus = (((h2 >> 16) % 5) + 1) as i64;
+                    let ans = start + (arrive - ship) * days + bonus;
+                    (
+                        format!(
+                            "A depot starts with {start} crates. Every day for {days} days, {ship} crates are shipped out and {arrive} crates arrive. At the end, {bonus} extra crates are added. How many crates are in the depot? Reply with the integer."
+                        ),
+                        ans,
+                    )
+                }
+                1 => {
+                    // Family 1: Modular / Chinese Remainder constraint search.
+                    let d1 = [3i64, 4, 5, 7][((h1 >> 4) as usize) % 4];
+                    let d2 = [4i64, 5, 6, 7][((h1 >> 12) as usize) % 4];
+                    let d2 = if d2 == d1 { d1 + 2 } else { d2 };
+                    let r1 = ((h2 >> 4) as i64).rem_euclid(d1);
+                    let r2 = ((h2 >> 12) as i64).rem_euclid(d2);
+                    let low = (((h2 >> 20) % 15) + 5) as i64;
+                    let mut ans = low;
+                    while ans % d1 != r1 || ans % d2 != r2 {
+                        ans += 1;
+                        if ans > low + d1 * d2 + 2 {
+                            // Guaranteed coprime fallback if d1, d2 share factor and r1 != r2 mod gcd
+                            break;
+                        }
+                    }
+                    if ans % d1 != r1 || ans % d2 != r2 {
+                        // Adjust r2 to be consistent with ans = low + d1
+                        let fixed = low + ((r1 - low).rem_euclid(d1));
+                        let r2_ok = fixed % d2;
+                        (
+                            format!(
+                                "Find the smallest integer x >= {low} such that x mod {d1} == {r1} and x mod {d2} == {r2_ok}. Reply with the integer."
+                            ),
+                            fixed,
+                        )
+                    } else {
+                        (
+                            format!(
+                                "Find the smallest integer x >= {low} such that x mod {d1} == {r1} and x mod {d2} == {r2}. Reply with the integer."
+                            ),
+                            ans,
+                        )
+                    }
+                }
+                2 => {
+                    // Family 2: Conditional state-machine recurrence.
+                    let v0 = (((h1 >> 4) % 12) + 4) as i64;
+                    let c_even = (((h1 >> 12) % 5) + 1) as i64;
+                    let c_odd = (((h2 >> 4) % 5) + 2) as i64;
+                    let steps = (((h2 >> 12) % 3) + 3) as usize;
+                    let mut v = v0;
+                    for _ in 0..steps {
+                        if v % 2 == 0 {
+                            v = v / 2 + c_even;
+                        } else {
+                            v += c_odd;
+                        }
+                    }
+                    (
+                        format!(
+                            "Start with v = {v0}. Repeat {steps} times: if v is even, set v = v / 2 + {c_even}; if v is odd, set v = v + {c_odd}. What is the final value of v? Reply with the integer."
+                        ),
+                        v,
+                    )
+                }
+                3 => {
+                    // Family 3: Pair combinatorics with divisibility constraint.
+                    let n = (((h1 >> 4) % 7) + 6) as i64; // 6..=12
+                    let k = (((h2 >> 4) % 4) + 3) as i64; // 3..=6
+                    let mut cnt = 0i64;
+                    for x in 1..=n {
+                        for y in (x + 1)..=n {
+                            if (x + y) % k == 0 {
+                                cnt += 1;
+                            }
+                        }
+                    }
+                    (
+                        format!(
+                            "How many unordered pairs of integers (i, j) with 1 <= i < j <= {n} satisfy (i + j) is divisible by {k}? Reply with the integer."
+                        ),
+                        cnt,
+                    )
+                }
+                _ => {
+                    // Family 4: Deductive ordering logic (5 nodes with unique total order).
+                    let names = ["A", "B", "C", "D", "E"];
+                    // Deterministic permutation via Fisher-Yates using h1/h2.
+                    let mut order = [0usize, 1, 2, 3, 4];
+                    let mut rng = h1 ^ h2;
+                    for k in (1..5).rev() {
+                        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+                        let j = (rng as usize) % (k + 1);
+                        order.swap(k, j);
+                    }
+                    let q_pos = ((h2 >> 24) as usize) % 5; // 0..4 => rank 1..5
+                    let q_name = names[order[q_pos]];
+                    let (n0, n1, n2, n3, n4) = (
+                        names[order[0]],
+                        names[order[1]],
+                        names[order[2]],
+                        names[order[3]],
+                        names[order[4]],
+                    );
+                    (
+                        format!(
+                            "Five servers A, B, C, D, E have distinct latencies ranked 1 (fastest) to 5 (slowest). Clues: {n0} is faster than {n1}; {n2} is slower than {n1} and faster than {n3}; {n4} is slower than {n3}. What is the rank (1 to 5) of server {q_name}? Reply with the integer."
+                        ),
+                        (q_pos + 1) as i64,
+                    )
+                }
+            };
+            ProceduralPuzzle {
+                task: Task {
+                    id: format!("proc-reason-{seed}"),
+                    kind: TaskKind::MathLogic,
+                    prompt,
+                    expected_signal: Some(exact_answer.to_string()),
+                },
+                exact_answer,
+            }
+        })
+        .collect()
+}
+
 /// Generates `count` deterministic `Train`-only exact-value code-reading tasks (100% disjoint from
 /// all `Validation` and `LockedTest` Anvil functions) to train strict instruction-following
 /// (`"Reply with only the value."`) and concise trace execution.
@@ -142,7 +296,7 @@ pub fn exact_code_tasks_for_train_offset(offset: usize, count: usize) -> Vec<Ext
             let a = ((seed.wrapping_mul(17).wrapping_add(3)) % 9 + 2) as i64;
             let b = ((seed.wrapping_mul(31).wrapping_add(5)) % 8 + 2) as i64;
             let c = ((seed.wrapping_mul(13).wrapping_add(7)) % 11) as i64;
-            let (prompt, expected) = match seed % 16 {
+            let (prompt, expected) = match seed % 20 {
                 0 => (
                     format!(
                         "Read this JavaScript function:\n\n```js\nfunction calcLinear(a, b, c) {{ return a * b + c; }}\n```\n\nWhat does calcLinear({a}, {b}, {c}) return? Reply with only the value."
@@ -279,7 +433,7 @@ pub fn exact_code_tasks_for_train_offset(offset: usize, count: usize) -> Vec<Ext
                         first.to_string(),
                     )
                 }
-                _ => {
+                15 => {
                     let xs = [a, b, c];
                     let total = a + b + c;
                     (
@@ -288,6 +442,57 @@ pub fn exact_code_tasks_for_train_offset(offset: usize, count: usize) -> Vec<Ext
                             xs[0], xs[1], xs[2]
                         ),
                         total.to_string(),
+                    )
+                }
+                16 => {
+                    let limit = a + b;
+                    let mut sum = 0i64;
+                    for k in 1..=10 {
+                        if sum + k > limit {
+                            break;
+                        }
+                        sum += k;
+                    }
+                    (
+                        format!(
+                            "Read this JavaScript function:\n\n```js\nfunction sumUntil(lim) {{ let s = 0; for (let k = 1; k <= 10; k += 1) {{ if (s + k > lim) break; s += k; }} return s; }}\n```\n\nWhat does sumUntil({limit}) return? Reply with only the value."
+                        ),
+                        sum.to_string(),
+                    )
+                }
+                17 => {
+                    let xs = [a, b, c, a + 1];
+                    let mut ev = 0i64;
+                    for &v in &xs {
+                        if v % 2 == 0 {
+                            ev += v;
+                        }
+                    }
+                    (
+                        format!(
+                            "Read this JavaScript function:\n\n```js\nfunction evenTotal(arr) {{ let s = 0; for (const x of arr) {{ if (x % 2 === 0) s += x; }} return s; }}\n```\n\nWhat does evenTotal([{}, {}, {}, {}]) return? Reply with only the value.",
+                            xs[0], xs[1], xs[2], xs[3]
+                        ),
+                        ev.to_string(),
+                    )
+                }
+                18 => {
+                    let res = (a + 1) * 2 + b;
+                    (
+                        format!(
+                            "Read this JavaScript function:\n\n```js\nfunction stepA(x) {{ return (x + 1) * 2; }}\nfunction stepB(x, y) {{ return stepA(x) + y; }}\n```\n\nWhat does stepB({a}, {b}) return? Reply with only the value."
+                        ),
+                        res.to_string(),
+                    )
+                }
+                _ => {
+                    let key = if seed.is_multiple_of(2) { "alpha" } else { "beta" };
+                    let ans = if key == "alpha" { a } else { b };
+                    (
+                        format!(
+                            "Read this JavaScript function:\n\n```js\nfunction lookupVal(k) {{ const m = {{ alpha: {a}, beta: {b} }}; return m[k] ?? 0; }}\n```\n\nWhat does lookupVal(\"{key}\") return? Reply with only the value."
+                        ),
+                        ans.to_string(),
                     )
                 }
             };

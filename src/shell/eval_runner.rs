@@ -200,8 +200,8 @@ pub mod rocm_eval {
     use crate::engine::self_improve::kl_divergence_logits;
     use crate::eval::benchmark::{
         anvil_tasks_for_split, math_puzzles_for_split, parse_external_suite_jsonl,
-        perturbation_pairs_for_split, strip_think_block, verify_math_response, EvalScorecard,
-        EvalSplit, ExternalTaskKind, CANARY_PROMPTS,
+        perturbation_pairs_for_split, reasoning_puzzles_for_split, strip_think_block,
+        verify_math_response, EvalScorecard, EvalSplit, ExternalTaskKind, CANARY_PROMPTS,
     };
     use crate::model::tokenizer::{format_smollm3_chat, BpeTokenizer};
     use crate::shell::gpu_train::restore_experts;
@@ -218,6 +218,7 @@ pub mod rocm_eval {
         pub split: EvalSplit,
         pub think: bool,
         pub math_count: usize,
+        pub reasoning_count: usize,
         pub pair_count: usize,
         pub code_count: usize,
         pub anvil_count: usize,
@@ -538,7 +539,7 @@ pub mod rocm_eval {
         let mut caches = model.new_gpu_kv_caches(max_seq)?;
         let mut ws = GpuWorkspace::allocate(&model.config, 512)?;
         let max_batch = [
-            opts.math_count,
+            opts.math_count + opts.reasoning_count,
             opts.pair_count.saturating_mul(2),
             opts.code_count,
             anvil_tasks.len(),
@@ -581,7 +582,10 @@ pub mod rocm_eval {
         let mut truncated_thoughts = 0usize;
         let mut failures = Vec::new();
         let mut outcomes: Vec<(String, bool)> = Vec::new();
-        let puzzles = math_puzzles_for_split(opts.split, opts.math_count);
+        let mut puzzles = math_puzzles_for_split(opts.split, opts.math_count);
+        if opts.reasoning_count > 0 {
+            puzzles.extend(reasoning_puzzles_for_split(opts.split, 0, opts.reasoning_count));
+        }
         let pairs = perturbation_pairs_for_split(opts.split, opts.pair_count);
         let rust_tasks: Vec<_> = rust_tasks_for_split(opts.split)
             .into_iter()

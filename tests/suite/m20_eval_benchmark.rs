@@ -46,7 +46,7 @@ fn held_out_suites_are_disjoint_and_scorecard_formats_valid_json() {
     assert_ne!(pairs[0].0.task.prompt, pairs[0].1.task.prompt);
 
     let tasks = held_out_rust_tasks();
-    assert_eq!(tasks.len(), 15);
+    assert_eq!(tasks.len(), 20);
     let src = assemble_test_source("pub fn dummy() {}", tasks[0].test_harness);
     assert!(src.contains("#[cfg(test)]"));
 
@@ -191,7 +191,7 @@ fn wilson_newcombe_bonferroni_three_way_splits_and_jsonl_suite_parser() {
     let r_train = rust_tasks_for_split(EvalSplit::Train);
     let r_val = rust_tasks_for_split(EvalSplit::Validation);
     let r_test = rust_tasks_for_split(EvalSplit::LockedTest);
-    assert_eq!((r_train.len(), r_val.len(), r_test.len()), (18, 15, 10));
+    assert_eq!((r_train.len(), r_val.len(), r_test.len()), (24, 20, 15));
     let s_train: HashSet<_> = r_train.iter().map(|t| t.id).collect();
     let s_val: HashSet<_> = r_val.iter().map(|t| t.id).collect();
     let s_test: HashSet<_> = r_test.iter().map(|t| t.id).collect();
@@ -303,13 +303,30 @@ fn audit_regressions_mcnemar_benchmark_and_rust_extraction() {
     assert_eq!(max_off_batch.len(), 5);
 
     // 8. Train-only exact-value code-reading tasks are deterministic and 100% disjoint from Anvil.
-    use thinking_core::eval::benchmark::exact_code_tasks_for_train_offset;
-    let train_exact = exact_code_tasks_for_train_offset(0, 32);
-    assert_eq!(train_exact.len(), 32);
-    assert_eq!(train_exact, exact_code_tasks_for_train_offset(0, 32));
+    use thinking_core::eval::benchmark::{
+        exact_code_tasks_for_train_offset, reasoning_puzzles_for_split,
+    };
+    let train_exact = exact_code_tasks_for_train_offset(0, 40);
+    assert_eq!(train_exact.len(), 40);
+    assert_eq!(train_exact, exact_code_tasks_for_train_offset(0, 40));
     for t in &train_exact {
         assert!(!v_ids.contains(t.id.as_str()));
         assert!(!t_ids.contains(t.id.as_str()));
         assert!(!t.expected.is_empty());
     }
+
+    // 9. 5-family procedural reasoning suite is deterministic and 100% disjoint across 3 splits.
+    let reas_tr = reasoning_puzzles_for_split(EvalSplit::Train, 0, 25);
+    let reas_va = reasoning_puzzles_for_split(EvalSplit::Validation, 0, 25);
+    let reas_te = reasoning_puzzles_for_split(EvalSplit::LockedTest, 0, 25);
+    assert_eq!(reas_tr, reasoning_puzzles_for_split(EvalSplit::Train, 0, 25));
+    let r_tr_ids: HashSet<_> = reas_tr.iter().map(|p| p.task.id.as_str()).collect();
+    let r_va_ids: HashSet<_> = reas_va.iter().map(|p| p.task.id.as_str()).collect();
+    let r_te_ids: HashSet<_> = reas_te.iter().map(|p| p.task.id.as_str()).collect();
+    assert!(r_tr_ids.is_disjoint(&r_va_ids) && r_tr_ids.is_disjoint(&r_te_ids) && r_va_ids.is_disjoint(&r_te_ids));
+    assert!(reas_tr.iter().any(|p| p.task.prompt.contains("depot")));
+    assert!(reas_tr.iter().any(|p| p.task.prompt.contains("mod")));
+    assert!(reas_tr.iter().any(|p| p.task.prompt.contains("Repeat")));
+    assert!(reas_tr.iter().any(|p| p.task.prompt.contains("unordered pairs")));
+    assert!(reas_tr.iter().any(|p| p.task.prompt.contains("Five servers")));
 }
