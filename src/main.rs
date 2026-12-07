@@ -1545,7 +1545,7 @@ fn main() -> ExitCode {
                             eprintln!("Error: '--pairs' requires an integer.\nWhy: invalid pair count.\nFix: pass e.g. '--pairs 10'.");
                             return ExitCode::from(2);
                         };
-                        pair_count = n.min(50);
+                        pair_count = n.min(100);
                         i += 1;
                     }
                     "--code" => {
@@ -1553,7 +1553,7 @@ fn main() -> ExitCode {
                             eprintln!("Error: '--code' requires an integer.\nWhy: invalid coding task count.\nFix: pass e.g. '--code 15'.");
                             return ExitCode::from(2);
                         };
-                        code_count = n.min(25);
+                        code_count = n.min(30);
                         i += 1;
                     }
                     "--anvil" => {

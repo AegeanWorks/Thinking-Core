@@ -305,6 +305,36 @@ mod tests { use super::*; #[test] fn t() { assert_eq!(mode_byte(b"bbcaa"), Some(
             test_harness: r#"#[cfg(test)]
 mod tests { use super::*; #[test] fn t() { assert_eq!(rotate_vec_right(&[1, 2, 3, 4, 5], 7), vec![4, 5, 1, 2, 3]); assert_eq!(rotate_vec_right(&[], 3), vec![]); } }"#,
         },
+        RustCodeTask {
+            id: "rust-top-k-sorted",
+            prompt: "Write a Rust function `pub fn top_k_desc(nums: &[i32], k: usize) -> Vec<i32>` returning the `k` largest elements of `nums` in descending order (fewer if `nums.len() < k`). Reply with only the Rust code.",
+            test_harness: r#"#[cfg(test)]
+mod tests { use super::*; #[test] fn t() { assert_eq!(top_k_desc(&[3, 1, 9, 4, 9], 3), vec![9, 9, 4]); assert_eq!(top_k_desc(&[2], 5), vec![2]); } }"#,
+        },
+        RustCodeTask {
+            id: "rust-snake-to-camel",
+            prompt: "Write a Rust function `pub fn snake_to_camel(s: &str) -> String` converting ASCII `\"hello_world_rust\"` to `\"helloWorldRust\"` (ignoring leading/trailing/repeated underscores). Reply with only the Rust code.",
+            test_harness: r#"#[cfg(test)]
+mod tests { use super::*; #[test] fn t() { assert_eq!(snake_to_camel("hello_world_rust"), "helloWorldRust"); assert_eq!(snake_to_camel("__a__b_"), "aB"); assert_eq!(snake_to_camel(""), ""); } }"#,
+        },
+        RustCodeTask {
+            id: "rust-window-averages",
+            prompt: "Write a Rust function `pub fn window_floor_avg(nums: &[i64], k: usize) -> Vec<i64>` returning the integer floor average `sum.div_euclid(k as i64)` for each contiguous window of length `k` (empty if `k == 0 || k > nums.len()`). Reply with only the Rust code.",
+            test_harness: r#"#[cfg(test)]
+mod tests { use super::*; #[test] fn t() { assert_eq!(window_floor_avg(&[1, 3, 5, 7], 2), vec![2, 4, 6]); assert_eq!(window_floor_avg(&[1, 2], 0), vec![]); } }"#,
+        },
+        RustCodeTask {
+            id: "rust-fix-char-index",
+            prompt: "Fix the bug in this Rust function so `pub fn nth_char(s: &str, idx: usize) -> Option<char>` works for UTF-8 strings without panicking:\n```rust\npub fn nth_char(s: &str, idx: usize) -> Option<char> {\n    Some(s.as_bytes()[idx] as char)\n}\n```\nReply with only the fixed Rust code.",
+            test_harness: r#"#[cfg(test)]
+mod tests { use super::*; #[test] fn t() { assert_eq!(nth_char("rust", 2), Some('s')); assert_eq!(nth_char("hi", 5), None); assert_eq!(nth_char("αβγ", 1), Some('β')); } }"#,
+        },
+        RustCodeTask {
+            id: "rust-counter-struct",
+            prompt: "Define `pub struct Counter { n: i64 }` with `pub fn new(start: i64) -> Self`, `pub fn inc(&mut self, by: i64)`, and `pub fn value(&self) -> i64`. Reply with only the Rust code.",
+            test_harness: r#"#[cfg(test)]
+mod tests { use super::*; #[test] fn t() { let mut c = Counter::new(5); c.inc(3); c.inc(-2); assert_eq!(c.value(), 6); } }"#,
+        },
     ]
 }
 
@@ -400,6 +430,36 @@ mod tests { use super::*; #[test] fn t() { assert_eq!(count_inversions(&[3, 1, 2
             prompt: "Write a Rust function `pub fn parse_csv_ints(s: &str) -> Option<Vec<i32>>` parsing comma-separated trimmed integers (returning `Some(vec![])` for whitespace-only input, `None` if any item is invalid). Reply with only the Rust code.",
             test_harness: r#"#[cfg(test)]
 mod tests { use super::*; #[test] fn t() { assert_eq!(parse_csv_ints(" 1, -2 , 3 "), Some(vec![1, -2, 3])); assert_eq!(parse_csv_ints("   "), Some(vec![])); assert_eq!(parse_csv_ints("1, x"), None); } }"#,
+        },
+        RustCodeTask {
+            id: "test-rust-group-len",
+            prompt: "Write a Rust function `pub fn longest_run(nums: &[i32]) -> usize` returning the length of the longest contiguous run of equal elements (`0` if empty). Reply with only the Rust code.",
+            test_harness: r#"#[cfg(test)]
+mod tests { use super::*; #[test] fn t() { assert_eq!(longest_run(&[1, 2, 2, 2, 3, 3]), 3); assert_eq!(longest_run(&[]), 0); } }"#,
+        },
+        RustCodeTask {
+            id: "test-rust-fix-div-zero",
+            prompt: "Fix the bug in this Rust function so `pub fn safe_ratio(a: i64, b: i64) -> Option<i64>` returns `None` when `b == 0` or on `i64::MIN / -1` overflow:\n```rust\npub fn safe_ratio(a: i64, b: i64) -> Option<i64> {\n    Some(a / b)\n}\n```\nReply with only the fixed Rust code.",
+            test_harness: r#"#[cfg(test)]
+mod tests { use super::*; #[test] fn t() { assert_eq!(safe_ratio(10, 2), Some(5)); assert_eq!(safe_ratio(10, 0), None); assert_eq!(safe_ratio(i64::MIN, -1), None); } }"#,
+        },
+        RustCodeTask {
+            id: "test-rust-intersect-sorted",
+            prompt: "Write a Rust function `pub fn intersect_sorted(a: &[i32], b: &[i32]) -> Vec<i32>` returning the unique sorted elements present in both sorted slices `a` and `b`. Reply with only the Rust code.",
+            test_harness: r#"#[cfg(test)]
+mod tests { use super::*; #[test] fn t() { assert_eq!(intersect_sorted(&[1, 2, 2, 4, 6], &[2, 2, 3, 6]), vec![2, 6]); assert_eq!(intersect_sorted(&[], &[1]), vec![]); } }"#,
+        },
+        RustCodeTask {
+            id: "test-rust-stack-struct",
+            prompt: "Define `pub struct MinStack { vals: Vec<i32>, mins: Vec<i32> }` with `pub fn new() -> Self`, `pub fn push(&mut self, x: i32)`, `pub fn pop(&mut self) -> Option<i32>`, and `pub fn min(&self) -> Option<i32>` in O(1). Reply with only the Rust code.",
+            test_harness: r#"#[cfg(test)]
+mod tests { use super::*; #[test] fn t() { let mut s = MinStack::new(); s.push(3); s.push(1); s.push(2); assert_eq!(s.min(), Some(1)); assert_eq!(s.pop(), Some(2)); assert_eq!(s.pop(), Some(1)); assert_eq!(s.min(), Some(3)); } }"#,
+        },
+        RustCodeTask {
+            id: "test-rust-word-lengths",
+            prompt: "Write a Rust function `pub fn word_byte_lens(s: &str) -> Vec<usize>` returning the byte length of each whitespace-separated word in `s`. Reply with only the Rust code.",
+            test_harness: r#"#[cfg(test)]
+mod tests { use super::*; #[test] fn t() { assert_eq!(word_byte_lens("  rust  is fast "), vec![4, 2, 4]); assert_eq!(word_byte_lens("   "), vec![]); } }"#,
         },
     ]
 }
@@ -551,7 +611,110 @@ mod tests { use super::*; #[test] fn t() { assert_eq!(word_count("  one   two\tt
             test_harness: r#"#[cfg(test)]
 mod tests { use super::*; #[test] fn t() { assert_eq!(argmax(&[3, 9, 4, 9]), Some(1)); assert_eq!(argmax(&[]), None); } }"#,
         },
+        RustCodeTask {
+            id: "train-rust-chunk-max",
+            prompt: "Write a Rust function `pub fn chunk_max(nums: &[i32], size: usize) -> Vec<i32>` returning the maximum of each chunk of `size` elements (empty if `size == 0`). Reply with only the Rust code.",
+            test_harness: r#"#[cfg(test)]
+mod tests { use super::*; #[test] fn t() { assert_eq!(chunk_max(&[1, 5, 2, 8, 3], 2), vec![5, 8, 3]); assert_eq!(chunk_max(&[1, 2], 0), vec![]); } }"#,
+        },
+        RustCodeTask {
+            id: "train-rust-count-freq-map",
+            prompt: "Write a Rust function `pub fn most_common_i32(nums: &[i32]) -> Option<i32>` returning the most frequent integer (tie-break by smallest value), or `None` if empty. Reply with only the Rust code.",
+            test_harness: r#"#[cfg(test)]
+mod tests { use super::*; #[test] fn t() { assert_eq!(most_common_i32(&[3, 1, 3, 1, 2]), Some(1)); assert_eq!(most_common_i32(&[]), None); } }"#,
+        },
+        RustCodeTask {
+            id: "train-rust-sort-pairs-first",
+            prompt: "Write a Rust function `pub fn sort_pairs(mut pairs: Vec<(i32, i32)>) -> Vec<(i32, i32)>` sorting `pairs` ascending by `(a, b)`. Reply with only the Rust code.",
+            test_harness: r#"#[cfg(test)]
+mod tests { use super::*; #[test] fn t() { assert_eq!(sort_pairs(vec![(2, 5), (1, 9), (2, 1)]), vec![(1, 9), (2, 1), (2, 5)]); } }"#,
+        },
+        RustCodeTask {
+            id: "train-rust-u64-digit-sum",
+            prompt: "Write a Rust function `pub fn digit_sum_u64(mut n: u64) -> u64` returning the sum of base-10 digits of `n`. Reply with only the Rust code.",
+            test_harness: r#"#[cfg(test)]
+mod tests { use super::*; #[test] fn t() { assert_eq!(digit_sum_u64(12345), 15); assert_eq!(digit_sum_u64(0), 0); } }"#,
+        },
+        RustCodeTask {
+            id: "train-rust-parse-int-list",
+            prompt: "Write a Rust function `pub fn parse_ws_ints(s: &str) -> Option<Vec<i32>>` parsing whitespace-separated integers, returning `None` if any token fails to parse. Reply with only the Rust code.",
+            test_harness: r#"#[cfg(test)]
+mod tests { use super::*; #[test] fn t() { assert_eq!(parse_ws_ints(" 10 -3 42 "), Some(vec![10, -3, 42])); assert_eq!(parse_ws_ints("10 bad"), None); } }"#,
+        },
+        RustCodeTask {
+            id: "train-rust-accumulator-struct",
+            prompt: "Define `pub struct RunningSum { total: i64 }` with `pub fn new() -> Self`, `pub fn add(&mut self, x: i64)`, and `pub fn total(&self) -> i64`. Reply with only the Rust code.",
+            test_harness: r#"#[cfg(test)]
+mod tests { use super::*; #[test] fn t() { let mut r = RunningSum::new(); r.add(4); r.add(-1); assert_eq!(r.total(), 3); } }"#,
+        },
+        RustCodeTask {
+            id: "train-rust-binary-search-idx",
+            prompt: "Write a Rust function `pub fn bsearch_eq(sorted: &[i32], target: i32) -> Option<usize>` returning an index of `target` in `sorted`, or `None`. Reply with only the Rust code.",
+            test_harness: r#"#[cfg(test)]
+mod tests { use super::*; #[test] fn t() { assert_eq!(bsearch_eq(&[1, 4, 7, 9], 7), Some(2)); assert_eq!(bsearch_eq(&[], 1), None); } }"#,
+        },
+        RustCodeTask {
+            id: "train-rust-fix-sub-underflow",
+            prompt: "Fix the bug in this Rust function so `pub fn abs_diff_u64(a: u64, b: u64) -> u64` never underflows:\n```rust\npub fn abs_diff_u64(a: u64, b: u64) -> u64 {\n    (a - b).abs()\n}\n```\nReply with only the fixed Rust code.",
+            test_harness: r#"#[cfg(test)]
+mod tests { use super::*; #[test] fn t() { assert_eq!(abs_diff_u64(3, 10), 7); assert_eq!(abs_diff_u64(10, 3), 7); } }"#,
+        },
+        RustCodeTask {
+            id: "train-rust-trim-suffix-zeros",
+            prompt: "Write a Rust function `pub fn strip_trailing_zeros<'a>(nums: &'a [i32]) -> &'a [i32]` returning the subslice with all trailing `0` elements removed. Reply with only the Rust code.",
+            test_harness: r#"#[cfg(test)]
+mod tests { use super::*; #[test] fn t() { assert_eq!(strip_trailing_zeros(&[1, 0, 2, 0, 0]), &[1, 0, 2]); assert_eq!(strip_trailing_zeros(&[0, 0]), &[]); } }"#,
+        },
+        RustCodeTask {
+            id: "train-rust-window-sum-max",
+            prompt: "Write a Rust function `pub fn best_pair_sum(nums: &[i32]) -> Option<i32>` returning the maximum sum of any two adjacent elements (`nums[i] + nums[i+1]`), or `None` if `nums.len() < 2`. Reply with only the Rust code.",
+            test_harness: r#"#[cfg(test)]
+mod tests { use super::*; #[test] fn t() { assert_eq!(best_pair_sum(&[-5, -1, -4]), Some(-5)); assert_eq!(best_pair_sum(&[7]), None); } }"#,
+        },
     ]
+}
+
+/// Concise, idiomatic, `rustc`-verified reference solutions strictly for `EvalSplit::Train`
+/// Rust tasks (returns `None` for every `Validation` and `LockedTest` task — zero leakage).
+/// Used as a teacher-distillation fallback in `self_play` ONLY when all on-policy attempts fail.
+pub fn train_rust_reference_solution(task_id: &str) -> Option<&'static str> {
+    match task_id {
+        "train-rust-sum-even" => Some("pub fn sum_even(nums: &[i32]) -> i32 { nums.iter().copied().filter(|x| x % 2 == 0).sum() }"),
+        "train-rust-clamp-slice" => Some("pub fn clamp_all(nums: &mut [i32], lo: i32, hi: i32) { for x in nums.iter_mut() { *x = (*x).clamp(lo, hi); } }"),
+        "train-rust-is-sorted" => Some("pub fn is_non_decreasing(nums: &[i32]) -> bool { nums.windows(2).all(|w| w[0] <= w[1]) }"),
+        "train-rust-count-bits" => Some("pub fn total_ones(nums: &[u32]) -> u32 { nums.iter().map(|x| x.count_ones()).sum() }"),
+        "train-rust-dot-product" => Some("pub fn dot(a: &[i64], b: &[i64]) -> i64 { a.iter().zip(b.iter()).map(|(&x, &y)| x * y).sum() }"),
+        "train-rust-first-unique" => Some("pub fn first_unique_char(s: &str) -> Option<char> { let mut c = std::collections::HashMap::new(); for ch in s.chars() { *c.entry(ch).or_insert(0usize) += 1; } s.chars().find(|ch| c.get(ch) == Some(&1)) }"),
+        "train-rust-transpose-rect" => Some("pub fn transpose(m: &[Vec<i32>]) -> Vec<Vec<i32>> { if m.is_empty() || m[0].is_empty() { return vec![]; } (0..m[0].len()).map(|j| m.iter().map(|r| r[j]).collect()).collect() }"),
+        "train-rust-zip-max" => Some("pub fn zip_max(a: &[i32], b: &[i32]) -> Vec<i32> { a.iter().zip(b.iter()).map(|(&x, &y)| x.max(y)).collect() }"),
+        "train-rust-count-gt" => Some("pub fn count_greater(nums: &[i32], limit: i32) -> usize { nums.iter().filter(|&&x| x > limit).count() }"),
+        "train-rust-min-max" => Some("pub fn min_max(nums: &[i32]) -> Option<(i32, i32)> { let (&first, rest) = nums.split_first()?; Some(rest.iter().fold((first, first), |(lo, hi), &x| (lo.min(x), hi.max(x)))) }"),
+        "train-rust-join-nonempty" => Some("pub fn join_nonempty(parts: &[&str], sep: &str) -> String { parts.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(sep) }"),
+        "train-rust-sort-by-abs" => Some("pub fn sort_by_abs(mut nums: Vec<i32>) -> Vec<i32> { nums.sort_by_key(|&x| (x.abs(), x)); nums }"),
+        "train-rust-char-freq" => Some("pub fn count_char(s: &str, target: char) -> usize { s.chars().filter(|&c| c == target).count() }"),
+        "train-rust-strip-prefix-zeros" => Some("pub fn strip_leading_zeros<'a>(nums: &'a [i32]) -> &'a [i32] { let i = nums.iter().position(|&x| x != 0).unwrap_or(nums.len()); &nums[i..] }"),
+        "train-rust-pow-u64" => Some("pub fn int_pow(mut base: u64, mut exp: u32) -> u64 { let mut acc = 1u64; while exp > 0 { if exp & 1 == 1 { acc *= base; } base *= base; exp >>= 1; } acc }"),
+        "train-rust-pair-diffs" => Some("pub fn adjacent_diffs(nums: &[i32]) -> Vec<i32> { nums.windows(2).map(|w| w[1] - w[0]).collect() }"),
+        "train-rust-split-once-colon" => Some("pub fn split_colon<'a>(s: &'a str) -> Option<(&'a str, &'a str)> { let (a, b) = s.split_once(':')?; Some((a.trim(), b.trim())) }"),
+        "train-rust-filter-pos-sum" => Some("pub fn sum_positive(nums: &[i64]) -> i64 { nums.iter().copied().filter(|&x| x > 0).sum() }"),
+        "train-rust-fix-min-val" => Some("pub fn min_val(nums: &[i32]) -> Option<i32> { nums.iter().copied().min() }"),
+        "train-rust-fix-take-prefix" => Some("pub fn first_n<'a>(nums: &'a [i32], n: usize) -> &'a [i32] { &nums[..n.min(nums.len())] }"),
+        "train-rust-fix-checked-mul" => Some("pub fn checked_product(nums: &[i64]) -> Option<i64> { nums.iter().try_fold(1i64, |acc, &x| acc.checked_mul(x)) }"),
+        "train-rust-dedup-adjacent" => Some("pub fn dedup_adjacent(nums: &[i32]) -> Vec<i32> { let mut v = nums.to_vec(); v.dedup(); v }"),
+        "train-rust-count-words" => Some("pub fn word_count(s: &str) -> usize { s.split_whitespace().count() }"),
+        "train-rust-index-of-max" => Some("pub fn argmax(nums: &[i32]) -> Option<usize> { let mut best = 0usize; if nums.is_empty() { return None; } for (i, &x) in nums.iter().enumerate() { if x > nums[best] { best = i; } } Some(best) }"),
+        "train-rust-chunk-max" => Some("pub fn chunk_max(nums: &[i32], size: usize) -> Vec<i32> { if size == 0 { return vec![]; } nums.chunks(size).filter_map(|c| c.iter().copied().max()).collect() }"),
+        "train-rust-count-freq-map" => Some("pub fn most_common_i32(nums: &[i32]) -> Option<i32> { let mut m = std::collections::BTreeMap::new(); for &x in nums { *m.entry(x).or_insert(0usize) += 1; } m.into_iter().fold(None, |best, (k, v)| match best { None => Some((k, v)), Some((bk, bv)) if v > bv => Some((k, v)), other => other }).map(|(k, _)| k) }"),
+        "train-rust-sort-pairs-first" => Some("pub fn sort_pairs(mut pairs: Vec<(i32, i32)>) -> Vec<(i32, i32)> { pairs.sort(); pairs }"),
+        "train-rust-u64-digit-sum" => Some("pub fn digit_sum_u64(mut n: u64) -> u64 { let mut s = 0; while n > 0 { s += n % 10; n /= 10; } s }"),
+        "train-rust-parse-int-list" => Some("pub fn parse_ws_ints(s: &str) -> Option<Vec<i32>> { s.split_whitespace().map(|t| t.parse::<i32>().ok()).collect() }"),
+        "train-rust-accumulator-struct" => Some("pub struct RunningSum { total: i64 }\nimpl RunningSum { pub fn new() -> Self { Self { total: 0 } } pub fn add(&mut self, x: i64) { self.total += x; } pub fn total(&self) -> i64 { self.total } }"),
+        "train-rust-binary-search-idx" => Some("pub fn bsearch_eq(sorted: &[i32], target: i32) -> Option<usize> { sorted.binary_search(&target).ok() }"),
+        "train-rust-fix-sub-underflow" => Some("pub fn abs_diff_u64(a: u64, b: u64) -> u64 { a.abs_diff(b) }"),
+        "train-rust-trim-suffix-zeros" => Some("pub fn strip_trailing_zeros<'a>(nums: &'a [i32]) -> &'a [i32] { let end = nums.iter().rposition(|&x| x != 0).map_or(0, |i| i + 1); &nums[..end] }"),
+        "train-rust-window-sum-max" => Some("pub fn best_pair_sum(nums: &[i32]) -> Option<i32> { nums.windows(2).map(|w| w[0] + w[1]).max() }"),
+        _ => None,
+    }
 }
 
 /// Returns the disjoint Rust coding tasks for the requested `EvalSplit`.

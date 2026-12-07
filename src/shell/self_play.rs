@@ -37,7 +37,7 @@ pub mod rocm_self_play {
     };
     use crate::model::tokenizer::{format_smollm3_chat, BpeTokenizer};
     use crate::shell::eval_runner::verify_rust_code_sandboxed;
-    use crate::verify::rust_code::rust_tasks_for_split;
+    use crate::verify::rust_code::{rust_tasks_for_split, train_rust_reference_solution};
 
     #[derive(Debug, Clone)]
     pub struct SelfPlayOptions {
@@ -242,6 +242,11 @@ pub mod rocm_self_play {
                     break;
                 } else if lose.is_none() {
                     lose = Some(reply);
+                }
+            }
+            if win.is_none() {
+                if let Some(ref_sol) = train_rust_reference_solution(task.id) {
+                    win = Some(format!("```rust\n{ref_sol}\n```"));
                 }
             }
             if let Some(winning_reply) = win {

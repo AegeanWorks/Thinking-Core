@@ -46,7 +46,7 @@ fn held_out_suites_are_disjoint_and_scorecard_formats_valid_json() {
     assert_ne!(pairs[0].0.task.prompt, pairs[0].1.task.prompt);
 
     let tasks = held_out_rust_tasks();
-    assert_eq!(tasks.len(), 20);
+    assert_eq!(tasks.len(), 25);
     let src = assemble_test_source("pub fn dummy() {}", tasks[0].test_harness);
     assert!(src.contains("#[cfg(test)]"));
 
@@ -162,7 +162,7 @@ fn wilson_newcombe_bonferroni_three_way_splits_and_jsonl_suite_parser() {
     use thinking_core::eval::mcnemar::{
         adjusted_alpha, newcombe_paired_ci_95, wilson_ci_95, McNemarCounts,
     };
-    use thinking_core::verify::rust_code::rust_tasks_for_split;
+    use thinking_core::verify::rust_code::{rust_tasks_for_split, train_rust_reference_solution};
 
     // Wilson 95% CI bounds + empty guard
     assert_eq!(wilson_ci_95(0, 0), (0.0, 0.0));
@@ -191,7 +191,21 @@ fn wilson_newcombe_bonferroni_three_way_splits_and_jsonl_suite_parser() {
     let r_train = rust_tasks_for_split(EvalSplit::Train);
     let r_val = rust_tasks_for_split(EvalSplit::Validation);
     let r_test = rust_tasks_for_split(EvalSplit::LockedTest);
-    assert_eq!((r_train.len(), r_val.len(), r_test.len()), (24, 20, 15));
+    assert_eq!((r_train.len(), r_val.len(), r_test.len()), (34, 25, 20));
+    for t in &r_train {
+        assert!(
+            train_rust_reference_solution(t.id).is_some(),
+            "Train Rust task '{}' missing reference solution",
+            t.id
+        );
+    }
+    for t in r_val.iter().chain(r_test.iter()) {
+        assert!(
+            train_rust_reference_solution(t.id).is_none(),
+            "Held-out Rust task '{}' must never have a teacher reference solution",
+            t.id
+        );
+    }
     let s_train: HashSet<_> = r_train.iter().map(|t| t.id).collect();
     let s_val: HashSet<_> = r_val.iter().map(|t| t.id).collect();
     let s_test: HashSet<_> = r_test.iter().map(|t| t.id).collect();
