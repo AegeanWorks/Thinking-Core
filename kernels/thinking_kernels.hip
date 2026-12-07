@@ -1206,6 +1206,7 @@ __global__ void k_split_qkv_rope_append_kv_batched(
     int num_kv_heads,
     int head_dim,
     const int32_t* __restrict__ d_batch_pos,
+    const int32_t* __restrict__ d_slot_ids,
     int use_rope,
     float theta
 ) {
@@ -1253,7 +1254,8 @@ __global__ void k_split_qkv_rope_append_kv_batched(
         if (pos < 0 || pos >= max_seq) return;
 
         size_t src_base = static_cast<size_t>(b) * total_qkv + q_dim + static_cast<size_t>(h) * head_dim;
-        size_t slot_base = (static_cast<size_t>(b) * max_seq + static_cast<size_t>(pos)) * kv_dim;
+        int slot = (d_slot_ids != nullptr) ? d_slot_ids[b] : b;
+        size_t slot_base = (static_cast<size_t>(slot) * max_seq + static_cast<size_t>(pos)) * kv_dim;
         size_t dst_base = slot_base + static_cast<size_t>(h) * head_dim;
         float x0 = qkv[src_base + i];
         float x1 = qkv[src_base + i + half];
@@ -1277,7 +1279,8 @@ __global__ void k_split_qkv_rope_append_kv_batched(
         if (pos < 0 || pos >= max_seq) return;
 
         size_t src_base = static_cast<size_t>(b) * total_qkv + q_dim + kv_dim + static_cast<size_t>(h) * head_dim;
-        size_t slot_base = (static_cast<size_t>(b) * max_seq + static_cast<size_t>(pos)) * kv_dim;
+        int slot = (d_slot_ids != nullptr) ? d_slot_ids[b] : b;
+        size_t slot_base = (static_cast<size_t>(slot) * max_seq + static_cast<size_t>(pos)) * kv_dim;
         size_t dst_base = slot_base + static_cast<size_t>(h) * head_dim;
         v_cache[dst_base + i] = qkv[src_base + i];
         v_cache[dst_base + i + half] = qkv[src_base + i + half];
@@ -1292,6 +1295,7 @@ __global__ void k_gqa_sdpa_f32_to_bf16_batched(
     uint16_t* __restrict__ out_bf16,
     int max_seq,
     const int32_t* __restrict__ d_batch_pos,
+    const int32_t* __restrict__ d_slot_ids,
     int num_q_heads,
     int num_kv_heads,
     int head_dim
@@ -1320,7 +1324,8 @@ __global__ void k_gqa_sdpa_f32_to_bf16_batched(
         ? q[static_cast<size_t>(b) * q_dim + static_cast<size_t>(qh) * head_dim + tid]
         : 0.0f;
     float inv_sqrt_d = rsqrtf(static_cast<float>(head_dim));
-    size_t slot_origin = static_cast<size_t>(b) * max_seq * kv_dim;
+    int slot = (d_slot_ids != nullptr) ? d_slot_ids[b] : b;
+    size_t slot_origin = static_cast<size_t>(slot) * max_seq * kv_dim;
 
     int max_j = pos + 1;
     float running_max = -INFINITY;
@@ -1366,6 +1371,7 @@ __global__ void k_gqa_sdpa_hd128_wave32_batched(
     uint16_t* __restrict__ out_bf16,
     int max_seq,
     const int32_t* __restrict__ d_batch_pos,
+    const int32_t* __restrict__ d_slot_ids,
     int num_q_heads,
     int num_kv_heads
 ) {
@@ -1394,7 +1400,8 @@ __global__ void k_gqa_sdpa_hd128_wave32_batched(
         q + static_cast<size_t>(b) * q_dim + static_cast<size_t>(qh) * 128
     )[lane];
     constexpr float INV_SQRT_128 = 0.08838834764831845f;
-    size_t slot_origin = static_cast<size_t>(b) * max_seq * kv_dim;
+    int slot = (d_slot_ids != nullptr) ? d_slot_ids[b] : b;
+    size_t slot_origin = static_cast<size_t>(slot) * max_seq * kv_dim;
 
     int max_j = pos + 1;
     float running_max = -INFINITY;
@@ -1445,6 +1452,7 @@ int tc_split_qkv_rope_append_kv_batched(
     int num_kv_heads,
     int head_dim,
     const int32_t* d_batch_pos,
+    const int32_t* d_slot_ids,
     int use_rope,
     float theta,
     void* stream_ptr
@@ -1465,7 +1473,7 @@ int tc_split_qkv_rope_append_kv_batched(
         s,
         qkv, q_out, k_cache, v_cache,
         batch, max_seq, num_q_heads, num_kv_heads, head_dim,
-        d_batch_pos, use_rope, theta
+        d_batch_pos, d_slot_ids, use_rope, theta
     );
     return static_cast<int>(hipGetLastError());
 }
@@ -1478,6 +1486,7 @@ int tc_gqa_sdpa_f32_to_bf16_batched(
     int batch,
     int max_seq,
     const int32_t* d_batch_pos,
+    const int32_t* d_slot_ids,
     int num_q_heads,
     int num_kv_heads,
     int head_dim,
@@ -1496,7 +1505,7 @@ int tc_gqa_sdpa_f32_to_bf16_batched(
             0,
             s,
             q, k_cache, v_cache, out_bf16,
-            max_seq, d_batch_pos, num_q_heads, num_kv_heads
+            max_seq, d_batch_pos, d_slot_ids, num_q_heads, num_kv_heads
         );
         return static_cast<int>(hipGetLastError());
     }
@@ -1509,7 +1518,7 @@ int tc_gqa_sdpa_f32_to_bf16_batched(
         0,
         s,
         q, k_cache, v_cache, out_bf16,
-        max_seq, d_batch_pos, num_q_heads, num_kv_heads, head_dim
+        max_seq, d_batch_pos, d_slot_ids, num_q_heads, num_kv_heads, head_dim
     );
     return static_cast<int>(hipGetLastError());
 }
@@ -1588,6 +1597,36 @@ __global__ void k_cross_entropy_grad_f32_to_bf16(
     }
 }
 
+// 15. Fused GPU SwiGLU backward -> BF16 [rows, 2 * inter] in VRAM (eliminates d_act D2H, CPU exp(), d_gate_up H2D).
+__global__ void k_swiglu_backward_f32_to_bf16(
+    const float* __restrict__ d_act,
+    const float* __restrict__ gate_up,
+    uint16_t* __restrict__ d_gate_up_bf16,
+    int rows,
+    int inter
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = rows * inter;
+    if (idx >= total) return;
+    int r = idx / inter;
+    int j = idx % inter;
+    size_t gu_off = static_cast<size_t>(r) * static_cast<size_t>(2 * inter);
+    float g = gate_up[gu_off + j];
+    float u = gate_up[gu_off + inter + j];
+    float silu, d_silu;
+    if (isinf(g)) {
+        silu = (g > 0.0f) ? INFINITY : 0.0f;
+        d_silu = (g > 0.0f) ? 1.0f : 0.0f;
+    } else {
+        float sig = 1.0f / (1.0f + expf(-g));
+        silu = g * sig;
+        d_silu = sig * (1.0f + g * (1.0f - sig));
+    }
+    float da = d_act[static_cast<size_t>(r) * static_cast<size_t>(inter) + j];
+    d_gate_up_bf16[gu_off + j] = f32_to_bf16_rn(da * u * d_silu);
+    d_gate_up_bf16[gu_off + inter + j] = f32_to_bf16_rn(da * silu);
+}
+
 extern "C" {
 
 int tc_cross_entropy_grad_f32_to_bf16(
@@ -1609,6 +1648,30 @@ int tc_cross_entropy_grad_f32_to_bf16(
         0,
         s,
         logits, targets, grad_bf16, out_nll, vocab
+    );
+    return static_cast<int>(hipGetLastError());
+}
+
+int tc_swiglu_backward_f32_to_bf16(
+    const float* d_act,
+    const float* gate_up,
+    uint16_t* d_gate_up_bf16,
+    int rows,
+    int inter,
+    void* stream_ptr
+) {
+    int total = rows * inter;
+    if (total <= 0) return 0;
+    hipStream_t s = static_cast<hipStream_t>(stream_ptr);
+    int threads = 256;
+    int blocks = (total + threads - 1) / threads;
+    hipLaunchKernelGGL(
+        k_swiglu_backward_f32_to_bf16,
+        dim3(blocks),
+        dim3(threads),
+        0,
+        s,
+        d_act, gate_up, d_gate_up_bf16, rows, inter
     );
     return static_cast<int>(hipGetLastError());
 }

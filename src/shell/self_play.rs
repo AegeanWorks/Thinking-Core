@@ -211,8 +211,14 @@ pub mod rocm_self_play {
                 cur_toks[s] = first_id;
                 positions[s] = prompt_ids.len() as i32;
             }
+            let d_slot_ids = DeviceBuf::alloc_bytes(b * std::mem::size_of::<i32>())?;
+            let mut comp_toks = Vec::with_capacity(b);
+            let mut comp_pos = Vec::with_capacity(b);
+            let mut comp_slots = Vec::with_capacity(b);
             for step in 0..max_tokens {
-                let mut any_active = false;
+                comp_toks.clear();
+                comp_pos.clear();
+                comp_slots.clear();
                 for s in 0..b {
                     if !active[s] {
                         continue;
@@ -222,25 +228,28 @@ pub mod rocm_self_play {
                         positions[s] = -1;
                     } else {
                         generated[s].push(cur_toks[s]);
-                        any_active = true;
+                        comp_toks.push(cur_toks[s]);
+                        comp_pos.push(positions[s]);
+                        comp_slots.push(s as i32);
                     }
                 }
-                if !any_active || step + 1 >= max_tokens {
+                if comp_toks.is_empty() || step + 1 >= max_tokens {
                     break;
                 }
-                let next_toks = model.forward_batched_decode_argmax_gpu(
+                let next_toks = model.forward_batched_decode_argmax_slots_gpu(
                     gpu,
-                    &cur_toks,
-                    &positions,
+                    &comp_toks,
+                    &comp_pos,
+                    Some(&comp_slots),
                     batched_caches,
                     d_batch_pos,
+                    Some(&d_slot_ids),
                     ws,
                 )?;
-                for s in 0..b {
-                    if active[s] {
-                        cur_toks[s] = next_toks[s];
-                        positions[s] += 1;
-                    }
+                for (ci, &slot_i32) in comp_slots.iter().enumerate() {
+                    let s = slot_i32 as usize;
+                    cur_toks[s] = next_toks[ci];
+                    positions[s] += 1;
                 }
             }
             for (s, (orig_idx, _)) in chunk.iter().enumerate() {

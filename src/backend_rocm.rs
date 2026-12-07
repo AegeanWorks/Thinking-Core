@@ -237,6 +237,7 @@ extern "C" {
         num_kv_heads: c_int,
         head_dim: c_int,
         d_batch_pos: *const i32,
+        d_slot_ids: *const i32,
         use_rope: c_int,
         theta: f32,
         stream: *mut c_void,
@@ -249,6 +250,7 @@ extern "C" {
         batch: c_int,
         max_seq: c_int,
         d_batch_pos: *const i32,
+        d_slot_ids: *const i32,
         num_q_heads: c_int,
         num_kv_heads: c_int,
         head_dim: c_int,
@@ -261,6 +263,14 @@ extern "C" {
         out_nll: *mut f32,
         rows: c_int,
         vocab: c_int,
+        stream: *mut c_void,
+    ) -> HipError;
+    fn tc_swiglu_backward_f32_to_bf16(
+        d_act: *const f32,
+        gate_up: *const f32,
+        d_gate_up_bf16: *mut u16,
+        rows: c_int,
+        inter: c_int,
         stream: *mut c_void,
     ) -> HipError;
 }
@@ -1052,6 +1062,126 @@ impl RocmBackend {
         )?;
         let mut out = vec![0.0f32; num_rows * in_f];
         d_x_buf.copy_to_f32_slice(&mut out)?;
+        Ok(out)
+    }
+
+    /// Fused GPU MLP backward chain: `d_h_mlp = SwiGLU_bwd(d_x_out @ W_down, gate_up) @ W_gate_up`.
+    /// Keeps `d_act` and `d_gate_up_bf16` strictly in VRAM (eliminates d_act D2H, CPU exp(), d_gate_up H2D).
+    fn mlp_swiglu_chain_backward_gpu(
+        &self,
+        d_x_out: &[f32],
+        gate_up: &[f32],
+        w_down: &GpuLinearWeight,
+        w_gate_up: &GpuLinearWeight,
+        num_rows: usize,
+    ) -> Result<Vec<f32>, String> {
+        let (d, inter) = match w_down {
+            GpuLinearWeight::Bf16(m) => (m.out_features, m.in_features),
+            GpuLinearWeight::Q4(m) => (m.out_features, m.in_features),
+        };
+        let d_y_bf16: Vec<u16> = d_x_out.iter().map(|&v| f32_to_bf16(v)).collect();
+        Self::ensure_scratch(&self.scratch_in, d_y_bf16.len() * 2)?;
+        Self::ensure_scratch(&self.scratch_out, num_rows * inter * 4)?;
+        Self::ensure_scratch(&self.scratch_ce_out, gate_up.len() * 4)?;
+        Self::ensure_scratch(&self.scratch_ce_grad_bf16, num_rows * 2 * inter * 2)?;
+
+        let in_guard = self.scratch_in.borrow();
+        let d_act_guard = self.scratch_out.borrow();
+        let gu_guard = self.scratch_ce_out.borrow();
+        let d_gu_guard = self.scratch_ce_grad_bf16.borrow();
+        let d_y_buf = in_guard.as_ref().unwrap();
+        let d_act_buf = d_act_guard.as_ref().unwrap();
+        let gu_buf = gu_guard.as_ref().unwrap();
+        let d_gu_bf16_buf = d_gu_guard.as_ref().unwrap();
+
+        d_y_buf.upload_u16_slice(&d_y_bf16)?;
+        gu_buf.upload_f32_slice(gate_up)?;
+
+        let alpha: f32 = 1.0;
+        let beta: f32 = 0.0;
+        let run_t_gemm = |w: &GpuLinearWeight,
+                          in_ptr: *const c_void,
+                          out_ptr: *mut c_void,
+                          out_f: usize,
+                          in_f: usize|
+         -> Result<(), String> {
+            let launch = |d_w_bf16: *const c_void| -> Result<(), String> {
+                check_rocblas(
+                    unsafe {
+                        rocblas_gemm_ex(
+                            self.handle,
+                            ROCBLAS_OPERATION_NONE,
+                            ROCBLAS_OPERATION_NONE,
+                            in_f as c_int,
+                            num_rows as c_int,
+                            out_f as c_int,
+                            (&alpha as *const f32).cast::<c_void>(),
+                            d_w_bf16,
+                            ROCBLAS_DATATYPE_BF16_R,
+                            in_f as c_int,
+                            in_ptr,
+                            ROCBLAS_DATATYPE_BF16_R,
+                            out_f as c_int,
+                            (&beta as *const f32).cast::<c_void>(),
+                            out_ptr as *const c_void,
+                            ROCBLAS_DATATYPE_F32_R,
+                            in_f as c_int,
+                            out_ptr,
+                            ROCBLAS_DATATYPE_F32_R,
+                            in_f as c_int,
+                            ROCBLAS_DATATYPE_F32_R,
+                            ROCBLAS_GEMM_ALGO_STANDARD,
+                            0,
+                            0,
+                        )
+                    },
+                    "rocblas_gemm_ex(mlp_swiglu_chain_bwd)",
+                )
+            };
+            match w {
+                GpuLinearWeight::Bf16(mat) => launch(mat.buf.ptr as *const c_void),
+                GpuLinearWeight::Q4(mat) => {
+                    Self::ensure_scratch(&self.scratch_dequant_bf16, out_f * in_f * 2)?;
+                    let w_guard = self.scratch_dequant_bf16.borrow();
+                    let d_w = w_guard.as_ref().unwrap();
+                    check_hip(
+                        unsafe {
+                            tc_dequant_q4_to_bf16(
+                                mat.qdata_buf.ptr.cast::<u8>(),
+                                mat.scales_buf.ptr.cast::<u16>(),
+                                d_w.ptr.cast::<u16>(),
+                                out_f as c_int,
+                                in_f as c_int,
+                                ptr::null_mut(),
+                            )
+                        },
+                        "tc_dequant_q4_to_bf16(mlp_swiglu_chain_bwd)",
+                    )?;
+                    launch(d_w.ptr as *const c_void)
+                }
+            }
+        };
+
+        // 1. d_act = d_x_out @ W_down ([num_rows, inter]) on GPU
+        run_t_gemm(w_down, d_y_buf.ptr as *const c_void, d_act_buf.ptr, d, inter)?;
+        // 2. d_gate_up_bf16 = SwiGLU_bwd(d_act, gate_up) ([num_rows, 2*inter]) on GPU
+        check_hip(
+            unsafe {
+                tc_swiglu_backward_f32_to_bf16(
+                    d_act_buf.ptr.cast::<f32>(),
+                    gu_buf.ptr.cast::<f32>(),
+                    d_gu_bf16_buf.ptr.cast::<u16>(),
+                    num_rows as c_int,
+                    inter as c_int,
+                    ptr::null_mut(),
+                )
+            },
+            "tc_swiglu_backward_f32_to_bf16",
+        )?;
+        // 3. d_h_mlp = d_gate_up_bf16 @ W_gate_up ([num_rows, d]) into d_act_buf (inter >= d)
+        run_t_gemm(w_gate_up, d_gu_bf16_buf.ptr as *const c_void, d_act_buf.ptr, 2 * inter, d)?;
+        let mut out = vec![0.0f32; num_rows * d];
+        d_act_buf.copy_to_f32_slice(&mut out)?;
         Ok(out)
     }
 
@@ -3579,35 +3709,14 @@ impl GpuResidentModel {
             return Err("mlp_backward_gpu input shape mismatch.".to_string());
         }
 
-        // 1. d_act = d_x_out @ W_down ([M, inter])
-        let d_act = gpu.linear_transpose_bf16_gpu(d_x_out, &block.w_down, num_rows)?;
-
-        // 2. Exact SwiGLU derivative: d_gate = d_act * up * silu'(gate), d_up = d_act * silu(gate)
-        let mut d_gate_up = vec![0.0f32; num_rows * 2 * inter];
-        for r in 0..num_rows {
-            let gu_off = r * 2 * inter;
-            let da_off = r * inter;
-            for j in 0..inter {
-                let g = gate_up[gu_off + j];
-                let u = gate_up[gu_off + inter + j];
-                let (silu, d_silu) = if g.is_infinite() {
-                    if g.is_sign_positive() {
-                        (f32::INFINITY, 1.0f32)
-                    } else {
-                        (0.0f32, 0.0f32)
-                    }
-                } else {
-                    let sig = 1.0 / (1.0 + (-g).exp());
-                    (g * sig, sig * (1.0 + g * (1.0 - sig)))
-                };
-                let da = d_act[da_off + j];
-                d_gate_up[gu_off + j] = da * u * d_silu;
-                d_gate_up[gu_off + inter + j] = da * silu;
-            }
-        }
-
-        // 3. d_h_mlp = d_gate_up @ W_gate_up ([M, d]) + LoRA_mlp backward
-        let mut d_h_mlp = gpu.linear_transpose_bf16_gpu(&d_gate_up, &block.w_gate_up, num_rows)?;
+        // 1-3. Fused GPU d_h_mlp = SwiGLU_bwd(d_x_out @ W_down, gate_up) @ W_gate_up + LoRA_mlp backward
+        let mut d_h_mlp = gpu.mlp_swiglu_chain_backward_gpu(
+            d_x_out,
+            gate_up,
+            &block.w_down,
+            &block.w_gate_up,
+            num_rows,
+        )?;
         if rank > 0 {
             let mut d_z = vec![0.0f32; rank];
             for r in 0..num_rows {
@@ -3672,12 +3781,43 @@ impl GpuResidentModel {
         d_batch_pos: &DeviceBuf,
         ws: &mut GpuWorkspace,
     ) -> Result<Vec<u32>, String> {
+        self.forward_batched_decode_argmax_slots_gpu(
+            gpu,
+            token_ids,
+            positions,
+            None,
+            batched_caches,
+            d_batch_pos,
+            None,
+            ws,
+        )
+    }
+
+    /// Batched GPU decode with optional active-slot compaction (`slot_ids` maps compacted row `b`
+    /// to its persistent KV-cache slot `slot_ids[b]`, eliminating compute on already-finished rows).
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_batched_decode_argmax_slots_gpu(
+        &mut self,
+        gpu: &RocmBackend,
+        token_ids: &[u32],
+        positions: &[i32],
+        slot_ids: Option<&[i32]>,
+        batched_caches: &[GpuBatchedLayerKvCache],
+        d_batch_pos: &DeviceBuf,
+        d_slot_ids: Option<&DeviceBuf>,
+        ws: &mut GpuWorkspace,
+    ) -> Result<Vec<u32>, String> {
         let batch = token_ids.len();
         if batch == 0 || batch > 64 || positions.len() != batch {
             return Err(format!(
                 "Invalid batched decode size: tokens={batch}, positions={}, max=64.",
                 positions.len()
             ));
+        }
+        if let Some(sids) = slot_ids {
+            if sids.len() != batch || d_slot_ids.is_none() {
+                return Err("Batched decode slot_ids length/buffer mismatch.".to_string());
+            }
         }
         if batched_caches.len() != self.blocks.len() {
             return Err("Batched KV cache layer count mismatch.".to_string());
@@ -3714,6 +3854,13 @@ impl GpuResidentModel {
         let emb = self.embed_token_ids(token_ids)?;
         ws.d_x.upload_f32_slice(&emb)?;
         d_batch_pos.upload_i32_slice(positions)?;
+        let d_slot_ptr: *const i32 = match (slot_ids, d_slot_ids) {
+            (Some(sids), Some(buf)) => {
+                buf.upload_i32_slice(sids)?;
+                buf.ptr.cast::<i32>()
+            }
+            _ => ptr::null(),
+        };
         let stream: HipStream = ptr::null_mut();
 
         for (block, bcache) in self.blocks.iter_mut().zip(batched_caches.iter()) {
@@ -3767,6 +3914,7 @@ impl GpuResidentModel {
                         block.num_kv_heads as c_int,
                         block.head_dim as c_int,
                         d_batch_pos.ptr.cast::<i32>(),
+                        d_slot_ptr,
                         i32::from(block.use_rope),
                         block.rope_theta,
                         stream,
@@ -3785,6 +3933,7 @@ impl GpuResidentModel {
                         batch as c_int,
                         bcache.max_seq as c_int,
                         d_batch_pos.ptr.cast::<i32>(),
+                        d_slot_ptr,
                         block.num_q_heads as c_int,
                         block.num_kv_heads as c_int,
                         block.head_dim as c_int,

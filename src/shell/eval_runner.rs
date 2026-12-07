@@ -796,11 +796,18 @@ pub mod rocm_eval {
                     positions[s] = prompt_ids.len() as i32;
                 }
 
-                // 2. Batched decode loop: ONE Q4 weight pass per step for all `b` prompts!
+                // 2. Active-compacted batched decode loop: drops finished slots immediately so
+                //    1 rambling prompt never forces 31 finished slots through Q4 GEMM!
+                let d_slot_ids = DeviceBuf::alloc_bytes(b * std::mem::size_of::<i32>())?;
+                let mut comp_toks = Vec::with_capacity(b);
+                let mut comp_pos = Vec::with_capacity(b);
+                let mut comp_slots = Vec::with_capacity(b);
                 let t0 = Instant::now();
                 let mut decode_steps = 0usize;
                 for step in 0..max_tokens {
-                    let mut any_active = false;
+                    comp_toks.clear();
+                    comp_pos.clear();
+                    comp_slots.clear();
                     for s in 0..b {
                         if !active[s] {
                             continue;
@@ -810,26 +817,29 @@ pub mod rocm_eval {
                             positions[s] = -1;
                         } else {
                             generated[s].push(cur_toks[s]);
-                            any_active = true;
+                            comp_toks.push(cur_toks[s]);
+                            comp_pos.push(positions[s]);
+                            comp_slots.push(s as i32);
                         }
                     }
-                    if !any_active || step + 1 >= max_tokens {
+                    if comp_toks.is_empty() || step + 1 >= max_tokens {
                         break;
                     }
-                    let next_ids = self.model.forward_batched_decode_argmax_gpu(
+                    let next_ids = self.model.forward_batched_decode_argmax_slots_gpu(
                         self.gpu,
-                        &cur_toks,
-                        &positions,
+                        &comp_toks,
+                        &comp_pos,
+                        Some(&comp_slots),
                         batched_caches,
                         d_batch_pos,
+                        Some(&d_slot_ids),
                         self.ws,
                     )?;
                     decode_steps += 1;
-                    for s in 0..b {
-                        if active[s] {
-                            cur_toks[s] = next_ids[s];
-                            positions[s] += 1;
-                        }
+                    for (ci, &slot_i32) in comp_slots.iter().enumerate() {
+                        let s = slot_i32 as usize;
+                        cur_toks[s] = next_ids[ci];
+                        positions[s] += 1;
                     }
                 }
                 let per_item_secs = if decode_steps > 0 {
