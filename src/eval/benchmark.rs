@@ -142,7 +142,7 @@ pub fn exact_code_tasks_for_train_offset(offset: usize, count: usize) -> Vec<Ext
             let a = ((seed.wrapping_mul(17).wrapping_add(3)) % 9 + 2) as i64;
             let b = ((seed.wrapping_mul(31).wrapping_add(5)) % 8 + 2) as i64;
             let c = ((seed.wrapping_mul(13).wrapping_add(7)) % 11) as i64;
-            let (prompt, expected) = match seed % 8 {
+            let (prompt, expected) = match seed % 16 {
                 0 => (
                     format!(
                         "Read this JavaScript function:\n\n```js\nfunction calcLinear(a, b, c) {{ return a * b + c; }}\n```\n\nWhat does calcLinear({a}, {b}, {c}) return? Reply with only the value."
@@ -164,7 +164,7 @@ pub fn exact_code_tasks_for_train_offset(offset: usize, count: usize) -> Vec<Ext
                     a.min(b).to_string(),
                 ),
                 3 => {
-                    let v = if (seed / 8).is_multiple_of(2) { a } else { -b };
+                    let v = if (seed / 16).is_multiple_of(2) { a } else { -b };
                     (
                         format!(
                             "Read this JavaScript function:\n\n```js\nfunction isPositive(v) {{ return v > 0; }}\n```\n\nWhat does isPositive({v}) return? Reply with only the value."
@@ -174,7 +174,7 @@ pub fn exact_code_tasks_for_train_offset(offset: usize, count: usize) -> Vec<Ext
                 }
                 4 => {
                     let wa = WORDS_A[(seed as usize) % WORDS_A.len()];
-                    let wb = WORDS_B[((seed / 8) as usize) % WORDS_B.len()];
+                    let wb = WORDS_B[((seed / 16) as usize) % WORDS_B.len()];
                     (
                         format!(
                             "Read this JavaScript function:\n\n```js\nfunction concatPair(a, b) {{ return a + \"-\" + b; }}\n```\n\nWhat does concatPair(\"{wa}\", \"{wb}\") return? Reply with only the value."
@@ -200,12 +200,96 @@ pub fn exact_code_tasks_for_train_offset(offset: usize, count: usize) -> Vec<Ext
                     ),
                     ((a * 3 + c) % b).to_string(),
                 ),
-                _ => (
+                7 => (
                     format!(
                         "Read this JavaScript function:\n\n```js\nfunction tripleVal(k) {{ return 3 * k; }}\n```\n\nWhat does tripleVal({a}) return? Reply with only the value."
                     ),
                     (3 * a).to_string(),
                 ),
+                8 => {
+                    let n = (seed % 5 + 2) as i64;
+                    let mut acc = 0i64;
+                    for k in 1..=n {
+                        acc += 2 * k;
+                    }
+                    (
+                        format!(
+                            "Read this JavaScript function:\n\n```js\nfunction sumDoubles(n) {{ let s = 0; for (let i = 1; i <= n; i += 1) s += 2 * i; return s; }}\n```\n\nWhat does sumDoubles({n}) return? Reply with only the value."
+                        ),
+                        acc.to_string(),
+                    )
+                }
+                9 => {
+                    let wa = WORDS_A[(seed as usize) % WORDS_A.len()];
+                    let rev: String = wa.chars().rev().collect();
+                    (
+                        format!(
+                            "Read this JavaScript function:\n\n```js\nfunction flipWord(w) {{ return w.split(\"\").reverse().join(\"\"); }}\n```\n\nWhat does flipWord(\"{wa}\") return? Reply with only the value."
+                        ),
+                        rev,
+                    )
+                }
+                10 => {
+                    let wa = WORDS_A[(seed as usize) % WORDS_A.len()];
+                    (
+                        format!(
+                            "Read this JavaScript function:\n\n```js\nfunction shoutWord(w) {{ return w.toUpperCase(); }}\n```\n\nWhat does shoutWord(\"{wa}\") return? Reply with only the value."
+                        ),
+                        wa.to_ascii_uppercase(),
+                    )
+                }
+                11 => {
+                    let xs = [a, -b, c, a - 1];
+                    let pos_cnt = xs.iter().filter(|&&v| v > 0).count();
+                    (
+                        format!(
+                            "Read this JavaScript function:\n\n```js\nfunction countPos(arr) {{ return arr.filter(x => x > 0).length; }}\n```\n\nWhat does countPos([{}, {}, {}, {}]) return? Reply with only the value.",
+                            xs[0], xs[1], xs[2], xs[3]
+                        ),
+                        pos_cnt.to_string(),
+                    )
+                }
+                12 => {
+                    let xs = [a, b, c];
+                    let prod = a * b;
+                    (
+                        format!(
+                            "Read this JavaScript function:\n\n```js\nfunction firstTwoProd(arr) {{ return arr[0] * arr[1]; }}\n```\n\nWhat does firstTwoProd([{}, {}, {}]) return? Reply with only the value.",
+                            xs[0], xs[1], xs[2]
+                        ),
+                        prod.to_string(),
+                    )
+                }
+                13 => {
+                    let cond = (a + b) % 2 == 0;
+                    (
+                        format!(
+                            "Read this JavaScript function:\n\n```js\nfunction bothSameParity(x, y) {{ return (x + y) % 2 === 0; }}\n```\n\nWhat does bothSameParity({a}, {b}) return? Reply with only the value."
+                        ),
+                        if cond { "true" } else { "false" }.to_string(),
+                    )
+                }
+                14 => {
+                    let wa = WORDS_A[(seed as usize) % WORDS_A.len()];
+                    let first = wa.chars().next().unwrap_or('a');
+                    (
+                        format!(
+                            "Read this JavaScript function:\n\n```js\nfunction firstChar(s) {{ return s[0]; }}\n```\n\nWhat does firstChar(\"{wa}\") return? Reply with only the value."
+                        ),
+                        first.to_string(),
+                    )
+                }
+                _ => {
+                    let xs = [a, b, c];
+                    let total = a + b + c;
+                    (
+                        format!(
+                            "Read this JavaScript function:\n\n```js\nfunction addThree(arr) {{ return arr[0] + arr[1] + arr[2]; }}\n```\n\nWhat does addThree([{}, {}, {}]) return? Reply with only the value.",
+                            xs[0], xs[1], xs[2]
+                        ),
+                        total.to_string(),
+                    )
+                }
             };
             ExternalSuiteTask {
                 id: format!("train-code-read-{seed}"),

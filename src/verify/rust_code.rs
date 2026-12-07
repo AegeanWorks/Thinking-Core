@@ -395,6 +395,66 @@ mod tests { use super::*; #[test] fn t() { assert_eq!(transpose(&[vec![1, 2, 3],
             test_harness: r#"#[cfg(test)]
 mod tests { use super::*; #[test] fn t() { assert_eq!(zip_max(&[1, 5, 3], &[4, 2]), vec![4, 5]); } }"#,
         },
+        RustCodeTask {
+            id: "train-rust-count-gt",
+            prompt: "Write a Rust function `pub fn count_greater(nums: &[i32], limit: i32) -> usize` returning how many elements in `nums` are strictly greater than `limit`. Reply with only the Rust code.",
+            test_harness: r#"#[cfg(test)]
+mod tests { use super::*; #[test] fn t() { assert_eq!(count_greater(&[1, 5, 3, 7], 3), 2); assert_eq!(count_greater(&[], 0), 0); } }"#,
+        },
+        RustCodeTask {
+            id: "train-rust-min-max",
+            prompt: "Write a Rust function `pub fn min_max(nums: &[i32]) -> Option<(i32, i32)>` returning `Some((min, max))` of `nums`, or `None` if empty. Reply with only the Rust code.",
+            test_harness: r#"#[cfg(test)]
+mod tests { use super::*; #[test] fn t() { assert_eq!(min_max(&[4, -1, 9, 2]), Some((-1, 9))); assert_eq!(min_max(&[]), None); } }"#,
+        },
+        RustCodeTask {
+            id: "train-rust-reverse-words",
+            prompt: "Write a Rust function `pub fn reverse_words(s: &str) -> String` reversing the order of whitespace-separated words joined by single spaces. Reply with only the Rust code.",
+            test_harness: r#"#[cfg(test)]
+mod tests { use super::*; #[test] fn t() { assert_eq!(reverse_words("  hello   world  rust "), "rust world hello"); assert_eq!(reverse_words("   "), ""); } }"#,
+        },
+        RustCodeTask {
+            id: "train-rust-sort-by-abs",
+            prompt: "Write a Rust function `pub fn sort_by_abs(mut nums: Vec<i32>) -> Vec<i32>` sorting `nums` by `(x.abs(), x)` ascending. Reply with only the Rust code.",
+            test_harness: r#"#[cfg(test)]
+mod tests { use super::*; #[test] fn t() { assert_eq!(sort_by_abs(vec![-2, 2, -1, 3, 0]), vec![0, -1, -2, 2, 3]); } }"#,
+        },
+        RustCodeTask {
+            id: "train-rust-char-freq",
+            prompt: "Write a Rust function `pub fn count_char(s: &str, target: char) -> usize` returning the number of occurrences of `target` in `s`. Reply with only the Rust code.",
+            test_harness: r#"#[cfg(test)]
+mod tests { use super::*; #[test] fn t() { assert_eq!(count_char("banana", 'a'), 3); assert_eq!(count_char("", 'a'), 0); } }"#,
+        },
+        RustCodeTask {
+            id: "train-rust-strip-prefix-zeros",
+            prompt: "Write a Rust function `pub fn strip_leading_zeros<'a>(nums: &'a [i32]) -> &'a [i32]` returning the subslice after all leading `0` elements. Reply with only the Rust code.",
+            test_harness: r#"#[cfg(test)]
+mod tests { use super::*; #[test] fn t() { assert_eq!(strip_leading_zeros(&[0, 0, 3, 0, 1]), &[3, 0, 1]); assert_eq!(strip_leading_zeros(&[0, 0]), &[]); } }"#,
+        },
+        RustCodeTask {
+            id: "train-rust-pow-u64",
+            prompt: "Write a Rust function `pub fn int_pow(mut base: u64, mut exp: u32) -> u64` computing `base^exp` iteratively (`int_pow(x, 0) == 1`). Reply with only the Rust code.",
+            test_harness: r#"#[cfg(test)]
+mod tests { use super::*; #[test] fn t() { assert_eq!(int_pow(2, 10), 1024); assert_eq!(int_pow(5, 0), 1); } }"#,
+        },
+        RustCodeTask {
+            id: "train-rust-pair-diffs",
+            prompt: "Write a Rust function `pub fn adjacent_diffs(nums: &[i32]) -> Vec<i32>` returning `nums[i+1] - nums[i]` for each adjacent pair (empty if `nums.len() < 2`). Reply with only the Rust code.",
+            test_harness: r#"#[cfg(test)]
+mod tests { use super::*; #[test] fn t() { assert_eq!(adjacent_diffs(&[10, 13, 11, 20]), vec![3, -2, 9]); assert_eq!(adjacent_diffs(&[5]), vec![]); } }"#,
+        },
+        RustCodeTask {
+            id: "train-rust-split-once-colon",
+            prompt: "Write a Rust function `pub fn split_colon<'a>(s: &'a str) -> Option<(&'a str, &'a str)>` splitting `s` on the first `:` into trimmed `(left, right)`, returning `None` if no `:` exists. Reply with only the Rust code.",
+            test_harness: r#"#[cfg(test)]
+mod tests { use super::*; #[test] fn t() { assert_eq!(split_colon(" a : b:c "), Some(("a", "b:c"))); assert_eq!(split_colon("plain"), None); } }"#,
+        },
+        RustCodeTask {
+            id: "train-rust-filter-pos-sum",
+            prompt: "Write a Rust function `pub fn sum_positive(nums: &[i64]) -> i64` returning the sum of all strictly positive numbers in `nums`. Reply with only the Rust code.",
+            test_harness: r#"#[cfg(test)]
+mod tests { use super::*; #[test] fn t() { assert_eq!(sum_positive(&[-3, 0, 4, -1, 6]), 10); assert_eq!(sum_positive(&[-2, -5]), 0); } }"#,
+        },
     ]
 }
 

@@ -675,39 +675,45 @@ pub mod rocm_eval {
                 }
             }
 
-            // 4. Held-out Rust coding tasks: batched B=8 GPU decode + parallel `rustc` verification.
+            // 4. Held-out Rust coding tasks: batched B=8 GPU decode + bounded (<=4) parallel `rustc`.
             let rust_prompts: Vec<String> = rust_tasks
                 .iter()
                 .map(|t| format_smollm3_chat(None, t.prompt, opts.think))
                 .collect();
             let rust_res = ctx.generate_batch(&rust_prompts, opts.max_tokens, &batched_caches, &d_batch_pos)?;
-            let mut rust_jobs = Vec::with_capacity(rust_tasks.len());
+            let mut rust_pending = Vec::with_capacity(rust_tasks.len());
             for (task, (resp, n, s)) in rust_tasks.iter().zip(rust_res) {
                 total_toks += n;
                 total_secs += s;
                 if strip_think_block(&resp).is_none() {
                     truncated_thoughts += 1;
                 }
-                let task_id = task.id.to_string();
-                let harness = task.test_harness;
-                let handle = std::thread::spawn(move || {
-                    (task_id, verify_rust_code_sandboxed(&resp, harness))
-                });
-                rust_jobs.push(handle);
+                rust_pending.push((task.id.to_string(), task.test_harness, resp));
             }
-            for handle in rust_jobs {
-                let (task_id, ver) = handle
-                    .join()
-                    .map_err(|_| "Rust verifier worker thread panicked.".to_string())?;
-                outcomes.push((task_id.clone(), ver.passed));
-                if ver.passed {
-                    code_passed += 1;
-                } else {
-                    failures.push(EvalFailure {
-                        task_id,
-                        category: "rust_code",
-                        diagnostics: ver.diagnostics,
-                    });
+            for batch in rust_pending.chunks(4) {
+                let mut handles = Vec::with_capacity(batch.len());
+                for (task_id, harness, resp) in batch {
+                    let task_id = task_id.clone();
+                    let harness = *harness;
+                    let resp = resp.clone();
+                    handles.push(std::thread::spawn(move || {
+                        (task_id, verify_rust_code_sandboxed(&resp, harness))
+                    }));
+                }
+                for handle in handles {
+                    let (task_id, ver) = handle
+                        .join()
+                        .map_err(|_| "Rust verifier worker thread panicked.".to_string())?;
+                    outcomes.push((task_id.clone(), ver.passed));
+                    if ver.passed {
+                        code_passed += 1;
+                    } else {
+                        failures.push(EvalFailure {
+                            task_id,
+                            category: "rust_code",
+                            diagnostics: ver.diagnostics,
+                        });
+                    }
                 }
             }
 

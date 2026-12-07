@@ -191,7 +191,7 @@ fn wilson_newcombe_bonferroni_three_way_splits_and_jsonl_suite_parser() {
     let r_train = rust_tasks_for_split(EvalSplit::Train);
     let r_val = rust_tasks_for_split(EvalSplit::Validation);
     let r_test = rust_tasks_for_split(EvalSplit::LockedTest);
-    assert_eq!((r_train.len(), r_val.len(), r_test.len()), (8, 15, 10));
+    assert_eq!((r_train.len(), r_val.len(), r_test.len()), (18, 15, 10));
     let s_train: HashSet<_> = r_train.iter().map(|t| t.id).collect();
     let s_val: HashSet<_> = r_val.iter().map(|t| t.id).collect();
     let s_test: HashSet<_> = r_test.iter().map(|t| t.id).collect();
@@ -304,9 +304,9 @@ fn audit_regressions_mcnemar_benchmark_and_rust_extraction() {
 
     // 8. Train-only exact-value code-reading tasks are deterministic and 100% disjoint from Anvil.
     use thinking_core::eval::benchmark::exact_code_tasks_for_train_offset;
-    let train_exact = exact_code_tasks_for_train_offset(0, 16);
-    assert_eq!(train_exact.len(), 16);
-    assert_eq!(train_exact, exact_code_tasks_for_train_offset(0, 16));
+    let train_exact = exact_code_tasks_for_train_offset(0, 32);
+    assert_eq!(train_exact.len(), 32);
+    assert_eq!(train_exact, exact_code_tasks_for_train_offset(0, 32));
     for t in &train_exact {
         assert!(!v_ids.contains(t.id.as_str()));
         assert!(!t_ids.contains(t.id.as_str()));
