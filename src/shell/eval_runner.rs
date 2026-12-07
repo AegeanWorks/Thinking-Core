@@ -937,7 +937,7 @@ pub mod rocm_eval {
             .saturating_add(opts.polyglot_count)
             .saturating_add(opts.repo_count);
         let short_pool_len = opts.context_count.saturating_add(anvil_tasks.len());
-        let max_batch = std_pool_len.max(short_pool_len).min(64);
+        let max_batch = std_pool_len.max(short_pool_len).min(32);
         let batched_max_seq = (opts.max_tokens + 768).min(1536);
         let per_slot_bytes = model
             .config

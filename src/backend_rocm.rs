@@ -314,6 +314,14 @@ extern "C" {
         n: c_int,
         stream: *mut c_void,
     ) -> HipError;
+    fn tc_scale_rows_f32(
+        src: *const f32,
+        row_scales: *const f32,
+        dst: *mut f32,
+        rows: c_int,
+        cols: c_int,
+        stream: *mut c_void,
+    ) -> HipError;
     fn tc_rms_norm_backward_f32(
         d_y: *const f32,
         x: *const f32,
@@ -5470,6 +5478,342 @@ impl GpuResidentModel {
         }
     }
 
+    /// Runs trainable layers `start_layer..blocks.len()` for one sequence and appends its
+    /// `sel_rows = rows - row_start` answer activations into `pool` starting at `pool.sel_rows`.
+    /// Returns the starting row offset inside `pool`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_top_k_append_pool_gpu(
+        &mut self,
+        gpu: &RocmBackend,
+        x_prefix: &[f32],
+        x_prefix_gpu: Option<&DeviceBuf>,
+        rows: usize,
+        row_start: usize,
+        start_layer: usize,
+        cached_layers: &[GpuTopKLayerCache],
+        need_bwd: bool,
+        caches: &mut [GpuLayerKvCache],
+        ws: &mut GpuWorkspace,
+        pool: &mut GpuTopKSeqPool,
+    ) -> Result<usize, String> {
+        let d = self.config.hidden_size;
+        let q_dim = self.config.num_attention_heads * self.config.head_dim;
+        let inter = self.config.intermediate_size;
+        let num_layers = self.blocks.len().saturating_sub(start_layer);
+        if rows == 0
+            || row_start >= rows
+            || (x_prefix_gpu.is_none() && x_prefix.len() != rows * d)
+            || num_layers == 0
+            || pool.num_layers != num_layers
+        {
+            return Err("Invalid arguments/pool for forward_top_k_append_pool_gpu.".to_string());
+        }
+        let sel_rows = rows - row_start;
+        let pack_off = pool.sel_rows;
+        if pack_off.saturating_add(sel_rows) > pool.max_sel_rows {
+            return Err(format!(
+                "forward_top_k_append_pool_gpu overflow: {} + {} > max_sel_rows={}.",
+                pack_off, sel_rows, pool.max_sel_rows
+            ));
+        }
+
+        let stream: HipStream = ptr::null_mut();
+        ws.ensure_rows(&self.config, rows)?;
+        if let Some(d_pre) = x_prefix_gpu {
+            let pre_bytes = rows
+                .checked_mul(d)
+                .and_then(|n| n.checked_mul(std::mem::size_of::<f32>()))
+                .ok_or_else(|| "packed forward x_prefix bytes overflow.".to_string())?;
+            ws.d_x.copy_from_device_async(d_pre, pre_bytes, stream)?;
+        } else {
+            ws.d_x.upload_f32_slice(x_prefix)?;
+        }
+
+        let sel_elems = sel_rows * d;
+        let row_start_elems = row_start * d;
+        let pack_d_elems = pack_off * d;
+        let sel_q_elems = sel_rows * q_dim;
+        let row_start_q_elems = row_start * q_dim;
+        let pack_q_elems = pack_off * q_dim;
+        let gu_bytes = sel_rows * 2 * inter * std::mem::size_of::<f32>();
+        let gu_offset = row_start * 2 * inter;
+        let pack_gu_elems = pack_off * 2 * inter;
+
+        let last_block_idx = self.blocks.len() - 1;
+        for (li, idx) in (start_layer..self.blocks.len()).enumerate() {
+            let is_last = idx == last_block_idx;
+            let mlp_start = if is_last { row_start } else { 0 };
+            self.blocks[idx].forward_in_place_gpu_cached_mlp_from(
+                gpu,
+                rows,
+                0,
+                mlp_start,
+                &mut caches[idx],
+                ws,
+                cached_layers.get(li),
+            )?;
+            if need_bwd {
+                let h_mlp_offset = if is_last { 0 } else { row_start_elems };
+                check_hip(
+                    unsafe {
+                        tc_bf16_to_f32_offset(
+                            ws.d_h_bf16.ptr.cast::<u16>(),
+                            pool.d_h_mlp[li].ptr.cast::<f32>().add(pack_d_elems),
+                            h_mlp_offset,
+                            sel_elems as c_int,
+                            stream,
+                        )
+                    },
+                    "tc_bf16_to_f32_offset(pack_h_mlp)",
+                )?;
+                check_hip(
+                    unsafe {
+                        tc_bf16_to_f32_offset(
+                            ws.d_attn_bf16.ptr.cast::<u16>(),
+                            pool.d_h_o[li].ptr.cast::<f32>().add(pack_q_elems),
+                            row_start_q_elems,
+                            sel_q_elems as c_int,
+                            stream,
+                        )
+                    },
+                    "tc_bf16_to_f32_offset(pack_h_o)",
+                )?;
+                let (x_sub_ptr, mlp_sub_ptr, sub_off) = if is_last {
+                    (
+                        unsafe { ws.d_x.ptr.cast::<f32>().add(row_start_elems) },
+                        ws.d_mlp.ptr.cast::<f32>(),
+                        0usize,
+                    )
+                } else {
+                    (
+                        ws.d_x.ptr.cast::<f32>(),
+                        ws.d_mlp.ptr.cast::<f32>(),
+                        row_start_elems,
+                    )
+                };
+                check_hip(
+                    unsafe {
+                        tc_sub_f32_offset(
+                            x_sub_ptr,
+                            mlp_sub_ptr,
+                            pool.d_x_mid[li].ptr.cast::<f32>().add(pack_d_elems),
+                            sub_off,
+                            sel_elems as c_int,
+                            stream,
+                        )
+                    },
+                    "tc_sub_f32_offset(pack_x_mid)",
+                )?;
+                let src_gu = if is_last {
+                    ws.d_gate_up.ptr as *const c_void
+                } else {
+                    unsafe { ws.d_gate_up.ptr.cast::<f32>().add(gu_offset) as *const c_void }
+                };
+                let dst_gu = unsafe { pool.d_gate_up[li].ptr.cast::<f32>().add(pack_gu_elems) as *mut c_void };
+                check_hip(
+                    unsafe {
+                        hipMemcpyAsync(dst_gu, src_gu, gu_bytes, HIP_MEMCPY_DEVICE_TO_DEVICE, stream)
+                    },
+                    "hipMemcpyAsyncD2D(pack_gate_up)",
+                )?;
+            }
+        }
+
+        // Always copy final `x_out` answer slice D2D into `pool.d_x_out[pack_off..]` for packed `lm_head`.
+        let x_out_bytes = sel_elems * std::mem::size_of::<f32>();
+        let src_xout = unsafe { ws.d_x.ptr.cast::<f32>().add(row_start_elems) as *const c_void };
+        let dst_xout = unsafe { pool.d_x_out.ptr.cast::<f32>().add(pack_d_elems) as *mut c_void };
+        check_hip(
+            unsafe {
+                hipMemcpyAsync(dst_xout, src_xout, x_out_bytes, HIP_MEMCPY_DEVICE_TO_DEVICE, stream)
+            },
+            "hipMemcpyAsyncD2D(pack_x_out)",
+        )?;
+        pool.sel_rows = pack_off + sel_rows;
+        Ok(pack_off)
+    }
+
+    /// Runs `final_norm -> lm_head -> CE -> (optional) lm_head backward` ONCE over all
+    /// `pool.sel_rows` packed answer tokens across multiple sequences!
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_packed_lm_head_ce_backward_gpu(
+        &self,
+        gpu: &RocmBackend,
+        targets: &[u32],
+        cached_lm_head_bf16: Option<&DeviceBuf>,
+        need_nll: bool,
+        need_bwd: bool,
+        ws: &mut GpuWorkspace,
+        pool: &GpuTopKSeqPool,
+    ) -> Result<Vec<f32>, String> {
+        let sel_rows = pool.sel_rows;
+        if sel_rows == 0 || targets.len() != sel_rows {
+            return Err(format!(
+                "run_packed_lm_head_ce_backward_gpu mismatch: sel_rows={sel_rows}, targets={}.",
+                targets.len()
+            ));
+        }
+        let d = self.config.hidden_size;
+        let vocab = self.config.vocab_size;
+        let stream: HipStream = ptr::null_mut();
+
+        let need_w_bytes = vocab
+            .checked_mul(d)
+            .and_then(|n| n.checked_mul(2))
+            .ok_or_else(|| "LM head byte size overflow.".to_string())?;
+        if let Some(buf) = cached_lm_head_bf16 {
+            if buf.bytes < need_w_bytes {
+                return Err("Cached LM head buffer too small.".to_string());
+            }
+        } else if let GpuLinearWeight::Q4(mat) = &self.lm_head_gpu {
+            RocmBackend::ensure_scratch(&gpu.scratch_dequant_bf16, need_w_bytes)?;
+            let w_guard = gpu.scratch_dequant_bf16.borrow();
+            let d_w = w_guard.as_ref().unwrap();
+            check_hip(
+                unsafe {
+                    tc_dequant_q4_to_bf16(
+                        mat.qdata_buf.ptr.cast::<u8>(),
+                        mat.scales_buf.ptr.cast::<u16>(),
+                        d_w.ptr.cast::<u16>(),
+                        mat.out_features as c_int,
+                        mat.in_features as c_int,
+                        stream,
+                    )
+                },
+                "tc_dequant_q4_to_bf16(packed_ce_bwd)",
+            )?;
+        }
+
+        let max_chunk = if cached_lm_head_bf16.is_some() {
+            sel_rows.min(LM_HEAD_TRAIN_CHUNK)
+        } else {
+            sel_rows.min(LM_HEAD_BATCH_CHUNK)
+        };
+        ws.ensure_rows(&self.config, max_chunk)?;
+        let d_logits_ptr = if cached_lm_head_bf16.is_some() {
+            pool.d_logits_chunk.ptr
+        } else {
+            ws.d_logits_batch.ptr
+        };
+        let grad_bytes = max_chunk * vocab * std::mem::size_of::<u16>();
+        let targets_bytes = sel_rows * std::mem::size_of::<i32>();
+        let nll_bytes = sel_rows * std::mem::size_of::<f32>();
+        RocmBackend::ensure_scratch(&gpu.scratch_ce_grad_bf16, grad_bytes)?;
+        RocmBackend::ensure_scratch(&gpu.scratch_ce_targets, targets_bytes)?;
+        RocmBackend::ensure_scratch(&gpu.scratch_ce_nll, nll_bytes)?;
+
+        let d_grad_guard = gpu.scratch_ce_grad_bf16.borrow();
+        let d_targets_guard = gpu.scratch_ce_targets.borrow();
+        let d_nll_guard = gpu.scratch_ce_nll.borrow();
+        let d_targets = d_targets_guard.as_ref().unwrap();
+        let d_nll = d_nll_guard.as_ref().unwrap();
+
+        let mut all_targets = Vec::with_capacity(sel_rows);
+        for &t in targets {
+            if (t as usize) >= vocab {
+                return Err(format!("Target token {t} out of bounds for vocab={vocab}."));
+            }
+            all_targets.push(t as i32);
+        }
+        d_targets.upload_i32_slice(&all_targets)?;
+
+        let alpha: f32 = 1.0;
+        let beta: f32 = 0.0;
+        let mut offset = 0usize;
+        while offset < sel_rows {
+            let chunk = (sel_rows - offset).min(max_chunk);
+            let row_ptr = unsafe { pool.d_x_out.ptr.cast::<f32>().add(offset * d) };
+            check_hip(
+                unsafe {
+                    tc_rms_norm_f32_to_bf16(
+                        row_ptr,
+                        self.final_norm_gpu.ptr.cast::<f32>(),
+                        ws.d_h_bf16.ptr.cast::<u16>(),
+                        chunk as c_int,
+                        d as c_int,
+                        self.config.rms_norm_eps,
+                        stream,
+                    )
+                },
+                "tc_rms_norm_f32_to_bf16(packed_ce)",
+            )?;
+            gpu.linear_dev_cached(
+                ws.d_h_bf16.ptr as *const c_void,
+                &self.lm_head_gpu,
+                cached_lm_head_bf16,
+                d_logits_ptr,
+                chunk,
+                stream,
+            )?;
+            let d_grad_bf16 = d_grad_guard.as_ref().unwrap();
+            check_hip(
+                unsafe {
+                    tc_cross_entropy_grad_f32_to_bf16(
+                        d_logits_ptr.cast::<f32>(),
+                        d_targets.ptr.cast::<i32>().add(offset),
+                        d_grad_bf16.ptr.cast::<u16>(),
+                        d_nll.ptr.cast::<f32>().add(offset),
+                        chunk as c_int,
+                        vocab as c_int,
+                        stream,
+                    )
+                },
+                "tc_cross_entropy_grad_f32_to_bf16(packed)",
+            )?;
+            if need_bwd {
+                let d_w_guard = gpu.scratch_dequant_bf16.borrow();
+                let d_w_ptr: *const c_void = if let Some(buf) = cached_lm_head_bf16 {
+                    buf.ptr as *const c_void
+                } else {
+                    match &self.lm_head_gpu {
+                        GpuLinearWeight::Bf16(mat) => mat.buf.ptr as *const c_void,
+                        GpuLinearWeight::Q4(_) => d_w_guard.as_ref().unwrap().ptr as *const c_void,
+                    }
+                };
+                let out_ptr = unsafe { pool.d_norm_h.ptr.cast::<f32>().add(offset * d) as *mut c_void };
+                check_rocblas(
+                    unsafe {
+                        rocblas_gemm_ex(
+                            gpu.handle,
+                            ROCBLAS_OPERATION_NONE,
+                            ROCBLAS_OPERATION_NONE,
+                            d as c_int,
+                            chunk as c_int,
+                            vocab as c_int,
+                            (&alpha as *const f32).cast::<c_void>(),
+                            d_w_ptr,
+                            ROCBLAS_DATATYPE_BF16_R,
+                            d as c_int,
+                            d_grad_bf16.ptr as *const c_void,
+                            ROCBLAS_DATATYPE_BF16_R,
+                            vocab as c_int,
+                            (&beta as *const f32).cast::<c_void>(),
+                            out_ptr as *const c_void,
+                            ROCBLAS_DATATYPE_F32_R,
+                            d as c_int,
+                            out_ptr,
+                            ROCBLAS_DATATYPE_F32_R,
+                            d as c_int,
+                            ROCBLAS_DATATYPE_F32_R,
+                            ROCBLAS_GEMM_ALGO_STANDARD,
+                            0,
+                            0,
+                        )
+                    },
+                    "rocblas_gemm_ex(packed_ce_lm_head_bwd)",
+                )?;
+            }
+            offset += chunk;
+        }
+        if need_nll {
+            let mut host_nll = vec![0.0f32; sel_rows];
+            d_nll.copy_to_f32_slice(&mut host_nll)?;
+            Ok(host_nll)
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
     /// 100% GPU-resident top-K backward pass accumulating exact analytical `(mlp_experts, o_experts)`
     /// `(dA, dB)` gradients directly into `accum` in VRAM (zero activation D2H/H2D, zero CPU loops!).
     #[allow(clippy::too_many_arguments)]
@@ -5485,6 +5829,43 @@ impl GpuResidentModel {
         if token_scale == 0.0 || !token_scale.is_finite() || pool.sel_rows == 0 {
             return Ok(());
         }
+        self.backprop_top_k_pooled_rows_gpu(
+            gpu,
+            start_layer,
+            pool,
+            cached_layers,
+            None,
+            token_scale,
+            accum,
+        )
+    }
+
+    /// Packed multi-sequence GPU top-K backward pass supporting per-row scales (exact SFT + CPO-SimPO).
+    #[allow(clippy::too_many_arguments)]
+    pub fn backprop_top_k_pooled_rows_gpu(
+        &self,
+        gpu: &RocmBackend,
+        start_layer: usize,
+        pool: &GpuTopKSeqPool,
+        cached_layers: &[GpuTopKLayerCache],
+        row_scales: Option<&[f32]>,
+        uniform_scale: f32,
+        accum: &mut GpuTopKGradAccum,
+    ) -> Result<(), String> {
+        if pool.sel_rows == 0 {
+            return Ok(());
+        }
+        if let Some(rs) = row_scales {
+            if rs.len() != pool.sel_rows {
+                return Err(format!(
+                    "backprop_top_k_pooled_rows_gpu row_scales len={} != sel_rows={}.",
+                    rs.len(),
+                    pool.sel_rows
+                ));
+            }
+        } else if uniform_scale == 0.0 || !uniform_scale.is_finite() {
+            return Ok(());
+        }
         let s = pool.sel_rows;
         let d = self.config.hidden_size;
         let q_dim = self.config.num_attention_heads * self.config.head_dim;
@@ -5494,20 +5875,37 @@ impl GpuResidentModel {
         let o_rank = accum.o_rank;
         let stream: HipStream = ptr::null_mut();
 
-        // 1. Scale `d_norm_h` by `token_scale` and backprop through `final_norm` -> `accum.d_grad_cur`.
+        // 1. Scale `d_norm_h` by per-row or uniform scale and backprop through `final_norm` -> `accum.d_grad_cur`.
         let sd = s * d;
-        check_hip(
-            unsafe {
-                tc_scale_f32(
-                    pool.d_norm_h.ptr.cast::<f32>(),
-                    accum.d_grad_tmp.ptr.cast::<f32>(),
-                    token_scale,
-                    sd as c_int,
-                    stream,
-                )
-            },
-            "tc_scale_f32(d_norm_h)",
-        )?;
+        if let Some(rs) = row_scales {
+            accum.d_row_scales.upload_f32_slice(rs)?;
+            check_hip(
+                unsafe {
+                    tc_scale_rows_f32(
+                        pool.d_norm_h.ptr.cast::<f32>(),
+                        accum.d_row_scales.ptr.cast::<f32>(),
+                        accum.d_grad_tmp.ptr.cast::<f32>(),
+                        s as c_int,
+                        d as c_int,
+                        stream,
+                    )
+                },
+                "tc_scale_rows_f32(d_norm_h)",
+            )?;
+        } else {
+            check_hip(
+                unsafe {
+                    tc_scale_f32(
+                        pool.d_norm_h.ptr.cast::<f32>(),
+                        accum.d_grad_tmp.ptr.cast::<f32>(),
+                        uniform_scale,
+                        sd as c_int,
+                        stream,
+                    )
+                },
+                "tc_scale_f32(d_norm_h)",
+            )?;
+        }
         check_hip(
             unsafe {
                 tc_rms_norm_backward_f32(
@@ -5935,6 +6333,7 @@ pub struct GpuTopKGradAccum {
     pub d_grad_tmp: DeviceBuf,
     pub d_lora_hid: DeviceBuf,
     pub d_lora_dhid: DeviceBuf,
+    pub d_row_scales: DeviceBuf,
 }
 
 impl GpuTopKGradAccum {
@@ -5990,6 +6389,7 @@ impl GpuTopKGradAccum {
             d_grad_tmp: DeviceBuf::alloc_bytes(d_rows_bytes)?,
             d_lora_hid: DeviceBuf::alloc_bytes(lora_tmp_bytes)?,
             d_lora_dhid: DeviceBuf::alloc_bytes(lora_tmp_bytes)?,
+            d_row_scales: DeviceBuf::alloc_bytes(rows * f32_sz)?,
         })
     }
 

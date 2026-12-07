@@ -1808,6 +1808,21 @@ __global__ void k_rms_norm_backward_f32(
     }
 }
 
+__global__ void k_scale_rows_f32(
+    const float* __restrict__ src,
+    const float* __restrict__ row_scales,
+    float* __restrict__ dst,
+    int rows,
+    int cols
+) {
+    size_t total = static_cast<size_t>(rows) * static_cast<size_t>(cols);
+    size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx < total) {
+        size_t r = idx / static_cast<size_t>(cols);
+        dst[idx] = src[idx] * row_scales[r];
+    }
+}
+
 extern "C" {
 
 int tc_f32_to_bf16(const float* src, uint16_t* dst, int n, void* stream_ptr) {
@@ -1843,6 +1858,29 @@ int tc_scale_f32(const float* src, float* dst, float scale, int n, void* stream_
     size_t total = static_cast<size_t>(n);
     size_t blocks = (total + 255) / 256;
     hipLaunchKernelGGL(k_scale_f32, dim3(static_cast<unsigned int>(blocks)), dim3(256), 0, static_cast<hipStream_t>(stream_ptr), src, dst, scale, total);
+    return static_cast<int>(hipGetLastError());
+}
+
+int tc_scale_rows_f32(
+    const float* src,
+    const float* row_scales,
+    float* dst,
+    int rows,
+    int cols,
+    void* stream_ptr
+) {
+    if (rows == 0 || cols == 0) return 0;
+    if (rows < 0 || cols < 0) return static_cast<int>(hipErrorInvalidValue);
+    size_t total = static_cast<size_t>(rows) * static_cast<size_t>(cols);
+    size_t blocks = (total + 255) / 256;
+    hipLaunchKernelGGL(
+        k_scale_rows_f32,
+        dim3(static_cast<unsigned int>(blocks)),
+        dim3(256),
+        0,
+        static_cast<hipStream_t>(stream_ptr),
+        src, row_scales, dst, rows, cols
+    );
     return static_cast<int>(hipGetLastError());
 }
 
