@@ -521,6 +521,29 @@ pub fn format_smollm3_chat(system: Option<&str>, user: &str, enable_thinking: bo
     )
 }
 
+/// Renders a multi-turn SmolLM3 chat prompt from `(role, content)` pairs (`role` = `"user"` or
+/// `"assistant"`), ending with the open assistant prefix for the next generation turn.
+pub fn format_smollm3_multiturn_chat(
+    system: Option<&str>,
+    turns: &[(&str, &str)],
+    enable_thinking: bool,
+) -> String {
+    let mut out = smollm3_system_header(system, enable_thinking);
+    for (role, content) in turns {
+        out.push_str("<|im_start|>");
+        out.push_str(role);
+        out.push('\n');
+        out.push_str(content);
+        out.push_str("<|im_end|>\n");
+    }
+    if enable_thinking {
+        out.push_str("<|im_start|>assistant\n");
+    } else {
+        out.push_str("<|im_start|>assistant\n<think>\n\n</think>\n");
+    }
+    out
+}
+
 /// Token text appended after a generated assistant turn inside a transcript.
 pub const SMOLLM3_ASSISTANT_END: &str = "<|im_end|>\n";
 

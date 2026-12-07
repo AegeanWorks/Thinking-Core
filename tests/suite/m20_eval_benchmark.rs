@@ -407,11 +407,11 @@ fn audit_regressions_mcnemar_benchmark_and_rust_extraction() {
     let p_tr = polyglot_tasks_for_split(EvalSplit::Train);
     let p_va = polyglot_tasks_for_split(EvalSplit::Validation);
     let p_te = polyglot_tasks_for_split(EvalSplit::LockedTest);
-    assert_eq!((p_tr.len(), p_va.len(), p_te.len()), (18, 18, 18));
+    assert_eq!((p_tr.len(), p_va.len(), p_te.len()), (18, 36, 36));
     let ps_tr: HashSet<_> = p_tr.iter().map(|t| t.id).collect();
     let ps_va: HashSet<_> = p_va.iter().map(|t| t.id).collect();
     let ps_te: HashSet<_> = p_te.iter().map(|t| t.id).collect();
-    assert_eq!((ps_tr.len(), ps_va.len(), ps_te.len()), (18, 18, 18));
+    assert_eq!((ps_tr.len(), ps_va.len(), ps_te.len()), (18, 36, 36));
     assert!(ps_tr.is_disjoint(&ps_va) && ps_tr.is_disjoint(&ps_te) && ps_va.is_disjoint(&ps_te));
     for t in &p_tr {
         assert!(train_polyglot_reference_solution(t.id).is_some());
@@ -459,4 +459,90 @@ fn audit_regressions_mcnemar_benchmark_and_rust_extraction() {
         extract_fenced_code("```C++\nint f() { return 1; }\n```", PolyglotLang::Cpp).as_deref(),
         Some("int f() { return 1; }")
     );
+
+    // 12. Procedural context-retrieval suite (KV needle, 2-hop alias, temporal override)
+    //     + per-capability outcome breakdown (in-distribution + OOD catastrophic-forgetting canaries).
+    use thinking_core::eval::benchmark::{
+        context_tasks_for_split, context_tasks_for_train_offset, format_category_breakdown_json,
+        format_category_breakdown_line, summarize_outcomes_by_category,
+    };
+    let ctx_tr = context_tasks_for_train_offset(0, 24);
+    let ctx_va = context_tasks_for_split(EvalSplit::Validation, 24);
+    let ctx_te = context_tasks_for_split(EvalSplit::LockedTest, 24);
+    let ctx_all = context_tasks_for_split(EvalSplit::AllHeldOut, 48);
+    assert_eq!((ctx_tr.len(), ctx_va.len(), ctx_te.len(), ctx_all.len()), (24, 24, 24, 48));
+    let c_tr_p: HashSet<_> = ctx_tr.iter().map(|t| t.prompt.as_str()).collect();
+    let c_va_p: HashSet<_> = ctx_va.iter().map(|t| t.prompt.as_str()).collect();
+    let c_te_p: HashSet<_> = ctx_te.iter().map(|t| t.prompt.as_str()).collect();
+    assert_eq!((c_tr_p.len(), c_va_p.len(), c_te_p.len()), (24, 24, 24));
+    assert!(c_tr_p.is_disjoint(&c_va_p) && c_tr_p.is_disjoint(&c_te_p) && c_va_p.is_disjoint(&c_te_p));
+    assert!(ctx_va.iter().any(|t| t.id.contains("-kv-")));
+    assert!(ctx_va.iter().any(|t| t.id.contains("-hop-")));
+    assert!(ctx_va.iter().any(|t| t.id.contains("-state-")));
+
+    let sample_outcomes = vec![
+        ("proc-math-1".to_string(), true),
+        ("proc-reason-300001".to_string(), false),
+        ("proc-math-110000+proc-math-110001".to_string(), true),
+        ("test-rust-gcd".to_string(), true),
+        ("test-py-two-sum".to_string(), true),
+        ("test-cpp-gcd".to_string(), false),
+        ("test-html-signup-form".to_string(), true),
+        ("ctx-test-kv-100000".to_string(), true),
+        ("anvil-code-comprehension-1".to_string(), true),
+        ("anvil-recall-recall-1".to_string(), true),
+        ("anvil-context-context-1".to_string(), false),
+    ];
+    let cats = summarize_outcomes_by_category(&sample_outcomes);
+    assert_eq!(cats.len(), 11);
+    assert_eq!(cats[0], ("math", 1, 1));
+    assert_eq!(cats[1], ("reasoning", 0, 1));
+    assert_eq!(cats[2], ("pairs", 1, 1));
+    assert_eq!(cats[3], ("rust", 1, 1));
+    assert_eq!(cats[4], ("python", 1, 1));
+    assert_eq!(cats[7], ("context", 1, 1));
+    assert_eq!(cats[9], ("ood_recall", 1, 1));
+    let line = format_category_breakdown_line(&cats);
+    assert!(line.contains("pairs=1/1") && line.contains("python=1/1") && line.contains("context=1/1") && line.contains("ood_recall=1/1"));
+    let json = format_category_breakdown_json(&cats);
+    assert!(json.contains("\"pairs\":[1,1]") && json.contains("\"context\":[1,1]") && json.contains("\"ood_context\":[0,1]"));
+
+    // 13. Opt-in atomic eval audit log (cumulative per-split count for Bonferroni tracking).
+    let tmp_log = std::env::temp_dir().join(format!("tc_audit_log_{}.tsv", std::process::id()));
+    let _ = std::fs::remove_file(&tmp_log);
+    let k1 = thinking_core::shell::eval_runner::append_eval_audit_log(
+        &tmp_log, "test", "SmolLM3-3B", "base", 90, 180, 0.0, None,
+    )
+    .expect("append #1");
+    let k2 = thinking_core::shell::eval_runner::append_eval_audit_log(
+        &tmp_log, "val", "SmolLM3-3B", "wave5.tc", 100, 180, 0.01, Some(0.02),
+    )
+    .expect("append #2");
+    let k3 = thinking_core::shell::eval_runner::append_eval_audit_log(
+        &tmp_log, "test", "SmolLM3-3B", "wave5.tc", 110, 180, 0.01, Some(0.001),
+    )
+    .expect("append #3");
+    assert_eq!((k1, k2, k3), (1, 1, 2));
+    let _ = std::fs::remove_file(&tmp_log);
+    let _ = std::fs::remove_file(tmp_log.with_extension("tsv.bak"));
+
+    // 14. Localized mini-repo suite disjointness, structured patch parser, and multiturn formatter.
+    use thinking_core::model::tokenizer::format_smollm3_multiturn_chat;
+    use thinking_core::verify::mini_repo::{mini_repo_tasks_for_split, parse_file_patches};
+    let r_va = mini_repo_tasks_for_split(EvalSplit::Validation);
+    let r_te = mini_repo_tasks_for_split(EvalSplit::LockedTest);
+    assert_eq!((r_va.len(), r_te.len()), (6, 6));
+    let r_va_ids: HashSet<_> = r_va.iter().map(|t| t.id).collect();
+    let r_te_ids: HashSet<_> = r_te.iter().map(|t| t.id).collect();
+    assert!(r_va_ids.is_disjoint(&r_te_ids));
+    let parsed = parse_file_patches("=== FILE: invoice.py ===\n```python\ndef f(): return 1\n```\n=== FILE: ../evil.py ===\nbad")
+        .expect("should parse safe patch");
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].0, "invoice.py");
+    assert_eq!(parsed[0].1, "def f(): return 1");
+    let wrapped = parse_file_patches("```python\n=== FILE: a.py ===\ndef g(): return 2\n```")
+        .expect("should strip trailing outer fence");
+    assert_eq!(wrapped[0].1, "def g(): return 2");
+    let mt = format_smollm3_multiturn_chat(None, &[("user", "u1"), ("assistant", "a1"), ("user", "u2")], true);
+    assert!(mt.contains("<|im_start|>user\nu1<|im_end|>") && mt.contains("<|im_start|>user\nu2<|im_end|>"));
 }

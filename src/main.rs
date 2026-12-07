@@ -1423,6 +1423,7 @@ fn main() -> ExitCode {
             let mut suite_path: Option<PathBuf> = None;
             let mut split = thinking_core::eval::benchmark::EvalSplit::Validation;
             let mut save_outcomes: Option<PathBuf> = None;
+            let mut audit_log_path: Option<PathBuf> = None;
             let mut compare_path: Option<PathBuf> = None;
             let mut compare_files: Option<(PathBuf, PathBuf)> = None;
             let mut alpha: f64 = 0.05;
@@ -1433,10 +1434,16 @@ fn main() -> ExitCode {
             let mut pair_count: usize = 20;
             let mut code_count: usize = 15;
             let mut code_set = false;
-            let mut polyglot_count: usize = 18;
+            let mut polyglot_count: usize = 36;
             let mut polyglot_set = false;
+            let mut repo_count: usize = 6;
+            let mut repo_set = false;
+            let mut context_count: usize = 24;
+            let mut context_set = false;
             let mut anvil_count: usize = 68;
+            let mut repair_turns: usize = 0;
             let mut max_tokens: usize = 256;
+            let mut max_tokens_set = false;
             let mut i = 1;
             while i < args.len() {
                 match args[i].as_str() {
@@ -1503,6 +1510,14 @@ fn main() -> ExitCode {
                         save_outcomes = Some(PathBuf::from(p));
                         i += 1;
                     }
+                    "--audit-log" => {
+                        let Some(p) = args.get(i + 1) else {
+                            eprintln!("Error: '--audit-log' requires a file path.\nWhy: missing path.\nFix: pass '--audit-log locked_test_log.tsv'.");
+                            return ExitCode::from(2);
+                        };
+                        audit_log_path = Some(PathBuf::from(p));
+                        i += 1;
+                    }
                     "--compare" => {
                         let Some(p) = args.get(i + 1) else {
                             eprintln!("Error: '--compare' requires a baseline outcomes file.\nWhy: missing path.\nFix: pass '--compare wave0.tsv'.");
@@ -1562,11 +1577,37 @@ fn main() -> ExitCode {
                     }
                     "--polyglot" => {
                         let Some(n) = args.get(i + 1).and_then(|s| s.parse::<usize>().ok()) else {
-                            eprintln!("Error: '--polyglot' requires an integer.\nWhy: invalid polyglot task count.\nFix: pass e.g. '--polyglot 18'.");
+                            eprintln!("Error: '--polyglot' requires an integer.\nWhy: invalid polyglot task count.\nFix: pass e.g. '--polyglot 36'.");
                             return ExitCode::from(2);
                         };
-                        polyglot_count = n.min(36);
+                        polyglot_count = n.min(72);
                         polyglot_set = true;
+                        i += 1;
+                    }
+                    "--repo" => {
+                        let Some(n) = args.get(i + 1).and_then(|s| s.parse::<usize>().ok()) else {
+                            eprintln!("Error: '--repo' requires an integer.\nWhy: invalid mini-repo task count.\nFix: pass e.g. '--repo 6'.");
+                            return ExitCode::from(2);
+                        };
+                        repo_count = n.min(12);
+                        repo_set = true;
+                        i += 1;
+                    }
+                    "--repair-turns" => {
+                        let Some(n) = args.get(i + 1).and_then(|s| s.parse::<usize>().ok()) else {
+                            eprintln!("Error: '--repair-turns' requires an integer (0 or 1).\nWhy: invalid repair turn count.\nFix: pass '--repair-turns 1'.");
+                            return ExitCode::from(2);
+                        };
+                        repair_turns = n.min(1);
+                        i += 1;
+                    }
+                    "--context" => {
+                        let Some(n) = args.get(i + 1).and_then(|s| s.parse::<usize>().ok()) else {
+                            eprintln!("Error: '--context' requires an integer.\nWhy: invalid context-retrieval task count.\nFix: pass e.g. '--context 24'.");
+                            return ExitCode::from(2);
+                        };
+                        context_count = n.min(60);
+                        context_set = true;
                         i += 1;
                     }
                     "--anvil" => {
@@ -1583,10 +1624,11 @@ fn main() -> ExitCode {
                             return ExitCode::from(2);
                         };
                         max_tokens = n.clamp(16, 2048);
+                        max_tokens_set = true;
                         i += 1;
                     }
                     other if other.starts_with("--") => {
-                        eprintln!("Error: unknown flag '{other}' for 'eval'.\nWhy: unrecognized option.\nFix: valid flags are --quant, --experts, --split, --suite, --think, --math, --reasoning, --pairs, --code, --polyglot, --anvil, --max-tokens, --save-outcomes, --compare, --compare-files, --alpha, --comparisons, --json.");
+                        eprintln!("Error: unknown flag '{other}' for 'eval'.\nWhy: unrecognized option.\nFix: valid flags are --quant, --experts, --split, --suite, --think, --math, --reasoning, --pairs, --code, --polyglot, --repo, --context, --anvil, --repair-turns, --max-tokens, --save-outcomes, --audit-log, --compare, --compare-files, --alpha, --comparisons, --json.");
                         return ExitCode::from(2);
                     }
                     other => dir_arg = Some(other.to_string()),
@@ -1598,8 +1640,17 @@ fn main() -> ExitCode {
                     code_count = 30;
                 }
                 if !polyglot_set {
-                    polyglot_count = 36;
+                    polyglot_count = 72;
                 }
+                if !repo_set {
+                    repo_count = 12;
+                }
+                if !context_set {
+                    context_count = 48;
+                }
+            }
+            if think && !max_tokens_set {
+                max_tokens = 512;
             }
             if let Some((base_p, cand_p)) = compare_files {
                 use thinking_core::eval::mcnemar::mcnemar_by_task_id_adjusted;
@@ -1646,8 +1697,14 @@ fn main() -> ExitCode {
             {
                 use thinking_core::eval::mcnemar::mcnemar_by_task_id_adjusted;
                 use thinking_core::shell::eval_runner::rocm_eval::{run_gpu_eval, EvalOptions};
-                use thinking_core::shell::eval_runner::{load_eval_outcomes, save_eval_outcomes};
+                use thinking_core::shell::eval_runner::{
+                    append_eval_audit_log, load_eval_outcomes, save_eval_outcomes,
+                };
                 use thinking_core::shell::model_loader::GpuQuantMode;
+                let experts_label = experts_path
+                    .as_deref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "base".to_string());
                 let opts = EvalOptions {
                     quant: if quant_str == "bf16" { GpuQuantMode::Bf16 } else { GpuQuantMode::Q4 },
                     experts_path,
@@ -1659,7 +1716,10 @@ fn main() -> ExitCode {
                     pair_count,
                     code_count,
                     polyglot_count,
+                    repo_count,
+                    context_count,
                     anvil_count,
+                    repair_turns,
                     max_anvil_prompt_chars: None,
                     max_tokens,
                 };
@@ -1685,13 +1745,58 @@ fn main() -> ExitCode {
                             None
                         };
                         let card = &out.scorecard;
+                        let cats = thinking_core::eval::benchmark::summarize_outcomes_by_category(
+                            &out.outcomes,
+                        );
+                        let audit_k = if let Some(log_p) = audit_log_path.as_deref() {
+                            let total_ok = out.outcomes.iter().filter(|(_, ok)| *ok).count();
+                            let split_name = match split {
+                                thinking_core::eval::benchmark::EvalSplit::Train => "train",
+                                thinking_core::eval::benchmark::EvalSplit::Validation => "val",
+                                thinking_core::eval::benchmark::EvalSplit::LockedTest => "test",
+                                thinking_core::eval::benchmark::EvalSplit::AllHeldOut => "all",
+                            };
+                            match append_eval_audit_log(
+                                log_p,
+                                split_name,
+                                &card.model_id,
+                                &experts_label,
+                                total_ok,
+                                out.outcomes.len(),
+                                card.canary_kl,
+                                mcnemar_rep.as_ref().map(|r| r.p_two_sided),
+                            ) {
+                                Ok(k) => Some((split_name, k)),
+                                Err(e) => {
+                                    eprintln!("Warning: audit log failed: {e}");
+                                    None
+                                }
+                            }
+                        } else {
+                            None
+                        };
                         if json_mode {
-                            if let Some(rep) = mcnemar_rep {
-                                let base_json = card.to_json();
-                                let trimmed = base_json.strip_suffix('}').unwrap_or(&base_json);
-                                println!("{trimmed},\"mcnemar\":{}}}", rep.to_json());
+                            let base_json = card.to_json();
+                            let trimmed = base_json.strip_suffix('}').unwrap_or(&base_json);
+                            let cats_json =
+                                thinking_core::eval::benchmark::format_category_breakdown_json(
+                                    &cats,
+                                );
+                            let repair_json = if out.repair_total > 0 {
+                                format!(
+                                    ",\"repair_passed\":{},\"repair_total\":{}",
+                                    out.repair_passed, out.repair_total
+                                )
                             } else {
-                                println!("{}", card.to_json());
+                                String::new()
+                            };
+                            if let Some(rep) = mcnemar_rep {
+                                println!(
+                                    "{trimmed},\"categories\":{cats_json}{repair_json},\"mcnemar\":{}}}",
+                                    rep.to_json()
+                                );
+                            } else {
+                                println!("{trimmed},\"categories\":{cats_json}{repair_json}}}");
                             }
                         } else {
                             let anvil_part = if card.anvil_total > 0 {
@@ -1714,12 +1819,34 @@ fn main() -> ExitCode {
                                 card.truncated_thoughts, card.canary_kl,
                                 card.pure_no_pld_tok_per_sec, card.avg_decode_tok_per_sec
                             );
+                            if !cats.is_empty() {
+                                println!(
+                                    "Categories: {}",
+                                    thinking_core::eval::benchmark::format_category_breakdown_line(
+                                        &cats
+                                    )
+                                );
+                            }
+                            if out.repair_total > 0 {
+                                println!(
+                                    "Repair@2 (failed polyglot): {}/{} ({:.1}%)",
+                                    out.repair_passed,
+                                    out.repair_total,
+                                    (out.repair_passed as f64 / out.repair_total as f64) * 100.0
+                                );
+                            }
                             if let Some(rep) = mcnemar_rep {
                                 println!(
                                     "McNemar (n={}): b(regress)={}, c(improve)={}, net={:+}, chi2={:.4}, p_one_improve={:.5}, p_two={:.5}, verdict={}",
                                     rep.counts.total(), rep.counts.regressions, rep.counts.improvements,
                                     rep.counts.net_gain(), rep.chi2_corrected,
                                     rep.p_one_sided_improve, rep.p_two_sided, rep.verdict.as_str()
+                                );
+                            }
+                            if let Some((split_name, k)) = audit_k {
+                                println!(
+                                    "AuditLog: recorded {split_name} run #{k} (Bonferroni alpha/{k} = {:.5})",
+                                    alpha / (k.max(1) as f64)
                                 );
                             }
                         }
@@ -1736,7 +1863,7 @@ fn main() -> ExitCode {
             }
             #[cfg(not(feature = "rocm"))]
             {
-                let _ = (dir_str, quant_str, experts_path, suite_path, split, save_outcomes, compare_path, alpha, comparisons, think, math_count, reasoning_count, pair_count, code_count, polyglot_count, anvil_count, max_tokens);
+                let _ = (dir_str, quant_str, experts_path, suite_path, split, save_outcomes, audit_log_path, compare_path, alpha, comparisons, think, math_count, reasoning_count, pair_count, code_count, polyglot_count, repo_count, context_count, anvil_count, repair_turns, max_tokens);
                 eprintln!("Error: 'eval' requires a ROCm-enabled build.\nWhy: live 3B held-out evaluation runs on GPU (use '--compare-files <base.tsv> <cand.tsv>' for offline McNemar tests).\nFix: build and run in WSL2 Ubuntu 24.04 with 'cargo build --release --features rocm'.");
                 ExitCode::from(2)
             }
@@ -1769,7 +1896,9 @@ fn main() -> ExitCode {
             let mut eval_reasoning = 30usize;
             let mut eval_pairs = 30usize;
             let mut eval_code = 25usize;
-            let mut eval_polyglot = 18usize;
+            let mut eval_polyglot = 36usize;
+            let mut eval_repo = 6usize;
+            let mut eval_context = 24usize;
             let mut eval_anvil = 68usize;
             let mut max_tokens = 256usize;
             let mut alpha = 0.05f64;
@@ -1833,7 +1962,7 @@ fn main() -> ExitCode {
                     | "--train-code" | "--train-polyglot" | "--train-exact" | "--samples"
                     | "--steps" | "--train-layers" | "--rank" | "--eval-math"
                     | "--eval-reasoning" | "--eval-pairs" | "--eval-code" | "--eval-polyglot"
-                    | "--eval-anvil" | "--max-tokens" | "--comparisons" => {
+                    | "--eval-repo" | "--eval-context" | "--eval-anvil" | "--max-tokens" | "--comparisons" => {
                         let min = match flag {
                             "--cycles" | "--samples" | "--steps" | "--train-layers" | "--rank"
                             | "--max-tokens" | "--comparisons" => 1,
@@ -1862,7 +1991,9 @@ fn main() -> ExitCode {
                             "--eval-reasoning" => eval_reasoning = val,
                             "--eval-pairs" => eval_pairs = val,
                             "--eval-code" => eval_code = val,
-                            "--eval-polyglot" => eval_polyglot = val.min(36),
+                            "--eval-polyglot" => eval_polyglot = val.min(72),
+                            "--eval-repo" => eval_repo = val.min(12),
+                            "--eval-context" => eval_context = val.min(60),
                             "--eval-anvil" => eval_anvil = val.min(135),
                             "--max-tokens" => max_tokens = val,
                             "--comparisons" => comparisons = val,
@@ -1974,6 +2105,8 @@ fn main() -> ExitCode {
                         eval_pairs,
                         eval_code,
                         eval_polyglot,
+                        eval_repo,
+                        eval_context,
                         eval_anvil,
                         suite_path,
                         eval_max_tokens: max_tokens,
@@ -2057,7 +2190,7 @@ fn main() -> ExitCode {
                     save_traces_path, save_cand_path, cycles, train_math, train_reasoning,
                     train_offset, train_code, train_polyglot, train_exact, samples, steps,
                     train_layers, rank, lr, cpo_beta, cpo_gamma, sft_weight, eval_math,
-                    eval_reasoning, eval_pairs, eval_code, eval_polyglot, eval_anvil, max_tokens, alpha, comparisons, kl_budget, think,
+                    eval_reasoning, eval_pairs, eval_code, eval_polyglot, eval_repo, eval_context, eval_anvil, max_tokens, alpha, comparisons, kl_budget, think,
                 );
                 eprintln!("Error: 'self-improve' requires a ROCm-enabled build.\nWhy: self-play trace collection and GPU LoRA training run on AMD ROCm.\nFix: build and run in WSL2 Ubuntu 24.04 with 'cargo build --release --features rocm'.");
                 ExitCode::from(2)

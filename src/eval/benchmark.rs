@@ -711,6 +711,253 @@ fn escape_json_str(s: &str) -> String {
     out
 }
 
+/// Maps any benchmark `task_id` to a canonical capability category, preserving the
+/// in-distribution vs. out-of-distribution (OOD / catastrophic-forgetting canary) distinction.
+pub fn classify_outcome_category(task_id: &str) -> &'static str {
+    if task_id.contains('+') {
+        "pairs"
+    } else if task_id.starts_with("proc-math-") {
+        "math"
+    } else if task_id.starts_with("proc-reason-") || task_id.starts_with("proc-reas-") {
+        "reasoning"
+    } else if task_id.starts_with("rust-")
+        || task_id.starts_with("train-rust-")
+        || task_id.starts_with("val-rust-")
+        || task_id.starts_with("test-rust-")
+    {
+        "rust"
+    } else if task_id.starts_with("train-py-")
+        || task_id.starts_with("val-py-")
+        || task_id.starts_with("test-py-")
+        || task_id.starts_with("train-proc-py-")
+    {
+        "python"
+    } else if task_id.starts_with("train-cpp-")
+        || task_id.starts_with("val-cpp-")
+        || task_id.starts_with("test-cpp-")
+        || task_id.starts_with("train-proc-cpp-")
+    {
+        "cpp"
+    } else if task_id.starts_with("train-html-")
+        || task_id.starts_with("val-html-")
+        || task_id.starts_with("test-html-")
+        || task_id.starts_with("train-proc-html-")
+    {
+        "html"
+    } else if task_id.starts_with("repo-") {
+        "mini_repo"
+    } else if task_id.starts_with("ctx-") {
+        "context"
+    } else if task_id.starts_with("anvil-code-") {
+        "ood_code_read"
+    } else if task_id.starts_with("anvil-recall-") {
+        "ood_recall"
+    } else if task_id.starts_with("anvil-context-") {
+        "ood_context"
+    } else if task_id.starts_with("anvil-reasoning-") {
+        "ood_reasoning"
+    } else {
+        "other"
+    }
+}
+
+/// Aggregates `(task_id, passed)` outcomes into canonical capability buckets `(name, passed, total)`.
+pub fn summarize_outcomes_by_category(outcomes: &[(String, bool)]) -> Vec<(&'static str, usize, usize)> {
+    const ORDER: [&str; 14] = [
+        "math",
+        "reasoning",
+        "pairs",
+        "rust",
+        "python",
+        "cpp",
+        "html",
+        "mini_repo",
+        "context",
+        "ood_code_read",
+        "ood_recall",
+        "ood_context",
+        "ood_reasoning",
+        "other",
+    ];
+    let mut counts = [(0usize, 0usize); 14];
+    for (tid, passed) in outcomes {
+        let cat = classify_outcome_category(tid);
+        if let Some(idx) = ORDER.iter().position(|&k| k == cat) {
+            counts[idx].1 += 1;
+            if *passed {
+                counts[idx].0 += 1;
+            }
+        }
+    }
+    ORDER
+        .iter()
+        .zip(counts)
+        .filter(|(_, (_, total))| *total > 0)
+        .map(|(&name, (p, t))| (name, p, t))
+        .collect()
+}
+
+/// Formats a compact 1-line human-readable capability breakdown from `summarize_outcomes_by_category`.
+pub fn format_category_breakdown_line(cats: &[(&'static str, usize, usize)]) -> String {
+    cats.iter()
+        .map(|(name, p, t)| format!("{name}={p}/{t} ({:.1}%)", (*p as f64 / *t as f64) * 100.0))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Formats a compact JSON object mapping each capability category to `[passed, total]`.
+pub fn format_category_breakdown_json(cats: &[(&'static str, usize, usize)]) -> String {
+    let inner = cats
+        .iter()
+        .map(|(name, p, t)| format!("\"{name}\":[{p},{t}]"))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("{{{inner}}}")
+}
+
+/// Procedural context-retrieval & needle-in-a-haystack suite (3 families: distractor KV needle,
+/// 2-hop config/alias resolution, and temporal state override) with strictly disjoint vocabularies
+/// and seed bands across `Train`, `Validation`, and `LockedTest`.
+pub fn context_tasks_for_split(split: EvalSplit, count: usize) -> Vec<ExternalSuiteTask> {
+    if split == EvalSplit::AllHeldOut {
+        let locked_n = count / 2;
+        let val_n = count - locked_n;
+        let mut out = context_tasks_for_split(EvalSplit::Validation, val_n);
+        out.extend(context_tasks_for_split(EvalSplit::LockedTest, locked_n));
+        return out;
+    }
+    let (prefix, base_seed, entities): (&str, u64, &[&str; 8]) = match split {
+        EvalSplit::Train => (
+            "ctx-train",
+            10_000,
+            &["amber", "birch", "cedar", "delta", "ember", "flint", "grove", "haven"],
+        ),
+        EvalSplit::Validation => (
+            "ctx-val",
+            50_000,
+            &["ivory", "juniper", "kestrel", "lumen", "maple", "nimbus", "onyx", "prism"],
+        ),
+        EvalSplit::LockedTest | EvalSplit::AllHeldOut => (
+            "ctx-test",
+            100_000,
+            &["quartz", "raven", "saffron", "timber", "umbra", "velvet", "willow", "zephyr"],
+        ),
+    };
+    (0..count)
+        .map(|i| build_context_task(prefix, base_seed + i as u64, entities))
+        .collect()
+}
+
+/// Generates `count` procedural `Train`-only context-retrieval tasks starting at `offset`.
+pub fn context_tasks_for_train_offset(offset: usize, count: usize) -> Vec<ExternalSuiteTask> {
+    const TRAIN_ENTITIES: [&str; 8] = [
+        "amber", "birch", "cedar", "delta", "ember", "flint", "grove", "haven",
+    ];
+    (0..count)
+        .map(|i| {
+            let seed = 10_000u64.wrapping_add((offset as u64).wrapping_add(i as u64));
+            build_context_task("ctx-train", seed, &TRAIN_ENTITIES)
+        })
+        .collect()
+}
+
+fn build_context_task(prefix: &str, seed: u64, entities: &[&str; 8]) -> ExternalSuiteTask {
+    let h = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+    let target_idx = ((h >> 8) as usize) % entities.len();
+    let target = entities[target_idx];
+    let code_base = 1000 + ((h >> 16) % 7000);
+    match seed % 3 {
+        0 => {
+            // Family 0: Distractor key-value needle at variable depth.
+            let mut lines = Vec::with_capacity(10);
+            let mut answer = String::new();
+            let depth = ((h >> 24) as usize) % entities.len();
+            for pos in 0..entities.len() {
+                let idx = (target_idx + entities.len() - depth + pos) % entities.len();
+                let ent = entities[idx];
+                let code = format!("K{}", code_base + (idx as u64) * 37 + 11);
+                let owner = format!("team-{}", (idx * 3 + 1) % 7);
+                lines.push(format!(
+                    "[record {:02}] project={ent} owner={owner} token={code} status=active",
+                    pos + 1
+                ));
+                if idx == target_idx {
+                    answer = code;
+                }
+            }
+            // Add decoy with similar prefix to test exact key matching.
+            lines.push(format!(
+                "[record 09] project={target}-legacy owner=team-9 token=K{} status=archived",
+                code_base + 999
+            ));
+            ExternalSuiteTask {
+                id: format!("{prefix}-kv-{seed}"),
+                kind: ExternalTaskKind::Exact,
+                prompt: format!(
+                    "Read the project registry below:\n{}\n\nWhat is the exact `token` for project `{target}` (not `{target}-legacy`)? Reply with only the token.",
+                    lines.join("\n")
+                ),
+                expected: answer,
+                harness: None,
+            }
+        }
+        1 => {
+            // Family 1: 2-hop service -> cluster -> port resolution amid distractors.
+            let mut lines = Vec::with_capacity(12);
+            let mut answer = String::new();
+            let cluster_shift = (((h >> 20) as usize) % 5) + 1;
+            for (idx, ent) in entities.iter().enumerate() {
+                let cid = (idx + cluster_shift) % entities.len();
+                let cluster = format!("cluster-{}", entities[cid]);
+                lines.push(format!("service `{ent}` routes_to `{cluster}`"));
+            }
+            for (cid, cname) in entities.iter().enumerate() {
+                let port = 4000 + ((code_base + (cid as u64) * 53) % 4500);
+                lines.push(format!("`cluster-{cname}` backup_port = {port}"));
+                if cid == (target_idx + cluster_shift) % entities.len() {
+                    answer = port.to_string();
+                }
+            }
+            ExternalSuiteTask {
+                id: format!("{prefix}-hop-{seed}"),
+                kind: ExternalTaskKind::Exact,
+                prompt: format!(
+                    "Read the routing configuration below:\n{}\n\nWhat is the `backup_port` used by service `{target}`? Reply with only the port number.",
+                    lines.join("\n")
+                ),
+                expected: answer,
+                harness: None,
+            }
+        }
+        _ => {
+            // Family 2: Temporal state override (target key updated 3 times amid distractors).
+            let v1 = 100 + ((h >> 12) % 200) as i64;
+            let v2 = v1 + 25 + ((h >> 20) % 70) as i64;
+            let v3 = v2 - 10 - ((h >> 28) % 40) as i64;
+            let d1 = entities[(target_idx + 1) % entities.len()];
+            let d2 = entities[(target_idx + 2) % entities.len()];
+            let d3 = entities[(target_idx + 3) % entities.len()];
+            let log = format!(
+                "t=1: set {d1} = {}\nt=2: set {target} = {v1}\nt=3: set {d2} = {}\nt=4: update {target} = {v2}\nt=5: set {d3} = {}\nt=6: update {d1} = {}\nt=7: override {target} = {v3}\nt=8: update {d2} = {}",
+                v1 + 7,
+                v2 + 13,
+                v3 + 19,
+                v2 + 31,
+                v3 + 41
+            );
+            ExternalSuiteTask {
+                id: format!("{prefix}-state-{seed}"),
+                kind: ExternalTaskKind::Exact,
+                prompt: format!(
+                    "Read the chronological state log below:\n{log}\n\nWhat is the final value of `{target}` after t=8? Reply with only the integer."
+                ),
+                expected: v3.to_string(),
+                harness: None,
+            }
+        }
+    }
+}
+
 /// Verifier kind for an external JSONL benchmark task (`--suite <file.jsonl>`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExternalTaskKind {

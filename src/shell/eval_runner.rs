@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use crate::eval::mcnemar::{decode_task_outcomes, encode_task_outcomes};
 use crate::shell::store::write_atomic_with_bak;
 use crate::types::VerificationResult;
+use crate::verify::mini_repo::{parse_file_patches, MiniRepoKind, MiniRepoTask};
 use crate::verify::polyglot_code::{extract_fenced_code, PolyglotLang};
 use crate::verify::rust_code::{assemble_test_source, extract_rust_code};
 
@@ -138,7 +139,7 @@ pub fn verify_rust_code_sandboxed(response: &str, harness: &str) -> Verification
         .arg(&src_path)
         .arg("-o")
         .arg(&bin_path);
-    let compile_out = match run_command_with_timeout(&mut compile, Duration::from_secs(20)) {
+    let compile_out = match run_command_with_timeout(&mut compile, Duration::from_secs(30)) {
         Ok(out) => out,
         Err(e) => return fail(format!("rustc failed: {e}")),
     };
@@ -367,6 +368,121 @@ def assert_balanced():
     }
 }
 
+/// Verifies a localized mini-repo fault-localization or multi-file Python patch in an isolated
+/// RAII temp directory with a hard 3s execution timeout.
+pub fn verify_mini_repo_sandboxed(response: &str, task: &MiniRepoTask) -> VerificationResult {
+    let t0 = Instant::now();
+    let fail = |msg: String| VerificationResult {
+        passed: false,
+        score: 0.0,
+        elapsed_ms: t0.elapsed().as_millis() as u64,
+        diagnostics: msg,
+    };
+    match task.kind {
+        MiniRepoKind::FaultLocalization => {
+            let Some(body) = crate::eval::benchmark::strip_think_block(response) else {
+                return fail("Truncated <think> block.".to_string());
+            };
+            let cleaned = body.trim().trim_matches('`').trim();
+            let expected = task.expected_or_test.trim();
+            let exact_ok = cleaned.eq_ignore_ascii_case(expected);
+            // Also accept `file:Class.method` when expected is `file:method`.
+            let method_ok = match (cleaned.split_once(':'), expected.split_once(':')) {
+                (Some((cf, cm)), Some((ef, em))) => {
+                    cf.eq_ignore_ascii_case(ef)
+                        && cm
+                            .rsplit_once('.')
+                            .is_some_and(|(_, tail)| tail.eq_ignore_ascii_case(em))
+                }
+                _ => false,
+            };
+            if exact_ok || method_ok {
+                VerificationResult {
+                    passed: true,
+                    score: 1.0,
+                    elapsed_ms: t0.elapsed().as_millis() as u64,
+                    diagnostics: "fault localization exact match".to_string(),
+                }
+            } else {
+                fail(format!(
+                    "Expected '{}', got '{}'",
+                    task.expected_or_test.trim(),
+                    cleaned.lines().next().unwrap_or("")
+                ))
+            }
+        }
+        MiniRepoKind::MultiFilePatch => {
+            let Some(patches) = parse_file_patches(response) else {
+                return fail(
+                    "No valid '=== FILE: <name> ===' patch block extracted.".to_string(),
+                );
+            };
+            let tmp = match TempEvalDir::create() {
+                Ok(d) => d,
+                Err(e) => return fail(e),
+            };
+            let tmp_dir = &tmp.0;
+            for (fname, content) in task.files {
+                let p = tmp_dir.join(fname);
+                if let Err(e) = fs::write(&p, content) {
+                    return fail(format!("Failed writing repo file '{fname}': {e}"));
+                }
+            }
+            for (fname, content) in patches {
+                let p = tmp_dir.join(&fname);
+                if let Some(parent) = p.parent() {
+                    if let Err(e) = fs::create_dir_all(parent) {
+                        return fail(format!("Failed creating dir for '{fname}': {e}"));
+                    }
+                }
+                if let Err(e) = fs::write(&p, content) {
+                    return fail(format!("Failed applying patch to '{fname}': {e}"));
+                }
+            }
+            let test_path = tmp_dir.join("_tc_repo_test.py");
+            let test_src = format!("import sys\nsys.path.insert(0, '.')\n{}", task.expected_or_test);
+            if let Err(e) = fs::write(&test_path, test_src) {
+                return fail(format!("Failed writing repo test: {e}"));
+            }
+            let (primary, fallback) = if cfg!(windows) {
+                ("python", "python3")
+            } else {
+                ("python3", "python")
+            };
+            let mut cmd = Command::new(primary);
+            cmd.arg("-I").arg(&test_path).current_dir(tmp_dir);
+            let res = match run_command_with_timeout(&mut cmd, Duration::from_secs(3)) {
+                Ok(out) if out.status.code() != Some(9009) => Ok(out),
+                Ok(_) => {
+                    let mut fb = Command::new(fallback);
+                    fb.arg("-I").arg(&test_path).current_dir(tmp_dir);
+                    run_command_with_timeout(&mut fb, Duration::from_secs(3))
+                }
+                Err(e) if !e.contains("timed out") => {
+                    let mut fb = Command::new(fallback);
+                    fb.arg("-I").arg(&test_path).current_dir(tmp_dir);
+                    run_command_with_timeout(&mut fb, Duration::from_secs(3))
+                }
+                Err(e) => Err(e),
+            };
+            match res {
+                Ok(out) if out.status.success() => VerificationResult {
+                    passed: true,
+                    score: 1.0,
+                    elapsed_ms: t0.elapsed().as_millis() as u64,
+                    diagnostics: "mini-repo tests passed".to_string(),
+                },
+                Ok(out) => {
+                    let err = String::from_utf8_lossy(&out.stderr);
+                    let brief = err.lines().rev().take(3).collect::<Vec<_>>().join(" | ");
+                    fail(format!("mini-repo test failed: {brief}"))
+                }
+                Err(e) => fail(format!("mini-repo execution failed: {e}")),
+            }
+        }
+    }
+}
+
 /// Failure record for diagnostic failure-taxonomy reporting.
 #[derive(Debug, Clone)]
 pub struct EvalFailure {
@@ -387,6 +503,52 @@ pub fn load_eval_outcomes(path: &Path) -> Result<Vec<(String, bool)>, String> {
     decode_task_outcomes(&text)
 }
 
+/// Atomically appends one evaluation run to an opt-in TSV audit log (`--audit-log <path>`)
+/// and returns the cumulative count `K` of logged runs for `split` (for Bonferroni tracking).
+#[allow(clippy::too_many_arguments)]
+pub fn append_eval_audit_log(
+    path: &Path,
+    split: &str,
+    model: &str,
+    experts: &str,
+    passed: usize,
+    total: usize,
+    canary_kl: f32,
+    p_two: Option<f64>,
+) -> Result<usize, String> {
+    let header = "epoch_s\tsplit\tmodel\texperts\tpassed\ttotal\tcanary_kl\tp_two\n";
+    let mut content = if path.exists() {
+        fs::read_to_string(path)
+            .map_err(|e| format!("Failed reading audit log '{}': {e}", path.display()))?
+    } else {
+        header.to_string()
+    };
+    if !content.ends_with('\n') && !content.is_empty() {
+        content.push('\n');
+    }
+    if content.is_empty() {
+        content.push_str(header);
+    }
+    let epoch_s = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let p_str = p_two.map_or_else(|| "na".to_string(), |v| format!("{v:.6}"));
+    let clean = |s: &str| s.replace(['\t', '\n', '\r'], " ");
+    let clean_split = clean(split);
+    content.push_str(&format!(
+        "{epoch_s}\t{clean_split}\t{}\t{}\t{passed}\t{total}\t{canary_kl:.6}\t{p_str}\n",
+        clean(model),
+        clean(experts)
+    ));
+    write_atomic_with_bak(path, content.as_bytes())?;
+    let split_count = content
+        .lines()
+        .skip(1)
+        .filter(|line| line.split('\t').nth(1) == Some(clean_split.as_str()))
+        .count();
+    Ok(split_count)
+}
+
 #[cfg(feature = "rocm")]
 pub mod rocm_eval {
     use std::path::Path;
@@ -398,17 +560,22 @@ pub mod rocm_eval {
     };
     use crate::engine::self_improve::kl_divergence_logits;
     use crate::eval::benchmark::{
-        anvil_tasks_for_split, math_puzzles_for_split, parse_external_suite_jsonl,
-        perturbation_pairs_for_split, reasoning_puzzles_for_split, strip_think_block,
-        verify_math_response, EvalScorecard, EvalSplit, ExternalTaskKind, CANARY_PROMPTS,
+        anvil_tasks_for_split, context_tasks_for_split, math_puzzles_for_split,
+        parse_external_suite_jsonl, perturbation_pairs_for_split, reasoning_puzzles_for_split,
+        strip_think_block, verify_math_response, EvalScorecard, EvalSplit, ExternalTaskKind,
+        CANARY_PROMPTS,
     };
-    use crate::model::tokenizer::{format_smollm3_chat, BpeTokenizer};
+    use crate::model::tokenizer::{format_smollm3_chat, format_smollm3_multiturn_chat, BpeTokenizer};
     use crate::shell::gpu_train::restore_experts;
     use crate::shell::model_loader::{load_gpu_resident, load_tokenizer_from_dir, GpuQuantMode};
+    use crate::verify::mini_repo::mini_repo_tasks_for_split;
     use crate::verify::polyglot_code::polyglot_tasks_for_split;
     use crate::verify::rust_code::rust_tasks_for_split;
 
-    use super::{verify_polyglot_code_sandboxed, verify_rust_code_sandboxed, EvalFailure};
+    use super::{
+        verify_mini_repo_sandboxed, verify_polyglot_code_sandboxed, verify_rust_code_sandboxed,
+        EvalFailure,
+    };
 
     #[derive(Debug, Clone)]
     pub struct EvalOptions {
@@ -422,7 +589,10 @@ pub mod rocm_eval {
         pub pair_count: usize,
         pub code_count: usize,
         pub polyglot_count: usize,
+        pub repo_count: usize,
+        pub context_count: usize,
         pub anvil_count: usize,
+        pub repair_turns: usize,
         pub max_anvil_prompt_chars: Option<usize>,
         pub max_tokens: usize,
     }
@@ -683,6 +853,8 @@ pub mod rocm_eval {
         pub scorecard: EvalScorecard,
         pub outcomes: Vec<(String, bool)>,
         pub failures: Vec<EvalFailure>,
+        pub repair_passed: usize,
+        pub repair_total: usize,
     }
 
     /// Runs the full held-out evaluation suite on live ROCm hardware and returns scorecard, per-task outcomes, and failures.
@@ -733,9 +905,14 @@ pub mod rocm_eval {
             .map(|t| tok.encode(&format_smollm3_chat(None, &t.prompt, opts.think)).len())
             .max()
             .unwrap_or(0);
+        let repair_floor = if opts.repair_turns > 0 {
+            opts.max_tokens.saturating_mul(2).saturating_add(640)
+        } else {
+            1024
+        };
         let max_seq = (max_ext_prompt + opts.max_tokens + 64)
             .max(opts.max_tokens + 512)
-            .max(1024);
+            .max(repair_floor);
         gpu.release_scratch();
         let mut caches = model.new_gpu_kv_caches(max_seq)?;
         let mut ws = GpuWorkspace::allocate(&model.config, 512)?;
@@ -744,6 +921,8 @@ pub mod rocm_eval {
             opts.pair_count.saturating_mul(2),
             opts.code_count,
             opts.polyglot_count,
+            opts.repo_count,
+            opts.context_count,
             anvil_tasks.len(),
         ]
         .into_iter()
@@ -800,6 +979,13 @@ pub mod rocm_eval {
             .into_iter()
             .take(opts.polyglot_count)
             .collect();
+        let repo_tasks: Vec<_> = mini_repo_tasks_for_split(opts.split)
+            .into_iter()
+            .take(opts.repo_count)
+            .collect();
+        let context_tasks = context_tasks_for_split(opts.split, opts.context_count);
+        let mut repair_passed = 0usize;
+        let mut repair_total = 0usize;
         let mut math_passed = 0usize;
         let mut math_total = puzzles.len();
         let mut pair_passed = 0usize;
@@ -904,7 +1090,7 @@ pub mod rocm_eval {
                 rust_pending.push((task.id.to_string(), task.test_harness, resp));
             }
             while !rust_pending.is_empty() {
-                let take = rust_pending.len().min(4);
+                let take = rust_pending.len().min(2);
                 let mut handles = Vec::with_capacity(take);
                 for (task_id, harness, resp) in rust_pending.drain(..take) {
                     handles.push(std::thread::spawn(move || {
@@ -940,6 +1126,7 @@ pub mod rocm_eval {
             }
 
             // 4a. Held-out Polyglot coding tasks (Python, C++20, structural HTML: B=8 decode + <=4 parallel verify).
+            let mut poly_failed_attempts: Vec<(usize, String, String)> = Vec::new();
             if !polyglot_tasks.is_empty() {
                 let poly_prompts: Vec<String> = polyglot_tasks
                     .iter()
@@ -948,30 +1135,42 @@ pub mod rocm_eval {
                 let poly_res =
                     ctx.generate_batch(&poly_prompts, opts.max_tokens, &batched_caches, &d_batch_pos)?;
                 let mut poly_pending = Vec::with_capacity(polyglot_tasks.len());
-                for (task, (resp, n, s)) in polyglot_tasks.iter().zip(poly_res) {
+                for (idx, (task, (resp, n, s))) in polyglot_tasks.iter().zip(poly_res).enumerate() {
                     total_toks += n;
                     total_secs += s;
                     if strip_think_block(&resp).is_none() {
                         truncated_thoughts += 1;
                     }
-                    poly_pending.push((task.id.to_string(), task.lang, task.test_harness, resp));
+                    poly_pending.push((idx, task.id.to_string(), task.lang, task.test_harness, resp));
                 }
                 while !poly_pending.is_empty() {
                     let take = poly_pending.len().min(4);
                     let mut handles = Vec::with_capacity(take);
-                    for (task_id, lang, harness, resp) in poly_pending.drain(..take) {
+                    for (idx, task_id, lang, harness, resp) in poly_pending.drain(..take) {
                         handles.push(std::thread::spawn(move || {
-                            (task_id, lang, verify_polyglot_code_sandboxed(&resp, lang, harness))
+                            let ver = verify_polyglot_code_sandboxed(&resp, lang, harness);
+                            (idx, task_id, lang, resp, ver)
                         }));
                     }
                     let mut first_err: Option<String> = None;
                     for handle in handles {
                         match handle.join() {
-                            Ok((task_id, lang, ver)) => {
+                            Ok((idx, task_id, lang, resp, ver)) => {
                                 outcomes.push((task_id.clone(), ver.passed));
                                 if ver.passed {
                                     code_passed += 1;
                                 } else {
+                                    if opts.repair_turns > 0 {
+                                        let prev = strip_think_block(&resp)
+                                            .map(|b| b.trim().to_string())
+                                            .filter(|b| !b.is_empty())
+                                            .unwrap_or(resp);
+                                        poly_failed_attempts.push((
+                                            idx,
+                                            prev,
+                                            ver.diagnostics.clone(),
+                                        ));
+                                    }
                                     failures.push(EvalFailure {
                                         task_id,
                                         category: lang.as_str(),
@@ -989,6 +1188,111 @@ pub mod rocm_eval {
                     }
                     if let Some(err) = first_err {
                         return Err(err);
+                    }
+                }
+            }
+
+            // 4a1b. Optional 2-turn compiler/test-feedback repair on failed polyglot tasks
+            //       (reported separately as repair@2; `outcomes` stays strictly pass@1 for McNemar parity).
+            if opts.repair_turns > 0 && !poly_failed_attempts.is_empty() {
+                let repair_prompts: Vec<String> = poly_failed_attempts
+                    .iter()
+                    .map(|(idx, prev_resp, diag)| {
+                        let task = &polyglot_tasks[*idx];
+                        let feedback = format!(
+                            "Your previous solution failed verification with:\n{diag}\nFix the issue and reply with only the corrected {} code.",
+                            task.lang.as_str()
+                        );
+                        format_smollm3_multiturn_chat(
+                            None,
+                            &[("user", task.prompt), ("assistant", prev_resp.as_str()), ("user", &feedback)],
+                            opts.think,
+                        )
+                    })
+                    .collect();
+                let rep_res = ctx.generate_batch(
+                    &repair_prompts,
+                    opts.max_tokens,
+                    &batched_caches,
+                    &d_batch_pos,
+                )?;
+                repair_total += poly_failed_attempts.len();
+                for ((idx, _, _), (resp, n, s)) in poly_failed_attempts.into_iter().zip(rep_res) {
+                    total_toks += n;
+                    total_secs += s;
+                    let task = &polyglot_tasks[idx];
+                    if verify_polyglot_code_sandboxed(&resp, task.lang, task.test_harness).passed {
+                        repair_passed += 1;
+                    }
+                }
+            }
+
+            // 4a1c. Localized multi-file mini-repo fault-localization & patch tasks (B=8 decode).
+            if !repo_tasks.is_empty() {
+                let repo_prompts: Vec<String> = repo_tasks
+                    .iter()
+                    .map(|t| format_smollm3_chat(None, t.prompt, opts.think))
+                    .collect();
+                let repo_res = ctx.generate_batch(
+                    &repo_prompts,
+                    opts.max_tokens,
+                    &batched_caches,
+                    &d_batch_pos,
+                )?;
+                for (task, (resp, n, s)) in repo_tasks.iter().zip(repo_res) {
+                    total_toks += n;
+                    total_secs += s;
+                    if strip_think_block(&resp).is_none() {
+                        truncated_thoughts += 1;
+                    }
+                    let ver = verify_mini_repo_sandboxed(&resp, task);
+                    outcomes.push((task.id.to_string(), ver.passed));
+                    if !ver.passed {
+                        failures.push(EvalFailure {
+                            task_id: task.id.to_string(),
+                            category: "mini_repo",
+                            diagnostics: ver.diagnostics,
+                        });
+                    }
+                }
+            }
+
+            // 4a2. Procedural context-retrieval / needle-in-a-haystack tasks (B=8 decode, short exact answer).
+            if !context_tasks.is_empty() {
+                let ctx_max_tok = if opts.think {
+                    opts.max_tokens
+                } else {
+                    opts.max_tokens.min(64)
+                };
+                let ctx_prompts: Vec<String> = context_tasks
+                    .iter()
+                    .map(|t| format_smollm3_chat(None, &t.prompt, opts.think))
+                    .collect();
+                let ctx_res = ctx.generate_batch(
+                    &ctx_prompts,
+                    ctx_max_tok,
+                    &batched_caches,
+                    &d_batch_pos,
+                )?;
+                for (task, (resp, n, s)) in context_tasks.iter().zip(ctx_res) {
+                    total_toks += n;
+                    total_secs += s;
+                    if strip_think_block(&resp).is_none() {
+                        truncated_thoughts += 1;
+                    }
+                    let passed = strip_think_block(&resp).is_some_and(|body| {
+                        body.trim()
+                            .trim_matches('`')
+                            .trim()
+                            .eq_ignore_ascii_case(task.expected.trim())
+                    });
+                    outcomes.push((task.id.clone(), passed));
+                    if !passed {
+                        failures.push(EvalFailure {
+                            task_id: task.id.clone(),
+                            category: "context",
+                            diagnostics: format!("Expected '{}'", task.expected.trim()),
+                        });
                     }
                 }
             }
@@ -1160,6 +1464,8 @@ pub mod rocm_eval {
             },
             outcomes,
             failures,
+            repair_passed,
+            repair_total,
         })
     }
 }

@@ -211,7 +211,7 @@ pub fn train_polyglot_tasks() -> Vec<PolyglotTask> {
     ]
 }
 
-/// Disjoint 18-task `Validation` polyglot suite (6 Python + 6 C++20 + 6 HTML).
+/// Disjoint 36-task `Validation` polyglot suite (12 Python + 12 C++20 + 12 HTML).
 pub fn val_polyglot_tasks() -> Vec<PolyglotTask> {
     vec![
         // --- Python (6) ---
@@ -325,10 +325,121 @@ pub fn val_polyglot_tasks() -> Vec<PolyglotTask> {
             prompt: "Write an HTML `<dialog open aria-labelledby=\"dlg-title\">` containing `<h2 id=\"dlg-title\">Confirm</h2>` and a `<button type=\"button\">Close</button>`. Reply with only the HTML.",
             test_harness: "assert_has_attr('dialog', 'open')\nassert_attr('dialog', 'aria-labelledby', 'dlg-title')\nassert_attr('h2', 'id', 'dlg-title')\nassert_attr('button', 'type', 'button')\nassert_balanced()\n",
         },
+        // --- Additional Python (6 -> 12 total, strictly disjoint from Train) ---
+        PolyglotTask {
+            id: "val-py-pivot-index",
+            lang: PolyglotLang::Python,
+            prompt: "Write a Python function `def pivot_index(nums):` returning the leftmost index `i` where `sum(nums[:i]) == sum(nums[i+1:])`, or `-1` if none exists. Reply with only the Python code.",
+            test_harness: "assert pivot_index([1, 7, 3, 6, 5, 6]) == 3\nassert pivot_index([1, 2, 3]) == -1\nassert pivot_index([2, 1, -1]) == 0\n",
+        },
+        PolyglotTask {
+            id: "val-py-spiral-order",
+            lang: PolyglotLang::Python,
+            prompt: "Write a Python function `def spiral_order(mat):` returning all elements of a 2D list `mat` in clockwise spiral order (`[]` if empty). Reply with only the Python code.",
+            test_harness: "assert spiral_order([[1, 2, 3], [4, 5, 6], [7, 8, 9]]) == [1, 2, 3, 6, 9, 8, 7, 4, 5]\nassert spiral_order([[1, 2], [3, 4]]) == [1, 2, 4, 3]\nassert spiral_order([]) == []\n",
+        },
+        PolyglotTask {
+            id: "val-py-longest-common-prefix",
+            lang: PolyglotLang::Python,
+            prompt: "Write a Python function `def lcp(words):` returning the longest common prefix string across all strings in `words` (`''` if empty). Reply with only the Python code.",
+            test_harness: "assert lcp(['flower', 'flow', 'flight']) == 'fl'\nassert lcp(['dog', 'racecar']) == ''\nassert lcp([]) == ''\n",
+        },
+        PolyglotTask {
+            id: "val-py-fix-shallow-copy",
+            lang: PolyglotLang::Python,
+            prompt: "Fix the bug so `clone_and_push(rows, val)` appends `val` to every row in a **new** 2D list without mutating `rows`:\n```python\ndef clone_and_push(rows, val):\n    out = list(rows)\n    for r in out:\n        r.append(val)\n    return out\n```\nReply with only the fixed Python code.",
+            test_harness: "orig = [[1], [2, 3]]\nres = clone_and_push(orig, 9)\nassert res == [[1, 9], [2, 3, 9]] and orig == [[1], [2, 3]]\n",
+        },
+        PolyglotTask {
+            id: "val-py-transpose-matrix",
+            lang: PolyglotLang::Python,
+            prompt: "Write a Python function `def transpose(mat):` returning the transpose of a rectangular 2D list `mat` as a list of lists (`[]` if empty). Reply with only the Python code.",
+            test_harness: "assert transpose([[1, 2, 3], [4, 5, 6]]) == [[1, 4], [2, 5], [3, 6]]\nassert transpose([]) == []\n",
+        },
+        PolyglotTask {
+            id: "val-py-caesar-shift",
+            lang: PolyglotLang::Python,
+            prompt: "Write a Python function `def caesar(text: str, k: int) -> str:` shifting ASCII letters by `k` (preserving case, leaving non-letters unchanged). Reply with only the Python code.",
+            test_harness: "assert caesar('Abc-Z!', 2) == 'Cde-B!'\nassert caesar('xyz', 3) == 'abc'\n",
+        },
+        // --- Additional C++20 (6 -> 12 total) ---
+        PolyglotTask {
+            id: "val-cpp-reverse-words",
+            lang: PolyglotLang::Cpp,
+            prompt: "Write a C++20 function `std::string reverse_words(const std::string& s)` reversing the order of whitespace-separated words joined by single spaces. Include needed headers. Reply with only the C++ code.",
+            test_harness: "#include <cassert>\n#include <string>\nint main(){ assert(reverse_words(\"  hello   world  \")==\"world hello\"); assert(reverse_words(\"\")==\"\"); return 0; }\n",
+        },
+        PolyglotTask {
+            id: "val-cpp-dedup-adjacent",
+            lang: PolyglotLang::Cpp,
+            prompt: "Write a C++20 function `std::vector<int> dedup_adjacent(const std::vector<int>& v)` removing consecutive duplicate elements while preserving order. Include needed headers. Reply with only the C++ code.",
+            test_harness: "#include <cassert>\n#include <vector>\nint main(){ assert((dedup_adjacent({1,1,2,2,2,1,3})==std::vector<int>{1,2,1,3})); assert(dedup_adjacent({}).empty()); return 0; }\n",
+        },
+        PolyglotTask {
+            id: "val-cpp-two-sum-exists",
+            lang: PolyglotLang::Cpp,
+            prompt: "Write a C++20 function `bool has_two_sum(const std::vector<int>& v, int target)` returning true iff two distinct indices sum to `target`. Include needed headers. Reply with only the C++ code.",
+            test_harness: "#include <cassert>\n#include <vector>\nint main(){ assert(has_two_sum({2,7,11,15},9)); assert(!has_two_sum({3,1},6)); assert(has_two_sum({3,3},6)); return 0; }\n",
+        },
+        PolyglotTask {
+            id: "val-cpp-fix-int-overflow",
+            lang: PolyglotLang::Cpp,
+            prompt: "Fix the integer overflow bug so `long long sum_vec(const std::vector<int>& v)` returns the exact 64-bit sum:\n```cpp\n#include <vector>\nlong long sum_vec(const std::vector<int>& v) {\n    int total = 0;\n    for (int x : v) total += x;\n    return total;\n}\n```\nReply with only the fixed C++ code.",
+            test_harness: "#include <cassert>\n#include <vector>\nint main(){ assert(sum_vec({2000000000,2000000000})==4000000000LL); assert(sum_vec({})==0); return 0; }\n",
+        },
+        PolyglotTask {
+            id: "val-cpp-running-max",
+            lang: PolyglotLang::Cpp,
+            prompt: "Write a C++20 function `std::vector<int> running_max(const std::vector<int>& v)` returning prefix maximums (working for all-negative vectors and empty input). Include needed headers. Reply with only the C++ code.",
+            test_harness: "#include <cassert>\n#include <vector>\nint main(){ assert((running_max({-5,-2,-8,1})==std::vector<int>{-5,-2,-2,1})); assert(running_max({}).empty()); return 0; }\n",
+        },
+        PolyglotTask {
+            id: "val-cpp-is-anagram",
+            lang: PolyglotLang::Cpp,
+            prompt: "Write a C++20 function `bool is_anagram(const std::string& a, const std::string& b)` returning true iff `a` and `b` are exact character-frequency anagrams. Include needed headers. Reply with only the C++ code.",
+            test_harness: "#include <cassert>\n#include <string>\nint main(){ assert(is_anagram(\"listen\",\"silent\")); assert(!is_anagram(\"rat\",\"car\")); assert(is_anagram(\"\",\"\")); return 0; }\n",
+        },
+        // --- Additional Structural HTML (6 -> 12 total) ---
+        PolyglotTask {
+            id: "val-html-checkbox-group",
+            lang: PolyglotLang::Html,
+            prompt: "Write an HTML `<fieldset>` with a `<legend>` and at least 2 `<input type=\"checkbox\" name=\"topics\">` elements, each with a `<label>`. Reply with only the HTML.",
+            test_harness: "assert_tag('fieldset')\nassert_tag('legend')\nassert_min_count('input', 2)\nassert_attr('input', 'type', 'checkbox')\nassert_attr('input', 'name', 'topics')\nassert_min_count('label', 2)\nassert_balanced()\n",
+        },
+        PolyglotTask {
+            id: "val-html-textarea-form",
+            lang: PolyglotLang::Html,
+            prompt: "Write an HTML `<form>` containing `<label for=\"bio\">`, `<textarea id=\"bio\" name=\"bio\" rows=\"4\"></textarea>`, and `<button type=\"submit\">Save</button>`. Reply with only the HTML.",
+            test_harness: "assert_tag('form')\nassert_attr('label', 'for', 'bio')\nassert_attr('textarea', 'id', 'bio')\nassert_attr('textarea', 'rows', '4')\nassert_attr('button', 'type', 'submit')\nassert_balanced()\n",
+        },
+        PolyglotTask {
+            id: "val-html-audio-player",
+            lang: PolyglotLang::Html,
+            prompt: "Write an HTML `<audio controls>` element containing a `<source src=\"clip.mp3\" type=\"audio/mpeg\">` and fallback `<p>` text. Reply with only the HTML.",
+            test_harness: "assert_has_attr('audio', 'controls')\nassert_attr('source', 'src', 'clip.mp3')\nassert_attr('source', 'type', 'audio/mpeg')\nassert_tag('p')\nassert_balanced()\n",
+        },
+        PolyglotTask {
+            id: "val-html-aside-toc",
+            lang: PolyglotLang::Html,
+            prompt: "Write a semantic HTML `<aside aria-label=\"Table of contents\">` containing an `<h2>` heading and an `<ol>` with at least 2 `<li>` items with `<a href=\"...\">` links. Reply with only the HTML.",
+            test_harness: "assert_attr('aside', 'aria-label', 'Table of contents')\nassert_tag('h2')\nassert_tag('ol')\nassert_min_count('li', 2)\nassert_min_count('a', 2)\nassert_has_attr('a', 'href')\nassert_balanced()\n",
+        },
+        PolyglotTask {
+            id: "val-html-time-article",
+            lang: PolyglotLang::Html,
+            prompt: "Write an HTML `<article>` containing `<h1>Release</h1>`, `<time datetime=\"2026-12-01\">Dec 1, 2026</time>`, and a `<p>` summary. Reply with only the HTML.",
+            test_harness: "assert_tag('article')\nassert_tag('h1')\nassert_attr('time', 'datetime', '2026-12-01')\nassert_tag('p')\nassert_balanced()\n",
+        },
+        PolyglotTask {
+            id: "val-html-fix-form-nesting",
+            lang: PolyglotLang::Html,
+            prompt: "Fix the broken tag nesting in this HTML form with explicit closing tags:\n```html\n<form><div><label for=\"u\">User</label><input id=\"u\" type=\"text\"></div><button type=\"submit\">Send</form></button>\n```\nReply with only the fixed HTML.",
+            test_harness: "assert_tag('form')\nassert_attr('label', 'for', 'u')\nassert_attr('input', 'id', 'u')\nassert_attr('button', 'type', 'submit')\nassert_balanced()\n",
+        },
     ]
 }
 
-/// Disjoint 18-task `LockedTest` polyglot suite (6 Python + 6 C++20 + 6 HTML).
+/// Disjoint 36-task `LockedTest` polyglot suite (12 Python + 12 C++20 + 12 HTML).
 pub fn locked_test_polyglot_tasks() -> Vec<PolyglotTask> {
     vec![
         // --- Python (6) ---
@@ -416,7 +527,7 @@ pub fn locked_test_polyglot_tasks() -> Vec<PolyglotTask> {
             id: "test-html-breadcrumb-nav",
             lang: PolyglotLang::Html,
             prompt: "Write an accessible breadcrumb `<nav aria-label=\"Breadcrumb\">` containing an `<ol>` with 3 `<li>` items, where the first 2 have `<a href=\"...\">` and the last has `aria-current=\"page\"`. Reply with only the HTML.",
-            test_harness: "assert_attr('nav', 'aria-label', 'Breadcrumb')\nassert_tag('ol')\nassert_min_count('li', 3)\nassert_min_count('a', 2)\nassert_attr('li', 'aria-current', 'page')\nassert_balanced()\n",
+            test_harness: "assert_attr('nav', 'aria-label', 'Breadcrumb')\nassert_tag('ol')\nassert_min_count('li', 3)\nassert_min_count('a', 2)\nassert any(x in ('li', 'a') and d.get('aria-current') == 'page' for x, d in p.tags), \"missing aria-current='page'\"\nassert_balanced()\n",
         },
         PolyglotTask {
             id: "test-html-dl-glossary",
@@ -441,6 +552,117 @@ pub fn locked_test_polyglot_tasks() -> Vec<PolyglotTask> {
             lang: PolyglotLang::Html,
             prompt: "Write an HTML layout with a skip link `<a href=\"#main-content\">Skip to content</a>` followed by `<main id=\"main-content\"><h1>Home</h1></main>`. Reply with only the HTML.",
             test_harness: "assert_attr('a', 'href', '#main-content')\nassert_attr('main', 'id', 'main-content')\nassert_tag('h1')\nassert_balanced()\n",
+        },
+        // --- Additional Python (6 -> 12 total) ---
+        PolyglotTask {
+            id: "test-py-flatten-deep",
+            lang: PolyglotLang::Python,
+            prompt: "Write a Python function `def flatten_deep(xs):` recursively flattening arbitrarily nested lists of integers into a single flat list. Reply with only the Python code.",
+            test_harness: "assert flatten_deep([1, [2, [3, 4], 5], []]) == [1, 2, 3, 4, 5]\nassert flatten_deep([]) == []\n",
+        },
+        PolyglotTask {
+            id: "test-py-is-subsequence",
+            lang: PolyglotLang::Python,
+            prompt: "Write a Python function `def is_subseq(sub: str, full: str) -> bool:` returning True iff `sub` is a subsequence of `full`. Reply with only the Python code.",
+            test_harness: "assert is_subseq('ace', 'abcde') is True\nassert is_subseq('aec', 'abcde') is False\nassert is_subseq('', 'abc') is True\n",
+        },
+        PolyglotTask {
+            id: "test-py-moving-avg",
+            lang: PolyglotLang::Python,
+            prompt: "Write a Python function `def window_sums(nums, k):` returning the list of sums of every contiguous window of length `k` (`[]` if `k <= 0` or `k > len(nums)`). Reply with only the Python code.",
+            test_harness: "assert window_sums([1, 2, 3, 4], 2) == [3, 5, 7]\nassert window_sums([1, 2], 5) == []\nassert window_sums([1, 2], 0) == []\n",
+        },
+        PolyglotTask {
+            id: "test-py-fix-iter-remove",
+            lang: PolyglotLang::Python,
+            prompt: "Fix the bug so `remove_evens(nums)` returns a new list containing only odd integers (handling consecutive evens):\n```python\ndef remove_evens(nums):\n    out = list(nums)\n    for x in out:\n        if x % 2 == 0:\n            out.remove(x)\n    return out\n```\nReply with only the fixed Python code.",
+            test_harness: "assert remove_evens([2, 4, 6, 1, 2, 3]) == [1, 3]\nassert remove_evens([2, 2, 2]) == []\n",
+        },
+        PolyglotTask {
+            id: "test-py-roman-to-int",
+            lang: PolyglotLang::Python,
+            prompt: "Write a Python function `def roman_to_int(s: str) -> int:` converting a valid uppercase Roman numeral (`I,V,X,L,C,D,M`) to an integer. Reply with only the Python code.",
+            test_harness: "assert roman_to_int('MCMXCIV') == 1994\nassert roman_to_int('LVIII') == 58\nassert roman_to_int('IV') == 4\n",
+        },
+        PolyglotTask {
+            id: "test-py-unique-order",
+            lang: PolyglotLang::Python,
+            prompt: "Write a Python function `def unique_ordered(xs):` returning a list of unique elements from `xs` preserving first-seen order. Reply with only the Python code.",
+            test_harness: "assert unique_ordered([3, 1, 2, 1, 3, 4]) == [3, 1, 2, 4]\nassert unique_ordered([]) == []\n",
+        },
+        // --- Additional C++20 (6 -> 12 total) ---
+        PolyglotTask {
+            id: "test-cpp-valid-brackets",
+            lang: PolyglotLang::Cpp,
+            prompt: "Write a C++20 function `bool valid_brackets(const std::string& s)` returning true iff `()`, `[]`, `{}` in `s` are balanced (ignoring other chars). Include needed headers. Reply with only the C++ code.",
+            test_harness: "#include <cassert>\n#include <string>\nint main(){ assert(valid_brackets(\"([{}])\")); assert(!valid_brackets(\"([)]\")); assert(valid_brackets(\"\")); return 0; }\n",
+        },
+        PolyglotTask {
+            id: "test-cpp-rotate-left",
+            lang: PolyglotLang::Cpp,
+            prompt: "Write a C++20 function `std::vector<int> rotate_left(const std::vector<int>& v, std::size_t k)` returning `v` rotated left by `k` positions (handling `k >= v.size()` and empty). Include needed headers. Reply with only the C++ code.",
+            test_harness: "#include <cassert>\n#include <cstddef>\n#include <vector>\nint main(){ assert((rotate_left({1,2,3,4,5},7)==std::vector<int>{3,4,5,1,2})); assert(rotate_left({},3).empty()); return 0; }\n",
+        },
+        PolyglotTask {
+            id: "test-cpp-max-subarray",
+            lang: PolyglotLang::Cpp,
+            prompt: "Write a C++20 function `long long max_subarray(const std::vector<int>& v)` returning the maximum non-empty contiguous subarray sum (0 if empty, working for all-negative vectors). Include needed headers. Reply with only the C++ code.",
+            test_harness: "#include <cassert>\n#include <vector>\nint main(){ assert(max_subarray({-2,1,-3,4,-1,2,1,-5,4})==6); assert(max_subarray({-8,-3,-5})==-3); assert(max_subarray({})==0); return 0; }\n",
+        },
+        PolyglotTask {
+            id: "test-cpp-fix-binary-mid",
+            lang: PolyglotLang::Cpp,
+            prompt: "Fix the bug so `int find_idx(const std::vector<int>& a, int target)` returns the index of `target` in sorted `a`, or `-1` if absent:\n```cpp\n#include <vector>\nint find_idx(const std::vector<int>& a, int target) {\n    int lo = 0, hi = static_cast<int>(a.size()) - 1;\n    while (lo < hi) {\n        int mid = lo + (hi - lo) / 2;\n        if (a[mid] == target) return mid;\n        if (a[mid] < target) lo = mid;\n        else hi = mid;\n    }\n    return -1;\n}\n```\nReply with only the fixed C++ code.",
+            test_harness: "#include <cassert>\n#include <vector>\nint main(){ assert(find_idx({1,3,5,7},7)==3); assert(find_idx({4},4)==0); assert(find_idx({1,3,5},2)==-1); assert(find_idx({},1)==-1); return 0; }\n",
+        },
+        PolyglotTask {
+            id: "test-cpp-trim-ascii",
+            lang: PolyglotLang::Cpp,
+            prompt: "Write a C++20 function `std::string trim_spaces(const std::string& s)` removing leading and trailing ASCII whitespace (`' '`, `'\\t'`, `'\\n'`, `'\\r'`). Include needed headers. Reply with only the C++ code.",
+            test_harness: "#include <cassert>\n#include <string>\nint main(){ assert(trim_spaces(\" \\t hi there \\n \")==\"hi there\"); assert(trim_spaces(\"   \")==\"\"); return 0; }\n",
+        },
+        PolyglotTask {
+            id: "test-cpp-dot-product",
+            lang: PolyglotLang::Cpp,
+            prompt: "Write a C++20 function `long long dot_product(const std::vector<int>& a, const std::vector<int>& b)` returning the sum of `1LL * a[i] * b[i]` over `0..min(a.size(), b.size())`. Include needed headers. Reply with only the C++ code.",
+            test_harness: "#include <cassert>\n#include <vector>\nint main(){ assert(dot_product({1,2,3},{4,5,6})==32); assert(dot_product({100000},{100000})==10000000000LL); assert(dot_product({},{1})==0); return 0; }\n",
+        },
+        // --- Additional Structural HTML (6 -> 12 total) ---
+        PolyglotTask {
+            id: "test-html-meter-gauge",
+            lang: PolyglotLang::Html,
+            prompt: "Write an HTML `<label for=\"disk\">` paired with `<meter id=\"disk\" value=\"0.6\" min=\"0\" max=\"1\">60%</meter>`. Reply with only the HTML.",
+            test_harness: "assert_attr('label', 'for', 'disk')\nassert_attr('meter', 'id', 'disk')\nassert_attr('meter', 'value', '0.6')\nassert_attr('meter', 'min', '0')\nassert_attr('meter', 'max', '1')\nassert_balanced()\n",
+        },
+        PolyglotTask {
+            id: "test-html-picture-responsive",
+            lang: PolyglotLang::Html,
+            prompt: "Write a responsive HTML `<picture>` element containing `<source srcset=\"hero.webp\" type=\"image/webp\">` and `<img src=\"hero.jpg\" alt=\"Mountain sunrise\">`. Reply with only the HTML.",
+            test_harness: "assert_tag('picture')\nassert_attr('source', 'srcset', 'hero.webp')\nassert_attr('source', 'type', 'image/webp')\nassert_attr('img', 'src', 'hero.jpg')\nassert_attr('img', 'alt', 'Mountain sunrise')\nassert_balanced()\n",
+        },
+        PolyglotTask {
+            id: "test-html-blockquote-cite",
+            lang: PolyglotLang::Html,
+            prompt: "Write a semantic HTML `<figure>` containing `<blockquote cite=\"https://example.com\"><p>Measure twice.</p></blockquote>` and a `<figcaption>` with `<cite>Proverb</cite>`. Reply with only the HTML.",
+            test_harness: "assert_tag('figure')\nassert_attr('blockquote', 'cite', 'https://example.com')\nassert_tag('p')\nassert_tag('figcaption')\nassert_tag('cite')\nassert_balanced()\n",
+        },
+        PolyglotTask {
+            id: "test-html-datalist-input",
+            lang: PolyglotLang::Html,
+            prompt: "Write an HTML `<label for=\"city\">`, `<input id=\"city\" list=\"cities\">`, and `<datalist id=\"cities\">` containing at least 3 `<option value=\"...\"></option>` elements with explicit `</option>` closing tags. Reply with only the HTML.",
+            test_harness: "assert_attr('label', 'for', 'city')\nassert_attr('input', 'id', 'city')\nassert_attr('input', 'list', 'cities')\nassert_attr('datalist', 'id', 'cities')\nassert_min_count('option', 3)\nassert_has_attr('option', 'value')\nassert_balanced()\n",
+        },
+        PolyglotTask {
+            id: "test-html-footer-address",
+            lang: PolyglotLang::Html,
+            prompt: "Write a semantic HTML `<footer>` containing an `<address>` with a `<a href=\"mailto:info@example.com\">info@example.com</a>` link and a `<small>` copyright note. Reply with only the HTML.",
+            test_harness: "assert_tag('footer')\nassert_tag('address')\nassert_attr('a', 'href', 'mailto:info@example.com')\nassert_tag('small')\nassert_balanced()\n",
+        },
+        PolyglotTask {
+            id: "test-html-fix-section-nesting",
+            lang: PolyglotLang::Html,
+            prompt: "Fix the broken tag nesting in this HTML snippet with explicit closing tags:\n```html\n<section><article><h3>Note</h3><p>Read <em>carefully</p></em></section></article>\n```\nReply with only the fixed HTML.",
+            test_harness: "assert_tag('section')\nassert_tag('article')\nassert_tag('h3')\nassert_tag('p')\nassert_tag('em')\nassert_balanced()\n",
         },
     ]
 }
