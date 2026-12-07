@@ -2952,11 +2952,12 @@ impl GpuResidentModel {
         Ok(data)
     }
 
-    fn run_layers_gpu(
+    fn run_layers_gpu_with_last_mlp(
         &mut self,
         gpu: &RocmBackend,
         token_ids: &[u32],
         start_pos: usize,
+        last_mlp_row_start: usize,
         caches: &mut [GpuLayerKvCache],
         ws: &mut GpuWorkspace,
     ) -> Result<(), String> {
@@ -2976,10 +2977,25 @@ impl GpuResidentModel {
         let emb = self.embed_token_ids(token_ids)?;
         ws.d_x.upload_f32_slice(&emb)?;
 
-        for (block, cache) in self.blocks.iter_mut().zip(caches.iter_mut()) {
-            block.forward_in_place_gpu(gpu, rows, start_pos, cache, ws)?;
+        let last_idx = self.blocks.len().saturating_sub(1);
+        for (idx, (block, cache)) in self.blocks.iter_mut().zip(caches.iter_mut()).enumerate() {
+            let mlp_start = if idx == last_idx { last_mlp_row_start } else { 0 };
+            block.forward_in_place_gpu_cached_mlp_from(
+                gpu, rows, start_pos, mlp_start, cache, ws, None,
+            )?;
         }
         Ok(())
+    }
+
+    fn run_layers_gpu(
+        &mut self,
+        gpu: &RocmBackend,
+        token_ids: &[u32],
+        start_pos: usize,
+        caches: &mut [GpuLayerKvCache],
+        ws: &mut GpuWorkspace,
+    ) -> Result<(), String> {
+        self.run_layers_gpu_with_last_mlp(gpu, token_ids, start_pos, 0, caches, ws)
     }
 
     fn run_layers_and_lm_head_gpu(
@@ -2990,8 +3006,15 @@ impl GpuResidentModel {
         caches: &mut [GpuLayerKvCache],
         ws: &mut GpuWorkspace,
     ) -> Result<(), String> {
-        self.run_layers_gpu(gpu, token_ids, start_pos, caches, ws)?;
         let rows = token_ids.len();
+        self.run_layers_gpu_with_last_mlp(
+            gpu,
+            token_ids,
+            start_pos,
+            rows.saturating_sub(1),
+            caches,
+            ws,
+        )?;
 
         let d = self.config.hidden_size;
         let last_row_ptr = unsafe { ws.d_x.ptr.cast::<f32>().add((rows - 1) * d) };

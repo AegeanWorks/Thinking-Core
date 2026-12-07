@@ -399,13 +399,14 @@ pub fn train_top_k_lora_pairs(
         .saturating_mul((2 * d + q_dim + 2 * inter) * 4)
         .saturating_add((4 * d + 2 * rank.max(o_rank).max(1) + 1) * 4)
         .max(1);
+    gpu.release_scratch();
     let free_before_pool = crate::backend_rocm::rocm_device_info()
         .map_or(0, |info| info.free_vram_bytes);
     let vram_pack_cap = free_before_pool
-        .saturating_sub(1536 * 1024 * 1024)
+        .saturating_sub(768 * 1024 * 1024)
         / bytes_per_packed_row;
     let pack_cap = total_all_sel_rows
-        .min(1024)
+        .min(2048)
         .min(vram_pack_cap.max(max_pair_sel_rows))
         .max(max_pair_sel_rows)
         .max(1);
@@ -497,6 +498,11 @@ pub fn train_top_k_lora_pairs(
     let mut final_grad_norm_a = 0.0f32;
     let mut final_grad_norm_b = 0.0f32;
 
+    let mut fwd_secs = 0.0f64;
+    let mut lm_ce_secs = 0.0f64;
+    let mut bwd_secs = 0.0f64;
+    let mut flushes = 0usize;
+
     for step in 1..=opts.steps {
         let ab_cur = model
             .snapshot_top_k_mlp_slots_ab(num_layers)
@@ -529,6 +535,7 @@ pub fn train_top_k_lora_pairs(
             if pack_meta.is_empty() {
                 return Ok(());
             }
+            let t_lm = std::time::Instant::now();
             let need_nll = step == 1 || *pack_has_paired;
             let nlls = model.run_packed_lm_head_ce_backward_gpu(
                 gpu,
@@ -539,6 +546,7 @@ pub fn train_top_k_lora_pairs(
                 ws,
                 pool_w,
             )?;
+            lm_ce_secs += t_lm.elapsed().as_secs_f64();
             packed_scales.clear();
             packed_scales.resize(pool_w.sel_rows, 0.0);
             for &(w_off, w_len, l_opt) in pack_meta.iter() {
@@ -575,6 +583,7 @@ pub fn train_top_k_lora_pairs(
                     packed_scales[w_off..w_off + w_len].fill(scale_w);
                 }
             }
+            let t_bwd = std::time::Instant::now();
             model.backprop_top_k_pooled_rows_gpu(
                 gpu,
                 start_layer,
@@ -584,6 +593,8 @@ pub fn train_top_k_lora_pairs(
                 0.0,
                 grad_accum,
             )?;
+            bwd_secs += t_bwd.elapsed().as_secs_f64();
+            flushes += 1;
             pool_w.sel_rows = 0;
             packed_targets.clear();
             pack_meta.clear();
@@ -611,6 +622,7 @@ pub fn train_top_k_lora_pairs(
                     &mut grad_accum,
                 )?;
             }
+            let t_f = std::time::Instant::now();
             let w_off = model.forward_top_k_append_pool_gpu(
                 gpu,
                 &pair.win.x_prefix,
@@ -646,6 +658,7 @@ pub fn train_top_k_lora_pairs(
             } else {
                 None
             };
+            fwd_secs += t_f.elapsed().as_secs_f64();
             pack_meta.push((w_off, w_targets.len(), l_opt));
         }
         flush_pack(
@@ -775,14 +788,20 @@ pub fn train_top_k_lora_pairs(
     gpu.release_scratch();
     let eval_secs = t_eval.elapsed().as_secs_f64();
     eprintln!(
-        "[lora-train] pairs={} steps={} layers={} | prefix={:.2}s cache={:.2}s train={:.2}s ({:.2}s/step) final_eval={:.2}s",
+        "[lora-train] pairs={} toks={} pack={} flushes={} steps={} layers={} | prefix={:.2}s cache={:.2}s train={:.2}s ({:.2}s/step; fwd={:.2}s lm_ce={:.2}s bwd={:.2}s) final_eval={:.2}s",
         pairs.len(),
+        total_all_sel_rows,
+        pack_cap,
+        flushes,
         opts.steps,
         num_layers,
         prefix_secs,
         cache_secs,
         train_secs,
         train_secs / (opts.steps.max(1) as f64),
+        fwd_secs,
+        lm_ce_secs,
+        bwd_secs,
         eval_secs
     );
     Ok(LoraTrainReport {

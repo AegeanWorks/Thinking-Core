@@ -779,6 +779,7 @@ pub mod rocm_eval {
                     (0..b).map(|_| Vec::with_capacity(max_tokens)).collect();
 
                 // 1. Prefill each prompt in the batch and copy its KV cache into batch slot `s`.
+                let t_pre = Instant::now();
                 for (s, (_, prompt_ids)) in chunk.iter().enumerate() {
                     let mut prefill_pos = 0usize;
                     let mut first_id = 0u32;
@@ -799,6 +800,7 @@ pub mod rocm_eval {
                     positions[s] = prompt_ids.len() as i32;
                 }
 
+                let pre_secs = t_pre.elapsed().as_secs_f64();
                 // 2. Active-compacted batched decode loop: drops finished slots immediately so
                 //    1 rambling prompt never forces 31 finished slots through Q4 GEMM!
                 let d_slot_ids = DeviceBuf::alloc_bytes(b * std::mem::size_of::<i32>())?;
@@ -845,8 +847,12 @@ pub mod rocm_eval {
                         positions[s] += 1;
                     }
                 }
+                let dec_secs = t0.elapsed().as_secs_f64();
+                eprintln!(
+                    "[eval-batch] b={b} prefill={pre_secs:.2}s decode={dec_secs:.2}s steps={decode_steps}"
+                );
                 let per_item_secs = if decode_steps > 0 {
-                    t0.elapsed().as_secs_f64().max(1e-6) / (b as f64)
+                    dec_secs.max(1e-6) / (b as f64)
                 } else {
                     0.0
                 };
@@ -937,8 +943,45 @@ pub mod rocm_eval {
             .saturating_add(opts.polyglot_count)
             .saturating_add(opts.repo_count);
         let short_pool_len = opts.context_count.saturating_add(anvil_tasks.len());
+        let mut puzzles = math_puzzles_for_split(opts.split, opts.math_count);
+        if opts.reasoning_count > 0 {
+            puzzles.extend(reasoning_puzzles_for_split(opts.split, 0, opts.reasoning_count));
+        }
+        let pairs = perturbation_pairs_for_split(opts.split, opts.pair_count);
+        let rust_tasks: Vec<_> = rust_tasks_for_split(opts.split)
+            .into_iter()
+            .take(opts.code_count)
+            .collect();
+        let polyglot_tasks: Vec<_> = polyglot_tasks_for_split(opts.split)
+            .into_iter()
+            .take(opts.polyglot_count)
+            .collect();
+        let repo_tasks: Vec<_> = mini_repo_tasks_for_split(opts.split)
+            .into_iter()
+            .take(opts.repo_count)
+            .collect();
+        let context_tasks = context_tasks_for_split(opts.split, opts.context_count);
+
         let max_batch = std_pool_len.max(short_pool_len).min(32);
-        let batched_max_seq = (opts.max_tokens + 768).min(1536);
+        let max_batchable_prompt = puzzles
+            .iter()
+            .map(|p| p.task.prompt.as_str())
+            .chain(
+                pairs
+                    .iter()
+                    .flat_map(|(a, b)| [a.task.prompt.as_str(), b.task.prompt.as_str()]),
+            )
+            .chain(rust_tasks.iter().map(|t| t.prompt))
+            .chain(polyglot_tasks.iter().map(|t| t.prompt))
+            .chain(repo_tasks.iter().map(|t| t.prompt))
+            .chain(context_tasks.iter().map(|t| t.prompt.as_str()))
+            .chain(anvil_tasks.iter().map(|t| t.prompt.as_str()))
+            .map(|p| tok.encode(&format_smollm3_chat(None, p, opts.think)).len())
+            .filter(|&len| len + opts.max_tokens + 16 <= 1536)
+            .max()
+            .unwrap_or(256);
+        let batched_max_seq = (max_batchable_prompt + opts.max_tokens + 16)
+            .clamp(opts.max_tokens + 32, 1536);
         let per_slot_bytes = model
             .config
             .num_hidden_layers
@@ -975,24 +1018,6 @@ pub mod rocm_eval {
         let mut truncated_thoughts = 0usize;
         let mut failures = Vec::new();
         let mut outcomes: Vec<(String, bool)> = Vec::new();
-        let mut puzzles = math_puzzles_for_split(opts.split, opts.math_count);
-        if opts.reasoning_count > 0 {
-            puzzles.extend(reasoning_puzzles_for_split(opts.split, 0, opts.reasoning_count));
-        }
-        let pairs = perturbation_pairs_for_split(opts.split, opts.pair_count);
-        let rust_tasks: Vec<_> = rust_tasks_for_split(opts.split)
-            .into_iter()
-            .take(opts.code_count)
-            .collect();
-        let polyglot_tasks: Vec<_> = polyglot_tasks_for_split(opts.split)
-            .into_iter()
-            .take(opts.polyglot_count)
-            .collect();
-        let repo_tasks: Vec<_> = mini_repo_tasks_for_split(opts.split)
-            .into_iter()
-            .take(opts.repo_count)
-            .collect();
-        let context_tasks = context_tasks_for_split(opts.split, opts.context_count);
         let mut repair_passed = 0usize;
         let mut repair_total = 0usize;
         let mut math_passed = 0usize;
