@@ -25,8 +25,51 @@ struct SharedGpu(RocmBackend);
 // SAFETY: Access to `SharedGpu` is strictly serialized behind `SHARED_GPU` mutex.
 unsafe impl Send for SharedGpu {}
 
+struct SharedMicroModel(thinking_core::backend_rocm::GpuResidentModel);
+// SAFETY: Access to `SharedMicroModel` is strictly serialized behind `SHARED_MICRO_MODEL` mutex
+// and only accessed while holding `SharedGpuGuard`.
+unsafe impl Send for SharedMicroModel {}
+
 static GPU_TEST_LOCK: Mutex<()> = Mutex::new(());
 static SHARED_GPU: Mutex<Option<SharedGpu>> = Mutex::new(None);
+static SHARED_MICRO_MODEL: Mutex<Option<SharedMicroModel>> = Mutex::new(None);
+
+struct SharedMicroModelGuard(std::sync::MutexGuard<'static, Option<SharedMicroModel>>);
+
+impl std::ops::Deref for SharedMicroModelGuard {
+    type Target = thinking_core::backend_rocm::GpuResidentModel;
+    fn deref(&self) -> &Self::Target {
+        &self.0.as_ref().unwrap().0
+    }
+}
+
+impl std::ops::DerefMut for SharedMicroModelGuard {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0.as_mut().unwrap().0
+    }
+}
+
+fn reset_micro_model(model: &mut thinking_core::backend_rocm::GpuResidentModel) {
+    use thinking_core::model::gated_experts::GatedExpertBank;
+    let d = model.config.hidden_size;
+    let q_dim = model.config.num_attention_heads * model.config.head_dim;
+    for block in &mut model.blocks {
+        block.q_experts = GatedExpertBank::new(d, q_dim, 4, 2, 1);
+        block.o_experts = GatedExpertBank::new(q_dim, d, 4, 2, 1);
+        block.mlp_experts = GatedExpertBank::new(d, d, 4, 2, 1);
+        block.gpu_experts = Default::default();
+    }
+}
+
+fn lock_shared_micro_model(_gpu: &SharedGpuGuard) -> SharedMicroModelGuard {
+    let mut inner = SHARED_MICRO_MODEL.lock().unwrap_or_else(|e| e.into_inner());
+    if inner.is_none() {
+        *inner = Some(SharedMicroModel(build_gpu_micro_model()));
+    } else {
+        reset_micro_model(&mut inner.as_mut().unwrap().0);
+    }
+    SharedMicroModelGuard(inner)
+}
 
 struct SharedGpuGuard {
     _lock: std::sync::MutexGuard<'static, ()>,
@@ -941,7 +984,7 @@ fn rocm_forward_all_logits_matches_sequential_decode_rows() {
     let gpu = lock_shared_gpu();
     use thinking_core::backend_rocm::GpuWorkspace;
 
-    let mut model = build_gpu_micro_model();
+    let mut model = lock_shared_micro_model(&gpu);
     let seq = [1u32, 5, 9, 3, 7];
     let mut caches_batch = model.new_gpu_kv_caches(16).unwrap();
     let mut caches_seq = model.new_gpu_kv_caches(16).unwrap();
@@ -976,7 +1019,7 @@ fn rocm_expert_bank_checkpoint_perturb_and_restore_roundtrip() {
         decode_expert_checkpoint, encode_expert_checkpoint,
     };
 
-    let mut model = build_gpu_micro_model();
+    let mut model = lock_shared_micro_model(&gpu);
     let baseline = model.export_top_half_expert_banks(2, 1);
     let bytes = encode_expert_checkpoint(&baseline);
     let decoded = decode_expert_checkpoint(&bytes).unwrap();
@@ -1048,7 +1091,7 @@ fn rocm_final_layer_analytical_lora_decreases_nll() {
         train_final_layer_lora_token_sequences, LoraTrainOptions,
     };
 
-    let mut model = build_gpu_micro_model();
+    let mut model = lock_shared_micro_model(&gpu);
     let seqs = vec![
         (vec![1u32, 2, 3], vec![4u32, 5, 6]),
         (vec![7u32, 8, 9], vec![10u32, 11]),
@@ -1089,7 +1132,7 @@ fn rocm_multilayer_cpo_simpo_lora_and_frozen_prefix_parity() {
     use thinking_core::backend_rocm::GpuWorkspace;
     use thinking_core::shell::gpu_lora_train::{train_top_k_lora_pairs, LoraTrainOptions};
 
-    let mut model = build_gpu_micro_model();
+    let mut model = lock_shared_micro_model(&gpu);
     let seq = [1u32, 2, 3, 4, 5];
     let mut c1 = model.new_gpu_kv_caches(16).unwrap();
     let mut c2 = model.new_gpu_kv_caches(16).unwrap();
@@ -1169,7 +1212,7 @@ fn rocm_batched_decode_matches_sequential_decode_bit_for_bit() {
     let gpu = lock_shared_gpu();
     use thinking_core::backend_rocm::{DeviceBuf, GpuWorkspace};
 
-    let mut model = build_gpu_micro_model();
+    let mut model = lock_shared_micro_model(&gpu);
     let prompts: [&[u32]; 4] = [&[1, 2, 3], &[4, 5], &[6, 7, 8, 9], &[10]];
     let steps = 5usize;
 
@@ -1339,7 +1382,8 @@ fn rocm_batched_decode_matches_sequential_decode_bit_for_bit() {
     assert!((nll_only.nll_sum - ref_nll).abs() < 1e-4);
     assert!(nll_only.d_norm_h.is_empty());
 
-    let mut m2 = build_gpu_micro_model();
+    reset_micro_model(&mut model);
+    let m2 = &mut *model;
     m2.spawn_zero_init_expert_slot_top_half("test_2layer", 4).unwrap();
     let x_pre0 = m2
         .forward_frozen_prefix_gpu(&gpu, &seq[..5], 0, &mut seq_caches, &mut ws)
@@ -1429,7 +1473,7 @@ fn rocm_batched_decode_rejects_oob_slot_ids_and_invalid_caches() {
     let gpu = lock_shared_gpu();
     use thinking_core::backend_rocm::{DeviceBuf, GpuWorkspace};
 
-    let mut model = build_gpu_micro_model();
+    let mut model = lock_shared_micro_model(&gpu);
     let batched_caches = model.new_gpu_batched_kv_caches(2, 16).unwrap();
     let d_batch_pos = DeviceBuf::alloc_bytes(2 * std::mem::size_of::<i32>()).unwrap();
     let d_slot_ids = DeviceBuf::alloc_bytes(2 * std::mem::size_of::<i32>()).unwrap();
@@ -1638,7 +1682,7 @@ fn rocm_frozen_prefix_pair_matches_independent_forward() {
     let gpu = lock_shared_gpu();
     use thinking_core::backend_rocm::GpuWorkspace;
 
-    let mut model = build_gpu_micro_model();
+    let mut model = lock_shared_micro_model(&gpu);
     let mut caches = model.new_gpu_kv_caches(32).unwrap();
     let mut ws = GpuWorkspace::allocate(&model.config, 16).unwrap();
     let stop_layer = 1usize;
