@@ -229,3 +229,21 @@ pub fn next_cycle_lr(current_lr: f32, kl_exceeded: bool, regressed: bool) -> f32
         current_lr
     }
 }
+
+/// Inner-loop net-gain promotion policy for multi-cycle continuous self-improvement.
+///
+/// Requires `min_net >= 1`, no statistically significant regression, `regressions <= 3`
+/// (anti-churn cap), and `improvements >= regressions + min_net`.
+pub fn should_promote_net_gain(
+    improvements: usize,
+    regressions: usize,
+    is_sig_regression: bool,
+    min_net: Option<usize>,
+) -> bool {
+    min_net.is_some_and(|n| {
+        n >= 1
+            && !is_sig_regression
+            && regressions <= 3
+            && improvements >= regressions.saturating_add(n)
+    })
+}

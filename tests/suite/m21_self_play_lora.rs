@@ -313,3 +313,45 @@ fn rectangular_lora_ab_gradients_match_finite_differences() {
         );
     }
 }
+
+#[test]
+fn rms_norm_add_into_rank65_heap_fallback_and_net_gain_gate_contracts() {
+    use thinking_core::engine::lora_grad::{
+        accumulate_lora_ab_grads_rect, rms_norm_backward, rms_norm_backward_add_into,
+        should_promote_net_gain,
+    };
+
+    // 1. rms_norm_backward_add_into must accumulate cleanly into a non-zero dst buffer.
+    let d_y = [0.4f32, -0.2, 0.7, -0.5];
+    let x = [1.2f32, -0.8, 0.3, 0.9];
+    let w = [0.9f32, 1.1, 0.8, 1.0];
+    let expected = rms_norm_backward(&d_y, &x, &w, 1e-5).unwrap();
+    let mut dst = [10.0f32, -5.0, 2.5, 0.25];
+    let init = dst;
+    rms_norm_backward_add_into(&d_y, &x, &w, 1e-5, &mut dst).unwrap();
+    for i in 0..4 {
+        assert!((dst[i] - (init[i] + expected[i])).abs() < 1e-6);
+    }
+
+    // 2. accumulate_lora_ab_grads_rect with rank=65 (> 64 stack limit) exercises heap fallback.
+    let (in_dim, out_dim, rank) = (4usize, 3usize, 65usize);
+    let h_in = [0.2f32, -0.3, 0.5, 0.1];
+    let d_out = [0.4f32, -0.1, 0.6];
+    let a: Vec<f32> = (0..in_dim * rank).map(|i| ((i % 7) as f32 - 3.0) * 0.05).collect();
+    let b: Vec<f32> = (0..rank * out_dim).map(|i| ((i % 5) as f32 - 2.0) * 0.04).collect();
+    let mut ga = vec![0.0f32; in_dim * rank];
+    let mut gb = vec![0.0f32; rank * out_dim];
+    accumulate_lora_ab_grads_rect(&h_in, &d_out, &a, &b, in_dim, out_dim, rank, &mut ga, &mut gb)
+        .unwrap();
+    assert!(ga.iter().all(|v| v.is_finite()) && ga.iter().any(|&v| v.abs() > 1e-6));
+    assert!(gb.iter().all(|v| v.is_finite()) && gb.iter().any(|&v| v.abs() > 1e-6));
+
+    // 3. should_promote_net_gain enforces min_net >= 1, regress <= 3, and !sig_regression.
+    assert!(should_promote_net_gain(4, 1, false, Some(2)));
+    assert!(should_promote_net_gain(5, 3, false, Some(2)));
+    assert!(!should_promote_net_gain(6, 4, false, Some(2)), "regress > 3 must block churn");
+    assert!(!should_promote_net_gain(3, 2, false, Some(2)), "net +1 < min_net 2 must reject");
+    assert!(!should_promote_net_gain(0, 0, false, Some(0)), "Some(0) tie must never promote");
+    assert!(!should_promote_net_gain(5, 0, true, Some(2)), "sig regression must never promote");
+    assert!(!should_promote_net_gain(10, 0, false, None), "None disables net-gain gate");
+}

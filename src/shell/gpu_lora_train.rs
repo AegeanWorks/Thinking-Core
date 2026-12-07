@@ -17,7 +17,7 @@ use crate::backend_rocm::{
 use crate::engine::cpo_simpo::cpo_simpo_grad_scales;
 use crate::engine::lora_grad::{
     accumulate_lora_ab_grads, accumulate_lora_ab_grads_rect, adamw_step_clipped, next_cycle_lr,
-    rms_norm_backward,
+    rms_norm_backward_add_into, should_promote_net_gain,
 };
 use crate::engine::self_improve::kl_divergence_logits;
 use crate::engine::trace_buffer::{TraceBuffer, VerifiedTrace};
@@ -210,13 +210,13 @@ fn backprop_acts_into_top_k(
             *dst = v * token_scale;
         }
         let x_row = &acts.x_out[row * d..(row + 1) * d];
-        let d_x_row = rms_norm_backward(
+        rms_norm_backward_add_into(
             &d_normed_row,
             x_row,
             &acts.final_norm_w,
             model.config.rms_norm_eps,
+            &mut d_x[row * d..(row + 1) * d],
         )?;
-        d_x[row * d..(row + 1) * d].copy_from_slice(&d_x_row);
     }
 
     // Walk top-down through layers L-1..L-K, propagating exact MLP + SwiGLU + Norm2 + Residual
@@ -311,6 +311,10 @@ pub fn train_top_k_lora_pairs(
     if model.top_half_expert_slots() == 0 {
         model.spawn_zero_init_expert_slot_top_half("self_improve_lora", opts.rank.clamp(1, 64))?;
     }
+    let d = model.config.hidden_size;
+    let q_dim = model.config.num_attention_heads * model.config.head_dim;
+    let rank = model.blocks[start_layer].mlp_experts.rank;
+    let o_rank = model.blocks[start_layer].o_experts.rank;
     for block in &model.blocks[start_layer..] {
         if block.mlp_experts.experts.len() != 1
             || block.mlp_experts.masked_slot.is_some()
@@ -324,12 +328,25 @@ pub fn train_top_k_lora_pairs(
                 block.o_experts.experts.len()
             ));
         }
+        let m_exp = &block.mlp_experts.experts[0];
+        let o_exp = &block.o_experts.experts[0];
+        if block.mlp_experts.rank != rank
+            || block.mlp_experts.in_dim != d
+            || block.mlp_experts.out_dim != d
+            || m_exp.a.data.len() != d * rank
+            || m_exp.b.data.len() != rank * d
+            || block.o_experts.rank != o_rank
+            || block.o_experts.in_dim != q_dim
+            || block.o_experts.out_dim != d
+            || o_exp.a.data.len() != q_dim * o_rank
+            || o_exp.b.data.len() != o_rank * d
+        {
+            return Err(format!(
+                "Top-K LoRA shape/rank mismatch at layer {} (expected mlp=[{d}x{rank}x{d}], o=[{q_dim}x{o_rank}x{d}]).",
+                block.layer_idx
+            ));
+        }
     }
-
-    let d = model.config.hidden_size;
-    let q_dim = model.config.num_attention_heads * model.config.head_dim;
-    let rank = model.blocks[start_layer].mlp_experts.rank;
-    let o_rank = model.blocks[start_layer].o_experts.rank;
     let mut caches = model.new_gpu_kv_caches(max_len)?;
     let mut ws = GpuWorkspace::allocate(&model.config, max_len)?;
 
@@ -886,8 +903,7 @@ pub fn run_self_improve_cycle(
             m.trim_top_half_expert_slots(0);
             Ok(())
         } else {
-            m.restore_top_k_mlp_slots_ab(num_layers, &snap.0)?;
-            m.restore_top_k_o_slots_ab(num_layers, &snap.1)
+            m.restore_top_k_mlp_and_o_slots_ab(num_layers, &snap.0, &snap.1)
         }
     };
 
@@ -932,11 +948,12 @@ pub fn run_self_improve_cycle(
             opts.num_comparisons.max(1),
         )?;
 
-        let net_gain_ok = opts.promote_min_net_gain.is_some_and(|min_net| {
-            mc.verdict != McNemarVerdict::SignificantRegression
-                && mc.counts.regressions <= 3
-                && mc.counts.improvements >= mc.counts.regressions.saturating_add(min_net)
-        });
+        let net_gain_ok = should_promote_net_gain(
+            mc.counts.improvements,
+            mc.counts.regressions,
+            mc.verdict == McNemarVerdict::SignificantRegression,
+            opts.promote_min_net_gain,
+        );
         if mc.verdict == McNemarVerdict::SignificantImprovement || net_gain_ok {
             if let Some(p) = experts_path {
                 let ckpt = model.export_top_half_expert_banks(1, 1);
@@ -964,6 +981,10 @@ pub fn run_self_improve_cycle(
             })
         } else {
             rollback(model, &snapshot_ab)?;
+            let gate_note = match opts.promote_min_net_gain {
+                Some(n) => format!("; net-gain gate requires net>=+{n} & regress<=3"),
+                None => String::new(),
+            };
             Ok(SelfImproveCycleReport {
                 traces_collected: traces.len(),
                 train_report: Some(train_report),
@@ -971,7 +992,7 @@ pub fn run_self_improve_cycle(
                 mcnemar: Some(mc),
                 promoted: false,
                 reason: format!(
-                    "Rolled back: Validation McNemar {} (improve={}, regress={}, p_one={:.4}, alpha_adj={:.4}).",
+                    "Rolled back: Validation McNemar {} (improve={}, regress={}, p_one={:.4}, alpha_adj={:.4}{gate_note}).",
                     mc.verdict.as_str(),
                     mc.counts.improvements,
                     mc.counts.regressions,
@@ -991,8 +1012,9 @@ pub fn run_self_improve_cycle(
 /// Runs an unattended multi-cycle continuous self-improvement loop (`cycles >= 1`):
 /// - Keeps Wave-0 anchor logits immutable across all cycles (bounds cumulative KL drift).
 /// - Rotates `Train` math seeds inside `[7_000, 16_999]` and merges new traces into a bounded replay buffer.
-/// - Ratchets `Validation` baseline forward ONLY on Bonferroni-adjusted exact McNemar promotion.
-/// - Automatically backs off `lr` (`× 0.7`, floor `1e-5`) on KL overflow or `SIGNIFICANT_REGRESSION`.
+/// - Ratchets `Validation` baseline forward on Bonferroni-adjusted exact McNemar promotion
+///   (or opt-in `--promote-net-gain` inner-loop staging within the Wave-0 KL budget).
+/// - Automatically backs off `lr` (`× 0.7`, floor `1e-5`) on KL overflow or net Val regression.
 #[allow(clippy::too_many_arguments)]
 pub fn run_continuous_self_improve(
     model: &mut GpuResidentModel,
@@ -1037,10 +1059,10 @@ pub fn run_continuous_self_improve(
         )?;
         let promotions = usize::from(rep.promoted);
         let kl_exceeded = rep.canary_kl > opts.kl_budget;
-        let regressed = rep
-            .mcnemar
-            .as_ref()
-            .is_some_and(|m| m.verdict == McNemarVerdict::SignificantRegression);
+        let regressed = rep.mcnemar.as_ref().is_some_and(|m| {
+            m.verdict == McNemarVerdict::SignificantRegression
+                || m.counts.regressions > m.counts.improvements
+        });
         return Ok(ContinuousImproveReport {
             cycles_run: 1,
             promotions,
@@ -1170,8 +1192,7 @@ pub fn run_continuous_self_improve(
                 m.trim_top_half_expert_slots(0);
                 Ok(())
             } else {
-                m.restore_top_k_mlp_slots_ab(num_layers, &snap.0)?;
-                m.restore_top_k_o_slots_ab(num_layers, &snap.1)
+                m.restore_top_k_mlp_and_o_slots_ab(num_layers, &snap.0, &snap.1)
             }
         };
 
@@ -1201,22 +1222,23 @@ pub fn run_continuous_self_improve(
             }
 
             let cand_eval = run_gpu_eval_on_loaded(model, gpu, tok, &val_eval_opts)?;
-            if let Some(p) = save_candidate_tsv {
-                save_eval_outcomes(p, &cand_eval.outcomes)?;
-            }
             let mc = mcnemar_by_task_id_adjusted(
                 &baseline_outcomes,
                 &cand_eval.outcomes,
                 opts.alpha,
                 eff_comparisons,
             )?;
-            let net_gain_ok = opts.promote_min_net_gain.is_some_and(|min_net| {
-                mc.verdict != McNemarVerdict::SignificantRegression
-                    && mc.counts.regressions <= 3
-                    && mc.counts.improvements >= mc.counts.regressions.saturating_add(min_net)
-            });
+            let net_gain_ok = should_promote_net_gain(
+                mc.counts.improvements,
+                mc.counts.regressions,
+                mc.verdict == McNemarVerdict::SignificantRegression,
+                opts.promote_min_net_gain,
+            );
             if mc.verdict == McNemarVerdict::SignificantImprovement || net_gain_ok {
                 let next_promos = promotions + 1;
+                if let Some(p) = save_candidate_tsv {
+                    save_eval_outcomes(p, &cand_eval.outcomes)?;
+                }
                 if let Some(p) = experts_path {
                     let ckpt = model.export_top_half_expert_banks(cycle as u64, next_promos as u64);
                     save_expert_checkpoint(p, &ckpt)?;
@@ -1240,8 +1262,17 @@ pub fn run_continuous_self_improve(
                 Ok((rep, false, false, Some(cand_eval.outcomes)))
             } else {
                 rollback(model, &snapshot_ab)?;
+                if promotions == 0 {
+                    if let Some(p) = save_candidate_tsv {
+                        save_eval_outcomes(p, &cand_eval.outcomes)?;
+                    }
+                }
                 let regressed = mc.verdict == McNemarVerdict::SignificantRegression
                     || mc.counts.regressions > mc.counts.improvements;
+                let gate_note = match opts.promote_min_net_gain {
+                    Some(n) => format!("; net-gain gate requires net>=+{n} & regress<=3"),
+                    None => String::new(),
+                };
                 let rep = SelfImproveCycleReport {
                     traces_collected: replay_buffer.len(),
                     train_report: Some(train_report),
@@ -1249,7 +1280,7 @@ pub fn run_continuous_self_improve(
                     mcnemar: Some(mc),
                     promoted: false,
                     reason: format!(
-                        "Rolled back: Validation McNemar {} (improve={}, regress={}, p_one={:.4}, alpha_adj={:.4}).",
+                        "Rolled back: Validation McNemar {} (improve={}, regress={}, p_one={:.4}, alpha_adj={:.4}{gate_note}).",
                         mc.verdict.as_str(),
                         mc.counts.improvements,
                         mc.counts.regressions,

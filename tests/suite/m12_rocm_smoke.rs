@@ -1633,6 +1633,49 @@ fn rocm_mlp_backward_dev_handles_bottleneck_inter_lt_d_and_rejects_undersized_bu
         .is_err());
 }
 
+#[test]
+fn rocm_frozen_prefix_pair_matches_independent_forward() {
+    let gpu = lock_shared_gpu();
+    use thinking_core::backend_rocm::GpuWorkspace;
+
+    let mut model = build_gpu_micro_model();
+    let mut caches = model.new_gpu_kv_caches(32).unwrap();
+    let mut ws = GpuWorkspace::allocate(&model.config, 16).unwrap();
+    let stop_layer = 1usize;
+
+    let cases: &[(&[u32], &[u32], usize, &str)] = &[
+        (&[1, 2, 3, 4, 5, 6], &[1, 2, 3, 7, 8], 3, "normal shared prefix"),
+        (&[1, 2, 3, 4], &[5, 6, 7], 0, "shared=0"),
+        (&[1, 2, 3, 4], &[9, 2, 3, 8], 3, "mismatched prefix fallback"),
+        (&[1, 2, 3, 4, 5], &[1, 2, 3], 3, "empty lose suffix"),
+    ];
+    for &(win, lose, shared, label) in cases {
+        let (pw, pl) = model
+            .forward_frozen_prefix_pair_gpu(&gpu, win, lose, shared, stop_layer, &mut caches, &mut ws)
+            .unwrap();
+        let rw = model
+            .forward_frozen_prefix_gpu(&gpu, win, stop_layer, &mut caches, &mut ws)
+            .unwrap();
+        let rl = model
+            .forward_frozen_prefix_gpu(&gpu, lose, stop_layer, &mut caches, &mut ws)
+            .unwrap();
+        assert_eq!(pw.len(), rw.len(), "{label} win len mismatch");
+        assert_eq!(pl.len(), rl.len(), "{label} lose len mismatch");
+        let max_w = pw
+            .iter()
+            .zip(rw.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let max_l = pl
+            .iter()
+            .zip(rl.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_w < 1e-4, "{label} win diverged: max_diff={max_w}");
+        assert!(max_l < 1e-4, "{label} lose diverged: max_diff={max_l}");
+    }
+}
+
 /// Manual live 3B verified-task wave (`--ignored`): proves the full GPU loop and persistence.
 #[test]
 #[ignore = "live 3B training wave; run manually in WSL2 with --ignored"]

@@ -398,6 +398,7 @@ pub mod rocm_self_play {
             opts.rust_tasks,
             opts.polyglot_tasks,
             opts.exact_code_tasks,
+            opts.context_tasks,
         ]
         .into_iter()
         .max()
@@ -525,8 +526,8 @@ pub mod rocm_self_play {
             &rust_prompts, opts.max_tokens, eos,
         )?;
         let mut rust_pass0 = vec![false; train_rust.len()];
-        for chunk_start in (0..train_rust.len()).step_by(2) {
-            let chunk_end = (chunk_start + 2).min(train_rust.len());
+        for chunk_start in (0..train_rust.len()).step_by(4) {
+            let chunk_end = (chunk_start + 4).min(train_rust.len());
             let mut handles = Vec::with_capacity(chunk_end - chunk_start);
             for idx in chunk_start..chunk_end {
                 let r = rust_greedy[idx].clone();
@@ -584,7 +585,7 @@ pub mod rocm_self_play {
                 model, gpu, tok, &mut caches, &batched_caches, &d_batch_pos, &mut ws, &mut graph,
                 &batch_items, opts.max_tokens, eos,
             )?;
-            for chunk in pending.iter().copied().zip(replies).collect::<Vec<_>>().chunks(2) {
+            for chunk in pending.iter().copied().zip(replies).collect::<Vec<_>>().chunks(4) {
                 let mut handles = Vec::with_capacity(chunk.len());
                 for (ti, reply) in chunk {
                     let r = reply.clone();

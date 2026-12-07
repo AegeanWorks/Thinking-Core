@@ -4819,6 +4819,45 @@ impl GpuResidentModel {
         }
         Ok(())
     }
+
+    /// Atomically validates and restores both `mlp_experts` and `o_experts` active slots across
+    /// the top `top_k` layers (never leaves one bank restored and the other mutated on error).
+    pub fn restore_top_k_mlp_and_o_slots_ab(
+        &mut self,
+        top_k: usize,
+        mlp_snap: &[(Vec<f32>, Vec<f32>)],
+        o_snap: &[(Vec<f32>, Vec<f32>)],
+    ) -> Result<(), String> {
+        if top_k == 0
+            || top_k > self.blocks.len()
+            || mlp_snap.len() != top_k
+            || o_snap.len() != top_k
+        {
+            return Err("Top-K LoRA snapshot count mismatch.".to_string());
+        }
+        let start = self.blocks.len() - top_k;
+        for (i, block) in self.blocks[start..].iter().enumerate() {
+            let m_exp = block
+                .mlp_experts
+                .experts
+                .last()
+                .ok_or_else(|| format!("Layer {} has no active mlp_experts slot.", block.layer_idx))?;
+            let o_exp = block
+                .o_experts
+                .experts
+                .last()
+                .ok_or_else(|| format!("Layer {} has no active o_experts slot.", block.layer_idx))?;
+            if m_exp.a.data.len() != mlp_snap[i].0.len()
+                || m_exp.b.data.len() != mlp_snap[i].1.len()
+                || o_exp.a.data.len() != o_snap[i].0.len()
+                || o_exp.b.data.len() != o_snap[i].1.len()
+            {
+                return Err(format!("Layer {} LoRA snapshot length mismatch.", block.layer_idx));
+            }
+        }
+        self.restore_top_k_mlp_slots_ab(top_k, mlp_snap)?;
+        self.restore_top_k_o_slots_ab(top_k, o_snap)
+    }
 }
 
 /// Captured final-layer activations and logits over answer-token rows for analytical LoRA backprop.
