@@ -4062,16 +4062,13 @@ impl GpuResidentModel {
         // 4. Residual + Norm2 backward: d_x_mid = d_x_out + rms_norm_backward(d_h_mlp, x_mid, norm2_w, eps)
         let mut d_x_mid = d_x_out.to_vec();
         for r in 0..num_rows {
-            let d_x_norm = crate::engine::lora_grad::rms_norm_backward(
+            crate::engine::lora_grad::rms_norm_backward_add_into(
                 &d_h_mlp[r * d..(r + 1) * d],
                 &x_mid[r * d..(r + 1) * d],
                 norm2_w,
                 block.rms_norm_eps,
+                &mut d_x_mid[r * d..(r + 1) * d],
             )?;
-            let dst = &mut d_x_mid[r * d..(r + 1) * d];
-            for (v, dxn) in dst.iter_mut().zip(d_x_norm.iter()) {
-                *v += dxn;
-            }
         }
         Ok(d_x_mid)
     }

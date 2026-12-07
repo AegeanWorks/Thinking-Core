@@ -731,7 +731,7 @@ pub fn run_self_improve_cycle(
         context_count: opts.eval_context,
         anvil_count: opts.eval_anvil,
         repair_turns: 0,
-        max_anvil_prompt_chars: Some(8192),
+        max_anvil_prompt_chars: None,
         max_tokens: opts.eval_max_tokens,
     };
 
@@ -949,7 +949,7 @@ pub fn run_continuous_self_improve(
         context_count: opts.eval_context,
         anvil_count: opts.eval_anvil,
         repair_turns: 0,
-        max_anvil_prompt_chars: Some(8192),
+        max_anvil_prompt_chars: None,
         max_tokens: opts.eval_max_tokens,
     };
 

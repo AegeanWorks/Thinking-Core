@@ -41,13 +41,27 @@ pub fn cross_entropy_grad_row(
 /// Exact analytical backward pass through RMSNorm:
 /// `y_i = weight_i * x_i / rms`, `rms = sqrt(mean(x^2) + eps)`.
 pub fn rms_norm_backward(d_y: &[f32], x: &[f32], weight: &[f32], eps: f32) -> Result<Vec<f32>, String> {
+    let mut d_x = vec![0.0f32; x.len()];
+    rms_norm_backward_add_into(d_y, x, weight, eps, &mut d_x)?;
+    Ok(d_x)
+}
+
+/// Zero-allocation in-place variant of `rms_norm_backward`: adds `d_x` into `dst`.
+pub fn rms_norm_backward_add_into(
+    d_y: &[f32],
+    x: &[f32],
+    weight: &[f32],
+    eps: f32,
+    dst: &mut [f32],
+) -> Result<(), String> {
     let d = x.len();
-    if d == 0 || d_y.len() != d || weight.len() != d {
+    if d == 0 || d_y.len() != d || weight.len() != d || dst.len() != d {
         return Err(format!(
-            "rms_norm_backward length mismatch: d_y={}, x={}, w={}.",
+            "rms_norm_backward_add_into length mismatch: d_y={}, x={}, w={}, dst={}.",
             d_y.len(),
             x.len(),
-            weight.len()
+            weight.len(),
+            dst.len()
         ));
     }
     let mean_sq = x.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>() / (d as f64);
@@ -59,12 +73,11 @@ pub fn rms_norm_backward(d_y: &[f32], x: &[f32], weight: &[f32], eps: f32) -> Re
         .map(|((&dy, &w), &xv)| (dy as f64) * (w as f64) * (xv as f64))
         .sum();
     let coeff = (dot_dy_w_x * inv_rms * inv_rms) / (d as f64);
-    let mut d_x = Vec::with_capacity(d);
     for i in 0..d {
         let g = inv_rms * ((d_y[i] as f64) * (weight[i] as f64) - (x[i] as f64) * coeff);
-        d_x.push(g as f32);
+        dst[i] += g as f32;
     }
-    Ok(d_x)
+    Ok(())
 }
 
 /// Accumulates exact analytical LoRA `(dA, dB)` gradients for one token row:
