@@ -49,7 +49,19 @@ extern "C" {
     fn hipMalloc(ptr: *mut *mut c_void, size: usize) -> HipError;
     fn hipFree(ptr: *mut c_void) -> HipError;
     fn hipMemcpy(dst: *mut c_void, src: *const c_void, size_bytes: usize, kind: c_int) -> HipError;
-    fn hipMemset(dst: *mut c_void, value: c_int, size_bytes: usize) -> HipError;
+    fn hipMemcpyAsync(
+        dst: *mut c_void,
+        src: *const c_void,
+        size_bytes: usize,
+        kind: c_int,
+        stream: HipStream,
+    ) -> HipError;
+    fn hipMemsetAsync(
+        dst: *mut c_void,
+        value: c_int,
+        size_bytes: usize,
+        stream: HipStream,
+    ) -> HipError;
     fn hipDeviceSynchronize() -> HipError;
     fn hipGetErrorString(error: HipError) -> *const c_char;
 
@@ -426,6 +438,42 @@ impl DeviceBuf {
         let buf = Self::alloc_bytes(bytes)?;
         buf.upload_f32_slice(data)?;
         Ok(buf)
+    }
+
+    pub fn from_i32_slice(data: &[i32]) -> Result<Self, String> {
+        let bytes = std::mem::size_of_val(data);
+        let buf = Self::alloc_bytes(bytes)?;
+        buf.upload_i32_slice(data)?;
+        Ok(buf)
+    }
+
+    fn copy_from_device_async(
+        &self,
+        src: &DeviceBuf,
+        bytes: usize,
+        stream: HipStream,
+    ) -> Result<(), String> {
+        if bytes > self.bytes || bytes > src.bytes {
+            return Err(format!(
+                "DeviceBuf async D2D copy overflow: requested {bytes} bytes, dst={}, src={}",
+                self.bytes, src.bytes
+            ));
+        }
+        if bytes > 0 {
+            check_hip(
+                unsafe {
+                    hipMemcpyAsync(
+                        self.ptr,
+                        src.ptr as *const c_void,
+                        bytes,
+                        HIP_MEMCPY_DEVICE_TO_DEVICE,
+                        stream,
+                    )
+                },
+                "hipMemcpyAsync(D2D)",
+            )?;
+        }
+        Ok(())
     }
 
     pub fn upload_f32_slice(&self, data: &[f32]) -> Result<(), String> {
@@ -5039,13 +5087,16 @@ impl GpuResidentModel {
         &mut self,
         gpu: &RocmBackend,
         x_prefix: &[f32],
+        x_prefix_gpu: Option<&DeviceBuf>,
         rows: usize,
         row_start: usize,
         targets: &[u32],
+        targets_gpu: Option<&DeviceBuf>,
         start_layer: usize,
         cached_lm_head_bf16: Option<&DeviceBuf>,
         cached_layers: &[GpuTopKLayerCache],
         need_nll: bool,
+        need_bwd: bool,
         caches: &mut [GpuLayerKvCache],
         ws: &mut GpuWorkspace,
         pool: &mut GpuTopKSeqPool,
@@ -5057,7 +5108,7 @@ impl GpuResidentModel {
         let num_layers = self.blocks.len().saturating_sub(start_layer);
         if rows == 0
             || row_start >= rows
-            || x_prefix.len() != rows * d
+            || (x_prefix_gpu.is_none() && x_prefix.len() != rows * d)
             || num_layers == 0
             || pool.num_layers != num_layers
         {
@@ -5072,8 +5123,17 @@ impl GpuResidentModel {
             ));
         }
 
+        let stream: HipStream = ptr::null_mut();
         ws.ensure_rows(&self.config, rows)?;
-        ws.d_x.upload_f32_slice(x_prefix)?;
+        if let Some(d_pre) = x_prefix_gpu {
+            let pre_bytes = rows
+                .checked_mul(d)
+                .and_then(|n| n.checked_mul(std::mem::size_of::<f32>()))
+                .ok_or_else(|| "pooled forward x_prefix bytes overflow.".to_string())?;
+            ws.d_x.copy_from_device_async(d_pre, pre_bytes, stream)?;
+        } else {
+            ws.d_x.upload_f32_slice(x_prefix)?;
+        }
 
         let sel_elems = sel_rows
             .checked_mul(d)
@@ -5097,7 +5157,6 @@ impl GpuResidentModel {
             .and_then(|n| n.checked_mul(inter))
             .ok_or_else(|| "pooled forward gate_up offset overflow.".to_string())?;
 
-        let stream: HipStream = ptr::null_mut();
         for (li, idx) in (start_layer..self.blocks.len()).enumerate() {
             self.blocks[idx].forward_in_place_gpu_cached(
                 gpu,
@@ -5107,59 +5166,79 @@ impl GpuResidentModel {
                 ws,
                 cached_layers.get(li),
             )?;
-            check_hip(
-                unsafe {
-                    tc_bf16_to_f32_offset(
-                        ws.d_h_bf16.ptr.cast::<u16>(),
-                        pool.d_h_mlp[li].ptr.cast::<f32>(),
-                        row_start_elems,
-                        sel_elems as c_int,
-                        stream,
-                    )
-                },
-                "tc_bf16_to_f32_offset(h_mlp)",
-            )?;
-            check_hip(
-                unsafe {
-                    tc_bf16_to_f32_offset(
-                        ws.d_attn_bf16.ptr.cast::<u16>(),
-                        pool.d_h_o[li].ptr.cast::<f32>(),
-                        row_start_q_elems,
-                        sel_q_elems as c_int,
-                        stream,
-                    )
-                },
-                "tc_bf16_to_f32_offset(h_o)",
-            )?;
-            check_hip(
-                unsafe {
-                    tc_sub_f32_offset(
-                        ws.d_x.ptr.cast::<f32>(),
-                        ws.d_mlp.ptr.cast::<f32>(),
-                        pool.d_x_mid[li].ptr.cast::<f32>(),
-                        row_start_elems,
-                        sel_elems as c_int,
-                        stream,
-                    )
-                },
-                "tc_sub_f32_offset(x_mid)",
-            )?;
-            let src_gu = unsafe { ws.d_gate_up.ptr.cast::<f32>().add(gu_offset) as *const c_void };
-            check_hip(
-                unsafe { hipMemcpy(pool.d_gate_up[li].ptr, src_gu, gu_bytes, HIP_MEMCPY_DEVICE_TO_DEVICE) },
-                "hipMemcpyD2D(pool_gate_up)",
-            )?;
+            if need_bwd {
+                check_hip(
+                    unsafe {
+                        tc_bf16_to_f32_offset(
+                            ws.d_h_bf16.ptr.cast::<u16>(),
+                            pool.d_h_mlp[li].ptr.cast::<f32>(),
+                            row_start_elems,
+                            sel_elems as c_int,
+                            stream,
+                        )
+                    },
+                    "tc_bf16_to_f32_offset(h_mlp)",
+                )?;
+                check_hip(
+                    unsafe {
+                        tc_bf16_to_f32_offset(
+                            ws.d_attn_bf16.ptr.cast::<u16>(),
+                            pool.d_h_o[li].ptr.cast::<f32>(),
+                            row_start_q_elems,
+                            sel_q_elems as c_int,
+                            stream,
+                        )
+                    },
+                    "tc_bf16_to_f32_offset(h_o)",
+                )?;
+                check_hip(
+                    unsafe {
+                        tc_sub_f32_offset(
+                            ws.d_x.ptr.cast::<f32>(),
+                            ws.d_mlp.ptr.cast::<f32>(),
+                            pool.d_x_mid[li].ptr.cast::<f32>(),
+                            row_start_elems,
+                            sel_elems as c_int,
+                            stream,
+                        )
+                    },
+                    "tc_sub_f32_offset(x_mid)",
+                )?;
+                let src_gu = unsafe { ws.d_gate_up.ptr.cast::<f32>().add(gu_offset) as *const c_void };
+                check_hip(
+                    unsafe {
+                        hipMemcpyAsync(
+                            pool.d_gate_up[li].ptr,
+                            src_gu,
+                            gu_bytes,
+                            HIP_MEMCPY_DEVICE_TO_DEVICE,
+                            stream,
+                        )
+                    },
+                    "hipMemcpyAsyncD2D(pool_gate_up)",
+                )?;
+            }
         }
 
         // Copy final `x_out` answer slice D2D into `pool.d_x_out`.
-        let x_out_bytes = sel_elems
-            .checked_mul(std::mem::size_of::<f32>())
-            .ok_or_else(|| "pooled forward x_out bytes overflow.".to_string())?;
-        let src_xout = unsafe { ws.d_x.ptr.cast::<f32>().add(row_start_elems) as *const c_void };
-        check_hip(
-            unsafe { hipMemcpy(pool.d_x_out.ptr, src_xout, x_out_bytes, HIP_MEMCPY_DEVICE_TO_DEVICE) },
-            "hipMemcpyD2D(pool_x_out)",
-        )?;
+        if need_bwd {
+            let x_out_bytes = sel_elems
+                .checked_mul(std::mem::size_of::<f32>())
+                .ok_or_else(|| "pooled forward x_out bytes overflow.".to_string())?;
+            let src_xout = unsafe { ws.d_x.ptr.cast::<f32>().add(row_start_elems) as *const c_void };
+            check_hip(
+                unsafe {
+                    hipMemcpyAsync(
+                        pool.d_x_out.ptr,
+                        src_xout,
+                        x_out_bytes,
+                        HIP_MEMCPY_DEVICE_TO_DEVICE,
+                        stream,
+                    )
+                },
+                "hipMemcpyAsyncD2D(pool_x_out)",
+            )?;
+        }
 
         // Pre-resolve BF16 lm_head once across chunks.
         let need_w_bytes = vocab
@@ -5217,17 +5296,25 @@ impl GpuResidentModel {
         let d_grad_guard = gpu.scratch_ce_grad_bf16.borrow();
         let d_targets_guard = gpu.scratch_ce_targets.borrow();
         let d_nll_guard = gpu.scratch_ce_nll.borrow();
-        let d_targets = d_targets_guard.as_ref().unwrap();
         let d_nll = d_nll_guard.as_ref().unwrap();
 
-        let mut all_targets = Vec::with_capacity(sel_rows);
-        for &t in targets {
-            if (t as usize) >= vocab {
-                return Err(format!("Target token {t} out of bounds for vocab={vocab}."));
+        let d_targets_ptr: *const i32 = if let Some(d_tgt) = targets_gpu {
+            if d_tgt.bytes < targets_bytes {
+                return Err("Cached targets GPU buffer too small.".to_string());
             }
-            all_targets.push(t as i32);
-        }
-        d_targets.upload_i32_slice(&all_targets)?;
+            d_tgt.ptr.cast::<i32>()
+        } else {
+            let d_targets = d_targets_guard.as_ref().unwrap();
+            let mut all_targets = Vec::with_capacity(sel_rows);
+            for &t in targets {
+                if (t as usize) >= vocab {
+                    return Err(format!("Target token {t} out of bounds for vocab={vocab}."));
+                }
+                all_targets.push(t as i32);
+            }
+            d_targets.upload_i32_slice(&all_targets)?;
+            d_targets.ptr.cast::<i32>()
+        };
 
         let alpha: f32 = 1.0;
         let beta: f32 = 0.0;
@@ -5263,7 +5350,7 @@ impl GpuResidentModel {
                 unsafe {
                     tc_cross_entropy_grad_f32_to_bf16(
                         d_logits_ptr.cast::<f32>(),
-                        d_targets.ptr.cast::<i32>().add(offset),
+                        d_targets_ptr.add(offset),
                         d_grad_bf16.ptr.cast::<u16>(),
                         d_nll.ptr.cast::<f32>().add(offset),
                         chunk as c_int,
@@ -5273,47 +5360,49 @@ impl GpuResidentModel {
                 },
                 "tc_cross_entropy_grad_f32_to_bf16(pooled)",
             )?;
-            let d_w_guard = gpu.scratch_dequant_bf16.borrow();
-            let d_w_ptr: *const c_void = if let Some(buf) = cached_lm_head_bf16 {
-                buf.ptr as *const c_void
-            } else {
-                match &self.lm_head_gpu {
-                    GpuLinearWeight::Bf16(mat) => mat.buf.ptr as *const c_void,
-                    GpuLinearWeight::Q4(_) => d_w_guard.as_ref().unwrap().ptr as *const c_void,
-                }
-            };
-            let out_ptr = unsafe { pool.d_norm_h.ptr.cast::<f32>().add(offset * d) as *mut c_void };
-            check_rocblas(
-                unsafe {
-                    rocblas_gemm_ex(
-                        gpu.handle,
-                        ROCBLAS_OPERATION_NONE,
-                        ROCBLAS_OPERATION_NONE,
-                        d as c_int,
-                        chunk as c_int,
-                        vocab as c_int,
-                        (&alpha as *const f32).cast::<c_void>(),
-                        d_w_ptr,
-                        ROCBLAS_DATATYPE_BF16_R,
-                        d as c_int,
-                        d_grad_bf16.ptr as *const c_void,
-                        ROCBLAS_DATATYPE_BF16_R,
-                        vocab as c_int,
-                        (&beta as *const f32).cast::<c_void>(),
-                        out_ptr as *const c_void,
-                        ROCBLAS_DATATYPE_F32_R,
-                        d as c_int,
-                        out_ptr,
-                        ROCBLAS_DATATYPE_F32_R,
-                        d as c_int,
-                        ROCBLAS_DATATYPE_F32_R,
-                        ROCBLAS_GEMM_ALGO_STANDARD,
-                        0,
-                        0,
-                    )
-                },
-                "rocblas_gemm_ex(pooled_ce_lm_head_bwd)",
-            )?;
+            if need_bwd {
+                let d_w_guard = gpu.scratch_dequant_bf16.borrow();
+                let d_w_ptr: *const c_void = if let Some(buf) = cached_lm_head_bf16 {
+                    buf.ptr as *const c_void
+                } else {
+                    match &self.lm_head_gpu {
+                        GpuLinearWeight::Bf16(mat) => mat.buf.ptr as *const c_void,
+                        GpuLinearWeight::Q4(_) => d_w_guard.as_ref().unwrap().ptr as *const c_void,
+                    }
+                };
+                let out_ptr = unsafe { pool.d_norm_h.ptr.cast::<f32>().add(offset * d) as *mut c_void };
+                check_rocblas(
+                    unsafe {
+                        rocblas_gemm_ex(
+                            gpu.handle,
+                            ROCBLAS_OPERATION_NONE,
+                            ROCBLAS_OPERATION_NONE,
+                            d as c_int,
+                            chunk as c_int,
+                            vocab as c_int,
+                            (&alpha as *const f32).cast::<c_void>(),
+                            d_w_ptr,
+                            ROCBLAS_DATATYPE_BF16_R,
+                            d as c_int,
+                            d_grad_bf16.ptr as *const c_void,
+                            ROCBLAS_DATATYPE_BF16_R,
+                            vocab as c_int,
+                            (&beta as *const f32).cast::<c_void>(),
+                            out_ptr as *const c_void,
+                            ROCBLAS_DATATYPE_F32_R,
+                            d as c_int,
+                            out_ptr,
+                            ROCBLAS_DATATYPE_F32_R,
+                            d as c_int,
+                            ROCBLAS_DATATYPE_F32_R,
+                            ROCBLAS_GEMM_ALGO_STANDARD,
+                            0,
+                            0,
+                        )
+                    },
+                    "rocblas_gemm_ex(pooled_ce_lm_head_bwd)",
+                )?;
+            }
             offset += chunk;
         }
         pool.sel_rows = sel_rows;
@@ -5870,7 +5959,10 @@ impl GpuTopKGradAccum {
                 &self.d_grad_a_o[li],
                 &self.d_grad_b_o[li],
             ] {
-                check_hip(unsafe { hipMemset(buf.ptr, 0, buf.bytes) }, "hipMemset(grad_zero)")?;
+                check_hip(
+                    unsafe { hipMemsetAsync(buf.ptr, 0, buf.bytes, ptr::null_mut()) },
+                    "hipMemsetAsync(grad_zero)",
+                )?;
             }
         }
         Ok(())
@@ -5964,12 +6056,24 @@ impl GpuBatchedLayerKvCache {
             let k_dst = self.k_buf.ptr.cast::<f32>().add(dst_offset_elems).cast::<c_void>();
             let v_dst = self.v_buf.ptr.cast::<f32>().add(dst_offset_elems).cast::<c_void>();
             check_hip(
-                hipMemcpy(k_dst, src.k_buf.ptr as *const c_void, bytes, HIP_MEMCPY_DEVICE_TO_DEVICE),
-                "hipMemcpy(D2D batched K)",
+                hipMemcpyAsync(
+                    k_dst,
+                    src.k_buf.ptr as *const c_void,
+                    bytes,
+                    HIP_MEMCPY_DEVICE_TO_DEVICE,
+                    ptr::null_mut(),
+                ),
+                "hipMemcpyAsync(D2D batched K)",
             )?;
             check_hip(
-                hipMemcpy(v_dst, src.v_buf.ptr as *const c_void, bytes, HIP_MEMCPY_DEVICE_TO_DEVICE),
-                "hipMemcpy(D2D batched V)",
+                hipMemcpyAsync(
+                    v_dst,
+                    src.v_buf.ptr as *const c_void,
+                    bytes,
+                    HIP_MEMCPY_DEVICE_TO_DEVICE,
+                    ptr::null_mut(),
+                ),
+                "hipMemcpyAsync(D2D batched V)",
             )?;
         }
         Ok(())

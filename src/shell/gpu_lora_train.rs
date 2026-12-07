@@ -86,6 +86,8 @@ struct CachedSeq {
     full: Vec<u32>,
     prompt_len: usize,
     x_prefix: Vec<f32>,
+    d_x_prefix: Option<DeviceBuf>,
+    d_targets: Option<DeviceBuf>,
 }
 
 struct CachedPair {
@@ -118,54 +120,83 @@ fn truncate_seq(prompt: &[u32], answer: &[u32], max_seq_len: usize) -> Option<(V
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn eval_seq_nll(
     model: &mut GpuResidentModel,
     gpu: &RocmBackend,
     seq: &CachedSeq,
     start_layer: usize,
     cached_lm_head: Option<&DeviceBuf>,
+    cached_layers: &[crate::backend_rocm::GpuTopKLayerCache],
     caches: &mut [GpuLayerKvCache],
     ws: &mut GpuWorkspace,
+    pool: &mut GpuTopKSeqPool,
 ) -> Result<(f32, usize), String> {
     let rows = seq.full.len() - 1;
     let row_start = seq.prompt_len - 1;
     let targets = &seq.full[seq.prompt_len..];
-    let acts = model.forward_top_k_ce_backward_gpu(
+    let nll_sum = model.forward_top_k_ce_backward_pooled_gpu(
         gpu,
         &seq.x_prefix,
+        seq.d_x_prefix.as_ref(),
         rows,
         row_start,
         targets,
+        seq.d_targets.as_ref(),
         start_layer,
         cached_lm_head,
+        cached_layers,
+        true,
         false,
         caches,
         ws,
+        pool,
     )?;
-    Ok((acts.nll_sum as f32, acts.rows))
+    Ok((nll_sum as f32, targets.len()))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn evaluate_pairs_metrics(
     model: &mut GpuResidentModel,
     gpu: &RocmBackend,
     pairs: &[CachedPair],
     start_layer: usize,
     cached_lm_head: Option<&DeviceBuf>,
+    cached_layers: &[crate::backend_rocm::GpuTopKLayerCache],
     caches: &mut [GpuLayerKvCache],
     ws: &mut GpuWorkspace,
+    pool: &mut GpuTopKSeqPool,
 ) -> Result<(f32, f32), String> {
     let mut total_nll = 0.0f64;
     let mut total_toks = 0usize;
     let mut margin_sum = 0.0f64;
     let mut paired = 0usize;
     for pair in pairs {
-        let (w_nll, w_len) =
-            eval_seq_nll(model, gpu, &pair.win, start_layer, cached_lm_head, caches, ws)?;
+        let (w_nll, w_len) = eval_seq_nll(
+            model,
+            gpu,
+            &pair.win,
+            start_layer,
+            cached_lm_head,
+            cached_layers,
+            caches,
+            ws,
+            pool,
+        )?;
         total_nll += w_nll as f64;
         total_toks += w_len;
         if let Some(lose) = &pair.lose {
-            let (l_nll, l_len) =
-                eval_seq_nll(model, gpu, lose, start_layer, cached_lm_head, caches, ws)?;
+            let (l_nll, l_len) = eval_seq_nll(
+                model,
+                gpu,
+                lose,
+                start_layer,
+                cached_lm_head,
+                cached_layers,
+                caches,
+                ws,
+                pool,
+            )?;
             let avg_logp_w = -(w_nll as f64) / (w_len.max(1) as f64);
             let avg_logp_l = -(l_nll as f64) / (l_len.max(1) as f64);
             margin_sum += avg_logp_w - avg_logp_l;
@@ -286,6 +317,8 @@ pub fn train_top_k_lora_pairs(
                     full: l_full,
                     prompt_len: l_plen,
                     x_prefix: lp,
+                    d_x_prefix: None,
+                    d_targets: None,
                 }),
             )
         } else {
@@ -303,6 +336,8 @@ pub fn train_top_k_lora_pairs(
                 full: w_full,
                 prompt_len: w_plen,
                 x_prefix: w_prefix,
+                d_x_prefix: None,
+                d_targets: None,
             },
             lose,
         });
@@ -370,6 +405,53 @@ pub fn train_top_k_lora_pairs(
         Vec::new()
     };
 
+    // Pin frozen-prefix activations & target IDs in VRAM once when headroom allows
+    // (eliminates per-sequence synchronous H2D copies on every step!).
+    let seq_cache_bytes: usize = pairs
+        .iter()
+        .map(|p| {
+            let w_b = p.win.x_prefix.len().saturating_mul(4)
+                + p.win.full.len().saturating_sub(p.win.prompt_len).saturating_mul(4);
+            let l_b = p.lose.as_ref().map_or(0, |l| {
+                l.x_prefix.len().saturating_mul(4)
+                    + l.full.len().saturating_sub(l.prompt_len).saturating_mul(4)
+            });
+            w_b.saturating_add(l_b)
+        })
+        .fold(0usize, |acc, b| acc.saturating_add(b));
+    let free_after_layers = crate::backend_rocm::rocm_device_info()
+        .map_or(0, |info| info.free_vram_bytes);
+    if free_after_layers >= seq_cache_bytes.saturating_add(512 * 1024 * 1024) {
+        let vocab = model.config.vocab_size;
+        let upload_seq = |seq: &mut CachedSeq| -> Result<(), String> {
+            let targets = &seq.full[seq.prompt_len..];
+            let mut tgt_i32 = Vec::with_capacity(targets.len());
+            for &t in targets {
+                if (t as usize) >= vocab {
+                    return Err(format!("Target token {t} out of bounds for vocab={vocab}."));
+                }
+                tgt_i32.push(t as i32);
+            }
+            seq.d_x_prefix = Some(DeviceBuf::from_f32_slice(&seq.x_prefix)?);
+            seq.d_targets = Some(DeviceBuf::from_i32_slice(&tgt_i32)?);
+            Ok(())
+        };
+        for pair in &mut pairs {
+            if upload_seq(&mut pair.win).is_err() {
+                pair.win.d_x_prefix = None;
+                pair.win.d_targets = None;
+                break;
+            }
+            if let Some(lose) = pair.lose.as_mut() {
+                if upload_seq(lose).is_err() {
+                    lose.d_x_prefix = None;
+                    lose.d_targets = None;
+                    break;
+                }
+            }
+        }
+    }
+
     let mut ma_all = vec![vec![0.0f32; d * rank]; num_layers];
     let mut va_all = vec![vec![0.0f32; d * rank]; num_layers];
     let mut mb_all = vec![vec![0.0f32; rank * d]; num_layers];
@@ -412,13 +494,16 @@ pub fn train_top_k_lora_pairs(
             let w_nll_sum = model.forward_top_k_ce_backward_pooled_gpu(
                 gpu,
                 &pair.win.x_prefix,
+                pair.win.d_x_prefix.as_ref(),
                 w_rows,
                 pair.win.prompt_len - 1,
                 w_targets,
+                pair.win.d_targets.as_ref(),
                 start_layer,
                 cached_lm_head.as_ref(),
                 &cached_layers,
                 w_need_nll,
+                true,
                 &mut caches,
                 &mut ws,
                 &mut pool_w,
@@ -435,12 +520,15 @@ pub fn train_top_k_lora_pairs(
                 let l_nll_sum = model.forward_top_k_ce_backward_pooled_gpu(
                     gpu,
                     &lose.x_prefix,
+                    lose.d_x_prefix.as_ref(),
                     l_rows,
                     lose.prompt_len - 1,
                     l_targets,
+                    lose.d_targets.as_ref(),
                     start_layer,
                     cached_lm_head.as_ref(),
                     &cached_layers,
+                    true,
                     true,
                     &mut caches,
                     &mut ws,
@@ -589,19 +677,21 @@ pub fn train_top_k_lora_pairs(
 
     let train_secs = t_train.elapsed().as_secs_f64();
     let t_eval = std::time::Instant::now();
-    drop(pool_w);
     drop(pool_l);
     drop(grad_accum);
-    drop(cached_layers);
     let (final_nll, final_margin) = evaluate_pairs_metrics(
         model,
         gpu,
         &pairs,
         start_layer,
         cached_lm_head.as_ref(),
+        &cached_layers,
         &mut caches,
         &mut ws,
+        &mut pool_w,
     )?;
+    drop(pool_w);
+    drop(cached_layers);
     drop(cached_lm_head);
     gpu.release_scratch();
     let eval_secs = t_eval.elapsed().as_secs_f64();
