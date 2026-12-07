@@ -1706,3 +1706,168 @@ int tc_swiglu_backward_f32_to_bf16(
 }
 
 } // extern "C"
+
+// 16. GPU-resident backward utility kernels (zero PCIe bounce during top-K LoRA training).
+__global__ void k_f32_to_bf16(const float* __restrict__ src, uint16_t* __restrict__ dst, size_t n) {
+    size_t i = static_cast<size_t>(blockIdx.x) * static_cast<size_t>(blockDim.x) + static_cast<size_t>(threadIdx.x);
+    if (i < n) {
+        dst[i] = f32_to_bf16_rn(src[i]);
+    }
+}
+
+__global__ void k_bf16_to_f32_offset(
+    const uint16_t* __restrict__ src,
+    float* __restrict__ dst,
+    size_t elem_offset,
+    size_t n
+) {
+    size_t i = static_cast<size_t>(blockIdx.x) * static_cast<size_t>(blockDim.x) + static_cast<size_t>(threadIdx.x);
+    if (i < n) {
+        uint32_t bits = static_cast<uint32_t>(src[elem_offset + i]) << 16;
+        float val;
+        memcpy(&val, &bits, sizeof(val));
+        dst[i] = val;
+    }
+}
+
+__global__ void k_sub_f32_offset(
+    const float* __restrict__ a,
+    const float* __restrict__ b,
+    float* __restrict__ out,
+    size_t elem_offset,
+    size_t n
+) {
+    size_t i = static_cast<size_t>(blockIdx.x) * static_cast<size_t>(blockDim.x) + static_cast<size_t>(threadIdx.x);
+    if (i < n) {
+        out[i] = a[elem_offset + i] - b[elem_offset + i];
+    }
+}
+
+__global__ void k_scale_f32(
+    const float* __restrict__ src,
+    float* __restrict__ dst,
+    float scale,
+    size_t n
+) {
+    size_t i = static_cast<size_t>(blockIdx.x) * static_cast<size_t>(blockDim.x) + static_cast<size_t>(threadIdx.x);
+    if (i < n) {
+        dst[i] = src[i] * scale;
+    }
+}
+
+__global__ void k_rms_norm_backward_f32(
+    const float* __restrict__ d_y,
+    const float* __restrict__ x,
+    const float* __restrict__ w,
+    float* __restrict__ dst_dx,
+    int d,
+    float eps,
+    int add_to_dst
+) {
+    __shared__ double smem_sq[256];
+    __shared__ double smem_dot[256];
+    int row = blockIdx.x;
+    int tid = threadIdx.x;
+    size_t base = static_cast<size_t>(row) * static_cast<size_t>(d);
+    const float* dy_row = d_y + base;
+    const float* x_row = x + base;
+    float* out_row = dst_dx + base;
+
+    double local_sq = 0.0;
+    double local_dot = 0.0;
+    for (int i = tid; i < d; i += blockDim.x) {
+        double xv = static_cast<double>(x_row[i]);
+        double dyv = static_cast<double>(dy_row[i]);
+        double wv = static_cast<double>(w[i]);
+        local_sq += xv * xv;
+        local_dot += dyv * wv * xv;
+    }
+    smem_sq[tid] = local_sq;
+    smem_dot[tid] = local_dot;
+    __syncthreads();
+
+    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            smem_sq[tid] += smem_sq[tid + stride];
+            smem_dot[tid] += smem_dot[tid + stride];
+        }
+        __syncthreads();
+    }
+    double mean_sq = smem_sq[0] / static_cast<double>(d);
+    double inv_rms = rsqrt(mean_sq + static_cast<double>(eps));
+    double coeff = (smem_dot[0] * inv_rms * inv_rms) / static_cast<double>(d);
+
+    for (int i = tid; i < d; i += blockDim.x) {
+        double g = inv_rms * (static_cast<double>(dy_row[i]) * static_cast<double>(w[i])
+                              - static_cast<double>(x_row[i]) * coeff);
+        if (add_to_dst) {
+            out_row[i] += static_cast<float>(g);
+        } else {
+            out_row[i] = static_cast<float>(g);
+        }
+    }
+}
+
+extern "C" {
+
+int tc_f32_to_bf16(const float* src, uint16_t* dst, int n, void* stream_ptr) {
+    if (n == 0) return 0;
+    if (n < 0) return static_cast<int>(hipErrorInvalidValue);
+    size_t total = static_cast<size_t>(n);
+    size_t blocks = (total + 255) / 256;
+    hipLaunchKernelGGL(k_f32_to_bf16, dim3(static_cast<unsigned int>(blocks)), dim3(256), 0, static_cast<hipStream_t>(stream_ptr), src, dst, total);
+    return static_cast<int>(hipGetLastError());
+}
+
+int tc_bf16_to_f32_offset(const uint16_t* src, float* dst, size_t elem_offset, int n, void* stream_ptr) {
+    if (n == 0) return 0;
+    if (n < 0) return static_cast<int>(hipErrorInvalidValue);
+    size_t total = static_cast<size_t>(n);
+    size_t blocks = (total + 255) / 256;
+    hipLaunchKernelGGL(k_bf16_to_f32_offset, dim3(static_cast<unsigned int>(blocks)), dim3(256), 0, static_cast<hipStream_t>(stream_ptr), src, dst, elem_offset, total);
+    return static_cast<int>(hipGetLastError());
+}
+
+int tc_sub_f32_offset(const float* a, const float* b, float* out, size_t elem_offset, int n, void* stream_ptr) {
+    if (n == 0) return 0;
+    if (n < 0) return static_cast<int>(hipErrorInvalidValue);
+    size_t total = static_cast<size_t>(n);
+    size_t blocks = (total + 255) / 256;
+    hipLaunchKernelGGL(k_sub_f32_offset, dim3(static_cast<unsigned int>(blocks)), dim3(256), 0, static_cast<hipStream_t>(stream_ptr), a, b, out, elem_offset, total);
+    return static_cast<int>(hipGetLastError());
+}
+
+int tc_scale_f32(const float* src, float* dst, float scale, int n, void* stream_ptr) {
+    if (n == 0) return 0;
+    if (n < 0) return static_cast<int>(hipErrorInvalidValue);
+    size_t total = static_cast<size_t>(n);
+    size_t blocks = (total + 255) / 256;
+    hipLaunchKernelGGL(k_scale_f32, dim3(static_cast<unsigned int>(blocks)), dim3(256), 0, static_cast<hipStream_t>(stream_ptr), src, dst, scale, total);
+    return static_cast<int>(hipGetLastError());
+}
+
+int tc_rms_norm_backward_f32(
+    const float* d_y,
+    const float* x,
+    const float* w,
+    float* dst_dx,
+    int rows,
+    int d,
+    float eps,
+    int add_to_dst,
+    void* stream_ptr
+) {
+    if (rows == 0) return 0;
+    if (rows < 0 || d <= 0) return static_cast<int>(hipErrorInvalidValue);
+    hipLaunchKernelGGL(
+        k_rms_norm_backward_f32,
+        dim3(static_cast<unsigned int>(rows)),
+        dim3(256),
+        0,
+        static_cast<hipStream_t>(stream_ptr),
+        d_y, x, w, dst_dx, d, eps, add_to_dst
+    );
+    return static_cast<int>(hipGetLastError());
+}
+
+} // extern "C"
