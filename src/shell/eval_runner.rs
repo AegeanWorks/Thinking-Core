@@ -937,7 +937,7 @@ pub mod rocm_eval {
             .saturating_add(opts.polyglot_count)
             .saturating_add(opts.repo_count);
         let short_pool_len = opts.context_count.saturating_add(anvil_tasks.len());
-        let max_batch = std_pool_len.max(short_pool_len).min(32);
+        let max_batch = std_pool_len.max(short_pool_len).min(64);
         let batched_max_seq = (opts.max_tokens + 768).min(1536);
         let per_slot_bytes = model
             .config
@@ -1154,8 +1154,10 @@ pub mod rocm_eval {
                 let mut bg_code_passed = 0usize;
                 let mut bg_poly_failed = Vec::new();
 
+                let workers = std::thread::available_parallelism()
+                    .map_or(4, |n| n.get().clamp(4, 8));
                 while !rust_pending.is_empty() {
-                    let take = rust_pending.len().min(4);
+                    let take = rust_pending.len().min(workers);
                     let mut handles = Vec::with_capacity(take);
                     for (task_id, harness, resp) in rust_pending.drain(..take) {
                         handles.push(std::thread::spawn(move || {
@@ -1189,7 +1191,7 @@ pub mod rocm_eval {
                     }
                 }
                 while !poly_pending.is_empty() {
-                    let take = poly_pending.len().min(4);
+                    let take = poly_pending.len().min(workers);
                     let mut handles = Vec::with_capacity(take);
                     for (idx, task_id, lang, harness, resp) in poly_pending.drain(..take) {
                         handles.push(std::thread::spawn(move || {

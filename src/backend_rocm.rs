@@ -1963,8 +1963,8 @@ impl GpuLayerKvCache {
 /// Max rows batched in a single `lm_head` projection (`8 * 128K * 4 = 4 MiB` bounded VRAM).
 const LM_HEAD_BATCH_CHUNK: usize = 8;
 
-/// Max rows batched in a single cached-BF16 training `lm_head` projection (`32 * 128K * 4 = 16 MiB`).
-const LM_HEAD_TRAIN_CHUNK: usize = 32;
+/// Max rows batched in a single cached-BF16 training `lm_head` projection (`64 * 128K * 4 = 32 MiB`).
+const LM_HEAD_TRAIN_CHUNK: usize = 64;
 
 /// Max rows batched in a single batched argmax decode step (`d_argmax_batch` capacity).
 const MAX_ARGMAX_BATCH: usize = 64;
@@ -2287,6 +2287,7 @@ impl GpuTransformerBlock {
         self.forward_in_place_on_stream(
             gpu,
             (rows, start_pos),
+            0,
             cache,
             ws,
             ptr::null_mut(),
@@ -2307,6 +2308,30 @@ impl GpuTransformerBlock {
         self.forward_in_place_on_stream(
             gpu,
             (rows, start_pos),
+            0,
+            cache,
+            ws,
+            ptr::null_mut(),
+            false,
+            cached_layer,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_in_place_gpu_cached_mlp_from(
+        &mut self,
+        gpu: &RocmBackend,
+        rows: usize,
+        start_pos: usize,
+        mlp_row_start: usize,
+        cache: &mut GpuLayerKvCache,
+        ws: &GpuWorkspace,
+        cached_layer: Option<&GpuTopKLayerCache>,
+    ) -> Result<(), String> {
+        self.forward_in_place_on_stream(
+            gpu,
+            (rows, start_pos),
+            mlp_row_start,
             cache,
             ws,
             ptr::null_mut(),
@@ -2320,6 +2345,7 @@ impl GpuTransformerBlock {
         &mut self,
         gpu: &RocmBackend,
         (rows, start_pos): (usize, usize),
+        mlp_row_start: usize,
         cache: &mut GpuLayerKvCache,
         ws: &GpuWorkspace,
         stream: *mut c_void,
@@ -2499,13 +2525,19 @@ impl GpuTransformerBlock {
         )?;
 
         // 5. Fused RMSNorm -> single fused Gate+Up GEMM -> fused SwiGLU -> Down GEMM -> residual add
+        //    When `mlp_row_start > 0` (final layer), only rows `mlp_row_start..rows` are computed.
+        let mlp_rows = rows.saturating_sub(mlp_row_start);
+        if mlp_rows == 0 {
+            return Err("mlp_row_start must be < rows.".to_string());
+        }
+        let x_mlp_ptr = unsafe { ws.d_x.ptr.cast::<f32>().add(mlp_row_start * d) };
         check_hip(
             unsafe {
                 tc_rms_norm_f32_to_bf16(
-                    ws.d_x.ptr.cast::<f32>(),
+                    x_mlp_ptr,
                     self.norm2_gpu.ptr.cast::<f32>(),
                     ws.d_h_bf16.ptr.cast::<u16>(),
-                    rows as c_int,
+                    mlp_rows as c_int,
                     d as c_int,
                     self.rms_norm_eps,
                     stream,
@@ -2518,7 +2550,7 @@ impl GpuTransformerBlock {
             &self.w_gate_up,
             cached_layer.and_then(|c| c.w_gate_up.as_ref()),
             ws.d_gate_up.ptr,
-            rows,
+            mlp_rows,
             stream,
         )?;
         check_hip(
@@ -2526,7 +2558,7 @@ impl GpuTransformerBlock {
                 tc_swiglu_fused_bf16(
                     ws.d_gate_up.ptr.cast::<f32>(),
                     ws.d_swiglu_bf16.ptr.cast::<u16>(),
-                    rows as c_int,
+                    mlp_rows as c_int,
                     inter as c_int,
                     stream,
                 )
@@ -2538,14 +2570,14 @@ impl GpuTransformerBlock {
             &self.w_down,
             cached_layer.and_then(|c| c.w_down.as_ref()),
             ws.d_mlp.ptr,
-            rows,
+            mlp_rows,
             stream,
         )?;
         let mlp_target = ExpertDeltaTarget {
             d_in_bf16: &ws.d_h_bf16,
             d_target_f32: &ws.d_mlp,
             target_stride: d,
-            dims: ExpertDeltaDims { rows, in_dim: d, out_dim: d },
+            dims: ExpertDeltaDims { rows: mlp_rows, in_dim: d, out_dim: d },
         };
         if !use_dev_pos {
             apply_gpu_expert_delta(
@@ -2569,9 +2601,9 @@ impl GpuTransformerBlock {
         check_hip(
             unsafe {
                 tc_add_residual_f32(
-                    ws.d_x.ptr.cast::<f32>(),
+                    x_mlp_ptr,
                     ws.d_mlp.ptr.cast::<f32>(),
-                    (rows * d) as c_int,
+                    (mlp_rows * d) as c_int,
                     stream,
                 )
             },
@@ -3085,6 +3117,7 @@ impl GpuResidentModel {
                 block.forward_in_place_on_stream(
                     gpu,
                     (1, 0),
+                    0,
                     cache,
                     ws,
                     stream,
@@ -5157,22 +5190,27 @@ impl GpuResidentModel {
             .and_then(|n| n.checked_mul(inter))
             .ok_or_else(|| "pooled forward gate_up offset overflow.".to_string())?;
 
+        let last_block_idx = self.blocks.len() - 1;
         for (li, idx) in (start_layer..self.blocks.len()).enumerate() {
-            self.blocks[idx].forward_in_place_gpu_cached(
+            let is_last = idx == last_block_idx;
+            let mlp_start = if is_last { row_start } else { 0 };
+            self.blocks[idx].forward_in_place_gpu_cached_mlp_from(
                 gpu,
                 rows,
                 0,
+                mlp_start,
                 &mut caches[idx],
                 ws,
                 cached_layers.get(li),
             )?;
             if need_bwd {
+                let h_mlp_offset = if is_last { 0 } else { row_start_elems };
                 check_hip(
                     unsafe {
                         tc_bf16_to_f32_offset(
                             ws.d_h_bf16.ptr.cast::<u16>(),
                             pool.d_h_mlp[li].ptr.cast::<f32>(),
-                            row_start_elems,
+                            h_mlp_offset,
                             sel_elems as c_int,
                             stream,
                         )
@@ -5191,20 +5229,37 @@ impl GpuResidentModel {
                     },
                     "tc_bf16_to_f32_offset(h_o)",
                 )?;
+                let (x_sub_ptr, mlp_sub_ptr, sub_off) = if is_last {
+                    (
+                        unsafe { ws.d_x.ptr.cast::<f32>().add(row_start_elems) },
+                        ws.d_mlp.ptr.cast::<f32>(),
+                        0usize,
+                    )
+                } else {
+                    (
+                        ws.d_x.ptr.cast::<f32>(),
+                        ws.d_mlp.ptr.cast::<f32>(),
+                        row_start_elems,
+                    )
+                };
                 check_hip(
                     unsafe {
                         tc_sub_f32_offset(
-                            ws.d_x.ptr.cast::<f32>(),
-                            ws.d_mlp.ptr.cast::<f32>(),
+                            x_sub_ptr,
+                            mlp_sub_ptr,
                             pool.d_x_mid[li].ptr.cast::<f32>(),
-                            row_start_elems,
+                            sub_off,
                             sel_elems as c_int,
                             stream,
                         )
                     },
                     "tc_sub_f32_offset(x_mid)",
                 )?;
-                let src_gu = unsafe { ws.d_gate_up.ptr.cast::<f32>().add(gu_offset) as *const c_void };
+                let src_gu = if is_last {
+                    ws.d_gate_up.ptr as *const c_void
+                } else {
+                    unsafe { ws.d_gate_up.ptr.cast::<f32>().add(gu_offset) as *const c_void }
+                };
                 check_hip(
                     unsafe {
                         hipMemcpyAsync(
