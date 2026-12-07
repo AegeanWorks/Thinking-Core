@@ -2243,7 +2243,7 @@ impl GpuTransformerBlock {
             ws,
             ptr::null_mut(),
             false,
-            (None, None),
+            None,
         )
     }
 
@@ -2254,7 +2254,7 @@ impl GpuTransformerBlock {
         start_pos: usize,
         cache: &mut GpuLayerKvCache,
         ws: &GpuWorkspace,
-        cached_mlp: (Option<&DeviceBuf>, Option<&DeviceBuf>),
+        cached_layer: Option<&GpuTopKLayerCache>,
     ) -> Result<(), String> {
         self.forward_in_place_on_stream(
             gpu,
@@ -2263,7 +2263,7 @@ impl GpuTransformerBlock {
             ws,
             ptr::null_mut(),
             false,
-            cached_mlp,
+            cached_layer,
         )
     }
 
@@ -2276,7 +2276,7 @@ impl GpuTransformerBlock {
         ws: &GpuWorkspace,
         stream: *mut c_void,
         use_dev_pos: bool,
-        cached_mlp: (Option<&DeviceBuf>, Option<&DeviceBuf>),
+        cached_layer: Option<&GpuTopKLayerCache>,
     ) -> Result<(), String> {
         let d = self.w_qkv.in_features();
         let q_dim = self.num_q_heads * self.head_dim;
@@ -2326,9 +2326,10 @@ impl GpuTransformerBlock {
 
         // 2. Single fused QKV GEMM -> pre-RoPE q_experts (strided into d_qkv) -> Split + RoPE(Q,K) + KV Cache Append!
         let total_qkv = q_dim + 2 * self.num_kv_heads * self.head_dim;
-        gpu.linear_dev(
+        gpu.linear_dev_cached(
             ws.d_h_bf16.ptr as *const c_void,
             &self.w_qkv,
+            cached_layer.and_then(|c| c.w_qkv.as_ref()),
             ws.d_qkv.ptr,
             rows,
             stream,
@@ -2404,9 +2405,10 @@ impl GpuTransformerBlock {
         )?;
 
         // 4. Output projection (+ o_experts) + in-place residual add
-        gpu.linear_dev(
+        gpu.linear_dev_cached(
             ws.d_attn_bf16.ptr as *const c_void,
             &self.w_o,
+            cached_layer.and_then(|c| c.w_o.as_ref()),
             ws.d_o.ptr,
             rows,
             stream,
@@ -2466,7 +2468,7 @@ impl GpuTransformerBlock {
         gpu.linear_dev_cached(
             ws.d_h_bf16.ptr as *const c_void,
             &self.w_gate_up,
-            cached_mlp.1,
+            cached_layer.and_then(|c| c.w_gate_up.as_ref()),
             ws.d_gate_up.ptr,
             rows,
             stream,
@@ -2486,7 +2488,7 @@ impl GpuTransformerBlock {
         gpu.linear_dev_cached(
             ws.d_swiglu_bf16.ptr as *const c_void,
             &self.w_down,
-            cached_mlp.0,
+            cached_layer.and_then(|c| c.w_down.as_ref()),
             ws.d_mlp.ptr,
             rows,
             stream,
@@ -3039,7 +3041,7 @@ impl GpuResidentModel {
                     ws,
                     stream,
                     true,
-                    (None, None),
+                    None,
                 )?;
             }
             let d = self.config.hidden_size;
@@ -3392,6 +3394,59 @@ impl GpuResidentModel {
 
     /// Pre-dequantizes Q4 `(w_down, w_gate_up)` for trainable layers `start_layer + 1..L` ONCE
     /// into BF16 VRAM buffers so multi-step LoRA backprop never re-dequantizes ~135 MiB/layer per trace.
+    /// Pre-dequantizes all 4 Q4 linear weights (`w_qkv`, `w_o`, `w_down`, `w_gate_up`) for
+    /// trainable layers `start_layer..blocks.len()` into BF16 VRAM once per training run
+    /// (eliminates 100% of Q4 dequantization in both forward and backward of trainable layers).
+    pub fn cache_top_k_layer_bf16_gpu(
+        &self,
+        start_layer: usize,
+    ) -> Result<Vec<GpuTopKLayerCache>, String> {
+        let num_layers = self.blocks.len().saturating_sub(start_layer);
+        let mut out = Vec::with_capacity(num_layers);
+        let dequant = |w: &GpuLinearWeight| -> Result<Option<DeviceBuf>, String> {
+            match w {
+                GpuLinearWeight::Bf16(_) => Ok(None),
+                GpuLinearWeight::Q4(mat) => {
+                    let bytes = mat
+                        .out_features
+                        .checked_mul(mat.in_features)
+                        .and_then(|n| n.checked_mul(std::mem::size_of::<u16>()))
+                        .ok_or_else(|| "cache_top_k_layer_bf16_gpu byte size overflow.".to_string())?;
+                    let buf = DeviceBuf::alloc_bytes(bytes)?;
+                    check_hip(
+                        unsafe {
+                            tc_dequant_q4_to_bf16(
+                                mat.qdata_buf.ptr.cast::<u8>(),
+                                mat.scales_buf.ptr.cast::<u16>(),
+                                buf.ptr.cast::<u16>(),
+                                mat.out_features as c_int,
+                                mat.in_features as c_int,
+                                ptr::null_mut(),
+                            )
+                        },
+                        "tc_dequant_q4_to_bf16(cache_top_k_layer)",
+                    )?;
+                    Ok(Some(buf))
+                }
+            }
+        };
+        for li in 0..num_layers {
+            let block = &self.blocks[start_layer + li];
+            out.push(GpuTopKLayerCache {
+                w_qkv: dequant(&block.w_qkv)?,
+                w_o: dequant(&block.w_o)?,
+                w_down: dequant(&block.w_down)?,
+                w_gate_up: dequant(&block.w_gate_up)?,
+            });
+        }
+        check_hip(
+            unsafe { hipDeviceSynchronize() },
+            "hipDeviceSynchronize(cache_top_k_layer)",
+        )?;
+        Ok(out)
+    }
+
+    /// Pre-dequantizes Q4 MLP weights (`w_down`, `w_gate_up`) for trainable layers `start_layer..blocks.len()`.
     #[allow(clippy::type_complexity)]
     pub fn cache_top_k_mlp_bf16_gpu(
         &self,
@@ -4979,7 +5034,7 @@ impl GpuResidentModel {
     /// Runs trainable layers `start_layer..blocks.len()` + fused GPU CE & `lm_head` backward
     /// storing ALL intermediate activations strictly inside a reusable `GpuTopKSeqPool`
     /// (zero per-sequence `hipMalloc`/`hipFree`, zero activation D2H/H2D copies!).
-    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    #[allow(clippy::too_many_arguments)]
     pub fn forward_top_k_ce_backward_pooled_gpu(
         &mut self,
         gpu: &RocmBackend,
@@ -4989,7 +5044,8 @@ impl GpuResidentModel {
         targets: &[u32],
         start_layer: usize,
         cached_lm_head_bf16: Option<&DeviceBuf>,
-        cached_mlp: &[(Option<DeviceBuf>, Option<DeviceBuf>)],
+        cached_layers: &[GpuTopKLayerCache],
+        need_nll: bool,
         caches: &mut [GpuLayerKvCache],
         ws: &mut GpuWorkspace,
         pool: &mut GpuTopKSeqPool,
@@ -5043,10 +5099,14 @@ impl GpuResidentModel {
 
         let stream: HipStream = ptr::null_mut();
         for (li, idx) in (start_layer..self.blocks.len()).enumerate() {
-            let cm = cached_mlp
-                .get(li)
-                .map_or((None, None), |(a, b)| (a.as_ref(), b.as_ref()));
-            self.blocks[idx].forward_in_place_gpu_cached(gpu, rows, 0, &mut caches[idx], ws, cm)?;
+            self.blocks[idx].forward_in_place_gpu_cached(
+                gpu,
+                rows,
+                0,
+                &mut caches[idx],
+                ws,
+                cached_layers.get(li),
+            )?;
             check_hip(
                 unsafe {
                     tc_bf16_to_f32_offset(
@@ -5257,20 +5317,24 @@ impl GpuResidentModel {
             offset += chunk;
         }
         pool.sel_rows = sel_rows;
-        let mut host_nll = vec![0.0f32; sel_rows];
-        d_nll.copy_to_f32_slice(&mut host_nll)?;
-        Ok(host_nll.iter().map(|&v| v as f64).sum())
+        if need_nll {
+            let mut host_nll = vec![0.0f32; sel_rows];
+            d_nll.copy_to_f32_slice(&mut host_nll)?;
+            Ok(host_nll.iter().map(|&v| v as f64).sum())
+        } else {
+            Ok(0.0)
+        }
     }
 
     /// 100% GPU-resident top-K backward pass accumulating exact analytical `(mlp_experts, o_experts)`
     /// `(dA, dB)` gradients directly into `accum` in VRAM (zero activation D2H/H2D, zero CPU loops!).
-    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    #[allow(clippy::too_many_arguments)]
     pub fn backprop_top_k_pooled_gpu(
         &self,
         gpu: &RocmBackend,
         start_layer: usize,
         pool: &GpuTopKSeqPool,
-        cached_mlp: &[(Option<DeviceBuf>, Option<DeviceBuf>)],
+        cached_layers: &[GpuTopKLayerCache],
         token_scale: f32,
         accum: &mut GpuTopKGradAccum,
     ) -> Result<(), String> {
@@ -5559,9 +5623,9 @@ impl GpuResidentModel {
                 },
                 "tc_f32_to_bf16(d_grad_cur)",
             )?;
-            let (cw_down, cw_gu) = cached_mlp
+            let (cw_down, cw_gu) = cached_layers
                 .get(li)
-                .map_or((None, None), |(a, b)| (a.as_ref(), b.as_ref()));
+                .map_or((None, None), |c| (c.w_down.as_ref(), c.w_gate_up.as_ref()));
             run_t_gemm(
                 &block.w_down,
                 cw_down,
@@ -5637,6 +5701,14 @@ impl GpuResidentModel {
         }
         Ok(())
     }
+}
+
+/// Pre-dequantized BF16 weight cache for one trainable transformer layer (`w_qkv`, `w_o`, `w_down`, `w_gate_up`).
+pub struct GpuTopKLayerCache {
+    pub w_qkv: Option<DeviceBuf>,
+    pub w_o: Option<DeviceBuf>,
+    pub w_down: Option<DeviceBuf>,
+    pub w_gate_up: Option<DeviceBuf>,
 }
 
 /// Reusable VRAM activation pool for one sequence in GPU-resident top-K LoRA training

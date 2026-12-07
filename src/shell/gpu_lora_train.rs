@@ -262,6 +262,7 @@ pub fn train_top_k_lora_pairs(
     let mut ws = GpuWorkspace::allocate(&model.config, max_len)?;
 
     // Precompute frozen-prefix activations `0..start_layer` ONCE per sequence (6x faster for K=6!).
+    let t_prefix = std::time::Instant::now();
     let mut pairs: Vec<CachedPair> = Vec::with_capacity(valid_raw.len());
     let mut paired_count = 0usize;
     let mut total_answer_tokens = 0usize;
@@ -307,6 +308,8 @@ pub fn train_top_k_lora_pairs(
         });
     }
 
+    let prefix_secs = t_prefix.elapsed().as_secs_f64();
+    let t_cache = std::time::Instant::now();
     // Pre-allocate reusable GPU-resident activation pools & gradient accumulators ONCE
     // (zero per-sequence hipMalloc/hipFree, zero activation D2H/H2D copies!).
     let max_sel_rows = pairs
@@ -344,17 +347,22 @@ pub fn train_top_k_lora_pairs(
     } else {
         None
     };
-    let mlp_cache_bytes = num_layers
-        .saturating_mul(model.config.intermediate_size)
-        .saturating_mul(d)
-        .saturating_mul(6);
+    let layer_cache_bytes = num_layers
+        .saturating_mul(
+            model
+                .config
+                .intermediate_size
+                .saturating_mul(d)
+                .saturating_mul(6)
+                .saturating_add(d.saturating_mul(d).saturating_mul(6)),
+        );
     let free_after_lm = crate::backend_rocm::rocm_device_info()
         .map_or(0, |info| info.free_vram_bytes);
-    let cached_mlp = if free_after_lm >= mlp_cache_bytes.saturating_add(512 * 1024 * 1024) {
-        match model.cache_top_k_mlp_bf16_gpu(start_layer) {
+    let cached_layers = if free_after_lm >= layer_cache_bytes.saturating_add(512 * 1024 * 1024) {
+        match model.cache_top_k_layer_bf16_gpu(start_layer) {
             Ok(v) => v,
             Err(e) => {
-                eprintln!("[lora-train] warning: MLP BF16 VRAM cache skipped ({e}); falling back to on-the-fly Q4 dequant.");
+                eprintln!("[lora-train] warning: top-K BF16 VRAM cache skipped ({e}); falling back to on-the-fly Q4 dequant.");
                 Vec::new()
             }
         }
@@ -376,6 +384,8 @@ pub fn train_top_k_lora_pairs(
     let mut grad_a_o_all = vec![vec![0.0f32; q_dim * o_rank]; num_layers];
     let mut grad_b_o_all = vec![vec![0.0f32; o_rank * d]; num_layers];
 
+    let cache_secs = t_cache.elapsed().as_secs_f64();
+    let t_train = std::time::Instant::now();
     let mut initial_nll = 0.0f32;
     let mut initial_margin = 0.0f32;
     let mut final_grad_norm_a = 0.0f32;
@@ -398,6 +408,7 @@ pub fn train_top_k_lora_pairs(
         for pair in &pairs {
             let w_rows = pair.win.full.len() - 1;
             let w_targets = &pair.win.full[pair.win.prompt_len..];
+            let w_need_nll = step == 1 || pair.lose.is_some();
             let w_nll_sum = model.forward_top_k_ce_backward_pooled_gpu(
                 gpu,
                 &pair.win.x_prefix,
@@ -406,7 +417,8 @@ pub fn train_top_k_lora_pairs(
                 w_targets,
                 start_layer,
                 cached_lm_head.as_ref(),
-                &cached_mlp,
+                &cached_layers,
+                w_need_nll,
                 &mut caches,
                 &mut ws,
                 &mut pool_w,
@@ -428,7 +440,8 @@ pub fn train_top_k_lora_pairs(
                     l_targets,
                     start_layer,
                     cached_lm_head.as_ref(),
-                    &cached_mlp,
+                    &cached_layers,
+                    true,
                     &mut caches,
                     &mut ws,
                     pl,
@@ -453,7 +466,7 @@ pub fn train_top_k_lora_pairs(
                     gpu,
                     start_layer,
                     &pool_w,
-                    &cached_mlp,
+                    &cached_layers,
                     scale_w,
                     &mut grad_accum,
                 )?;
@@ -461,7 +474,7 @@ pub fn train_top_k_lora_pairs(
                     gpu,
                     start_layer,
                     pl,
-                    &cached_mlp,
+                    &cached_layers,
                     scale_l,
                     &mut grad_accum,
                 )?;
@@ -471,7 +484,7 @@ pub fn train_top_k_lora_pairs(
                     gpu,
                     start_layer,
                     &pool_w,
-                    &cached_mlp,
+                    &cached_layers,
                     scale_w,
                     &mut grad_accum,
                 )?;
@@ -574,10 +587,12 @@ pub fn train_top_k_lora_pairs(
         final_grad_norm_b = norm_b_sq.sqrt() as f32;
     }
 
+    let train_secs = t_train.elapsed().as_secs_f64();
+    let t_eval = std::time::Instant::now();
     drop(pool_w);
     drop(pool_l);
     drop(grad_accum);
-    drop(cached_mlp);
+    drop(cached_layers);
     let (final_nll, final_margin) = evaluate_pairs_metrics(
         model,
         gpu,
@@ -589,6 +604,18 @@ pub fn train_top_k_lora_pairs(
     )?;
     drop(cached_lm_head);
     gpu.release_scratch();
+    let eval_secs = t_eval.elapsed().as_secs_f64();
+    eprintln!(
+        "[lora-train] pairs={} steps={} layers={} | prefix={:.2}s cache={:.2}s train={:.2}s ({:.2}s/step) final_eval={:.2}s",
+        pairs.len(),
+        opts.steps,
+        num_layers,
+        prefix_secs,
+        cache_secs,
+        train_secs,
+        train_secs / (opts.steps.max(1) as f64),
+        eval_secs
+    );
     Ok(LoraTrainReport {
         steps_run: opts.steps,
         train_layers: num_layers,
@@ -782,6 +809,7 @@ pub fn run_self_improve_cycle(
         repair_turns: 0,
         max_anvil_prompt_chars: None,
         max_tokens: opts.eval_max_tokens,
+        skip_probes: true,
     };
 
     let baseline_outcomes = if let Some(path) = baseline_tsv {
@@ -1024,6 +1052,7 @@ pub fn run_continuous_self_improve(
         repair_turns: 0,
         max_anvil_prompt_chars: None,
         max_tokens: opts.eval_max_tokens,
+        skip_probes: true,
     };
 
     let mut baseline_outcomes = if let Some(path) = baseline_tsv {

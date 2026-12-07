@@ -595,6 +595,9 @@ pub mod rocm_eval {
         pub repair_turns: usize,
         pub max_anvil_prompt_chars: Option<usize>,
         pub max_tokens: usize,
+        /// When `true` (used inside `self-improve`), skips the standalone 144-tok HIP Graph
+        /// throughput probe and redundant 6-prompt Wave-0 canary KL recomputation.
+        pub skip_probes: bool,
     }
 
     struct EvalGpuCtx<'a> {
@@ -1012,14 +1015,18 @@ pub mod rocm_eval {
             };
 
             // 1. Warmup + pure 128-token --no-pld Static HIP Graph throughput probe.
-            let probe_prompt = format_smollm3_chat(
-                None,
-                "Explain Rust ownership, borrowing, and lifetimes in three concise sentences.",
-                false,
-            );
-            let _ = ctx.generate_no_pld(&probe_prompt, 16)?;
-            let (_, probe_toks, probe_secs) = ctx.generate_no_pld(&probe_prompt, 128)?;
-            let pure_tps = probe_toks as f64 / probe_secs;
+            let pure_tps = if opts.skip_probes {
+                0.0
+            } else {
+                let probe_prompt = format_smollm3_chat(
+                    None,
+                    "Explain Rust ownership, borrowing, and lifetimes in three concise sentences.",
+                    false,
+                );
+                let _ = ctx.generate_no_pld(&probe_prompt, 16)?;
+                let (_, probe_toks, probe_secs) = ctx.generate_no_pld(&probe_prompt, 128)?;
+                probe_toks as f64 / probe_secs
+            };
 
             // 2-4a1c. Mega-batch ALL standard-budget prompts (math + pairs + rust + polyglot + mini-repo)
             //         into one active-compacted B<=32 decode pass so no small category underfills the GPU!
@@ -1480,7 +1487,7 @@ pub mod rocm_eval {
         };
 
         // 5. Self-contained Wave-0 vs Active canary KL divergence.
-        let canary_kl = if !active_experts {
+        let canary_kl = if !active_experts || opts.skip_probes {
             0.0f32
         } else {
             let saved = model.export_top_half_expert_banks(0, 0);

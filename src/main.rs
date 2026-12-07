@@ -1722,6 +1722,7 @@ fn main() -> ExitCode {
                     repair_turns,
                     max_anvil_prompt_chars: None,
                     max_tokens,
+                    skip_probes: false,
                 };
                 match run_gpu_eval(Path::new(&dir_str), &opts) {
                     Ok(out) => {
@@ -2074,6 +2075,7 @@ fn main() -> ExitCode {
                 let dir = Path::new(&dir_str);
                 let quant = if quant_str == "bf16" { GpuQuantMode::Bf16 } else { GpuQuantMode::Q4 };
                 let run = (|| -> Result<_, String> {
+                    let t_load = std::time::Instant::now();
                     let tok = load_tokenizer_from_dir(dir)?;
                     let gpu = RocmBackend::new()?;
                     let mut model = load_gpu_resident(dir, 16, 1, None, quant)?;
@@ -2082,6 +2084,7 @@ fn main() -> ExitCode {
                             let _ = restore_experts(&mut model, ep)?;
                         }
                     }
+                    eprintln!("[self-improve] model_load={:.2}s", t_load.elapsed().as_secs_f64());
                     let opts = SelfImproveCycleOptions {
                         quant,
                         self_play: SelfPlayOptions {
