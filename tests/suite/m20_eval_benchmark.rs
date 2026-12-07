@@ -360,4 +360,11 @@ fn audit_regressions_mcnemar_benchmark_and_rust_extraction() {
     assert!(reas_tr.iter().any(|p| p.task.prompt.contains("Repeat")));
     assert!(reas_tr.iter().any(|p| p.task.prompt.contains("unordered pairs")));
     assert!(reas_tr.iter().any(|p| p.task.prompt.contains("Five servers")));
+
+    // 10. Counterfactual perturbation pairs cover all 3 families (parity, depot swap, combinatorics).
+    let div_pairs = perturbation_pairs_for_split(EvalSplit::Validation, 30);
+    assert_eq!(div_pairs.len(), 30);
+    assert!(div_pairs.iter().any(|(a, b)| a.task.prompt.contains("even") && a.task.prompt != b.task.prompt));
+    assert!(div_pairs.iter().any(|(a, b)| a.task.prompt.contains("depot") && a.exact_answer > b.exact_answer && b.exact_answer >= 0));
+    assert!(div_pairs.iter().any(|(a, b)| a.task.prompt.contains("divisible by") && a.exact_answer <= b.exact_answer));
 }

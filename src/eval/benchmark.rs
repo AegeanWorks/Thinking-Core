@@ -97,7 +97,11 @@ pub fn math_puzzles_for_split(split: EvalSplit, count: usize) -> Vec<ProceduralP
         .collect()
 }
 
-/// Generates `pairs` counterfactual `<` vs `<=` boundary pairs for the requested split.
+/// Generates `pairs` counterfactual perturbation pairs across 3 distinct families:
+/// 1) `<` vs `<=` parity boundary flip,
+/// 2) depot shipped/arrived rate swap, and
+/// 3) `i < j` vs `i <= j` combinatorics boundary flip.
+///
 /// `AllHeldOut` combines `Validation` and `LockedTest` disjointly.
 pub fn perturbation_pairs_for_split(
     split: EvalSplit,
@@ -112,7 +116,64 @@ pub fn perturbation_pairs_for_split(
     }
     let base = split.math_base_seed() + 10_000;
     (0..pairs)
-        .map(|i| generate_perturbation_pair(base + (i as u64) * 2))
+        .map(|i| {
+            let s = base + (i as u64) * 2;
+            match i % 3 {
+                0 => generate_perturbation_pair(s),
+                1 => {
+                    // Counterfactual depot rate swap: flips `ship` <-> `arrive` with identical numbers.
+                    let h = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    let start = ((h % 35) + 50) as i64;
+                    let r_lo = (((h >> 8) % 5) + 3) as i64;
+                    let r_hi = r_lo + (((h >> 16) % 4) + 2) as i64;
+                    let days = (((h >> 24) % 5) + 3) as i64;
+                    let ans_a = start + (r_hi - r_lo) * days;
+                    let ans_b = start + (r_lo - r_hi) * days;
+                    let make = |id_s: u64, ship: i64, arrive: i64, ans: i64| ProceduralPuzzle {
+                        task: Task {
+                            id: format!("proc-math-{id_s}"),
+                            kind: TaskKind::MathLogic,
+                            prompt: format!(
+                                "A depot starts with {start} crates. Every day for {days} days, {ship} crates are shipped out and {arrive} crates arrive. How many crates remain? Reply with the integer."
+                            ),
+                            expected_signal: Some(ans.to_string()),
+                        },
+                        exact_answer: ans,
+                    };
+                    (make(s, r_lo, r_hi, ans_a), make(s + 1, r_hi, r_lo, ans_b))
+                }
+                _ => {
+                    // Counterfactual combinatorics boundary flip: `i < j` vs `i <= j`.
+                    let h = s.wrapping_mul(1442695040888963407).wrapping_add(1);
+                    let n = (((h >> 4) % 6) + 6) as i64;
+                    let k = (((h >> 12) % 4) + 3) as i64;
+                    let mut cnt_strict = 0i64;
+                    let mut cnt_incl = 0i64;
+                    for x in 1..=n {
+                        for y in x..=n {
+                            if (x + y) % k == 0 {
+                                cnt_incl += 1;
+                                if x < y {
+                                    cnt_strict += 1;
+                                }
+                            }
+                        }
+                    }
+                    let make = |id_s: u64, op: &str, ans: i64| ProceduralPuzzle {
+                        task: Task {
+                            id: format!("proc-math-{id_s}"),
+                            kind: TaskKind::MathLogic,
+                            prompt: format!(
+                                "How many pairs of integers (i, j) with 1 <= i {op} j <= {n} satisfy (i + j) is divisible by {k}? Reply with the integer."
+                            ),
+                            expected_signal: Some(ans.to_string()),
+                        },
+                        exact_answer: ans,
+                    };
+                    (make(s, "<", cnt_strict), make(s + 1, "<=", cnt_incl))
+                }
+            }
+        })
         .collect()
 }
 
