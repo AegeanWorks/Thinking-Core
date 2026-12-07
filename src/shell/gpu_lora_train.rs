@@ -311,25 +311,36 @@ pub fn train_top_k_lora_pairs(
     let mut paired_count = 0usize;
     let mut total_answer_tokens = 0usize;
     for ((w_full, w_plen), lose_opt) in valid_raw {
-        let w_prefix =
-            model.forward_frozen_prefix_gpu(gpu, &w_full[..w_full.len() - 1], start_layer, &mut caches, &mut ws)?;
         total_answer_tokens += w_full.len() - w_plen;
-        let lose = if let Some((l_full, l_plen)) = lose_opt {
-            let l_prefix = model.forward_frozen_prefix_gpu(
+        let (w_prefix, lose) = if let Some((l_full, l_plen)) = lose_opt {
+            let shared = w_plen.min(l_plen);
+            let (wp, lp) = model.forward_frozen_prefix_pair_gpu(
                 gpu,
+                &w_full[..w_full.len() - 1],
                 &l_full[..l_full.len() - 1],
+                shared,
                 start_layer,
                 &mut caches,
                 &mut ws,
             )?;
             paired_count += 1;
-            Some(CachedSeq {
-                full: l_full,
-                prompt_len: l_plen,
-                x_prefix: l_prefix,
-            })
+            (
+                wp,
+                Some(CachedSeq {
+                    full: l_full,
+                    prompt_len: l_plen,
+                    x_prefix: lp,
+                }),
+            )
         } else {
-            None
+            let wp = model.forward_frozen_prefix_gpu(
+                gpu,
+                &w_full[..w_full.len() - 1],
+                start_layer,
+                &mut caches,
+                &mut ws,
+            )?;
+            (wp, None)
         };
         pairs.push(CachedPair {
             win: CachedSeq {

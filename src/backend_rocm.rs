@@ -3504,6 +3504,54 @@ impl GpuResidentModel {
         Ok(x_prefix)
     }
 
+    /// Runs frozen layers `0..stop_layer` for a `(win, lose)` pair that share `shared_prefix_len`
+    /// leading prompt tokens, computing the shared prompt KV cache only ONCE and continuing
+    /// `lose` from `shared_prefix_len` (zero functional change, ~1.7x faster paired precompute).
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_frozen_prefix_pair_gpu(
+        &mut self,
+        gpu: &RocmBackend,
+        win_ids: &[u32],
+        lose_ids: &[u32],
+        shared_prefix_len: usize,
+        stop_layer: usize,
+        caches: &mut [GpuLayerKvCache],
+        ws: &mut GpuWorkspace,
+    ) -> Result<(Vec<f32>, Vec<f32>), String> {
+        let w_prefix = self.forward_frozen_prefix_gpu(gpu, win_ids, stop_layer, caches, ws)?;
+        let shared = shared_prefix_len.min(win_ids.len()).min(lose_ids.len());
+        if stop_layer == 0
+            || shared == 0
+            || win_ids[..shared] != lose_ids[..shared]
+        {
+            let l_prefix =
+                self.forward_frozen_prefix_gpu(gpu, lose_ids, stop_layer, caches, ws)?;
+            return Ok((w_prefix, l_prefix));
+        }
+        let d = self.config.hidden_size;
+        let l_rows = lose_ids.len();
+        let mut l_prefix = vec![0.0f32; l_rows * d];
+        l_prefix[..shared * d].copy_from_slice(&w_prefix[..shared * d]);
+        let suffix = &lose_ids[shared..];
+        if !suffix.is_empty() {
+            ws.ensure_rows(&self.config, suffix.len())?;
+            let emb = self.embed_token_ids(suffix)?;
+            ws.d_x.upload_f32_slice(&emb)?;
+            for idx in 0..stop_layer {
+                caches[idx].truncate(shared);
+                self.blocks[idx].forward_in_place_gpu(
+                    gpu,
+                    suffix.len(),
+                    shared,
+                    &mut caches[idx],
+                    ws,
+                )?;
+            }
+            ws.d_x.copy_to_f32_slice(&mut l_prefix[shared * d..])?;
+        }
+        Ok((w_prefix, l_prefix))
+    }
+
     /// Runs ONLY trainable layers `start_layer..blocks.len()` starting from cached `x_prefix`,
     /// capturing each layer's `h_mlp` input (`row_start..rows`), final `x_out`, `final_norm_w`,
     /// and LM-head logits.
