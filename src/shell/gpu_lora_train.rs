@@ -176,11 +176,12 @@ fn evaluate_pairs_metrics(
     Ok((mean_nll, mean_margin))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn backprop_acts_into_top_k(
     model: &GpuResidentModel,
     gpu: &RocmBackend,
     acts: &TopKBackwardActivations,
+    cached_mlp: &[(Option<crate::backend_rocm::DeviceBuf>, Option<crate::backend_rocm::DeviceBuf>)],
     token_scale: f32,
     ab_cur: &[(Vec<f32>, Vec<f32>)],
     rank: usize,
@@ -226,13 +227,21 @@ fn backprop_acts_into_top_k(
             )?;
         }
         if li > 0 {
-            d_x = model.mlp_backward_gpu(
+            let gu_dev = acts.d_gate_up_per_layer[li]
+                .as_ref()
+                .ok_or_else(|| format!("Missing GPU gate_up buffer for layer index {li}."))?;
+            let (cw_down, cw_gu) = cached_mlp
+                .get(li)
+                .map_or((None, None), |(a, b)| (a.as_ref(), b.as_ref()));
+            d_x = model.mlp_backward_gpu_dev(
                 gpu,
                 acts.layer_indices[li],
                 &d_x,
                 &acts.x_mid_per_layer[li],
-                &acts.gate_up_per_layer[li],
+                gu_dev,
                 &acts.norm2_w_per_layer[li],
+                cw_down,
+                cw_gu,
                 &ab_cur[li].0,
                 &ab_cur[li].1,
                 rank,
@@ -348,6 +357,20 @@ pub fn train_top_k_lora_pairs(
     } else {
         None
     };
+    let mlp_cache_bytes = num_layers
+        .saturating_sub(1)
+        .saturating_mul(model.config.intermediate_size)
+        .saturating_mul(d)
+        .saturating_mul(6);
+    let free_after_lm = crate::backend_rocm::rocm_device_info()
+        .map_or(0, |info| info.free_vram_bytes);
+    let cached_mlp = if num_layers > 1
+        && free_after_lm >= mlp_cache_bytes.saturating_add(512 * 1024 * 1024)
+    {
+        model.cache_top_k_mlp_bf16_gpu(start_layer).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
 
     let mut ma_all = vec![vec![0.0f32; d * rank]; num_layers];
     let mut va_all = vec![vec![0.0f32; d * rank]; num_layers];
@@ -409,6 +432,7 @@ pub fn train_top_k_lora_pairs(
                     model,
                     gpu,
                     &w_acts,
+                    &cached_mlp,
                     scale_w,
                     &ab_cur,
                     rank,
@@ -419,6 +443,7 @@ pub fn train_top_k_lora_pairs(
                     model,
                     gpu,
                     &l_acts,
+                    &cached_mlp,
                     scale_l,
                     &ab_cur,
                     rank,
@@ -431,6 +456,7 @@ pub fn train_top_k_lora_pairs(
                     model,
                     gpu,
                     &w_acts,
+                    &cached_mlp,
                     scale_w,
                     &ab_cur,
                     rank,

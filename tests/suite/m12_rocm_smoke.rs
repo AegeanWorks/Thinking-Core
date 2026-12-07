@@ -1344,14 +1344,17 @@ fn rocm_batched_decode_matches_sequential_decode_bit_for_bit() {
     assert_eq!(acts2.layer_indices, vec![0, 1]);
     assert!(acts2.x_mid_per_layer[0].is_empty());
     assert_eq!(acts2.x_mid_per_layer[1].len(), targets.len() * m2.config.hidden_size);
+    let gu_dev = acts2.d_gate_up_per_layer[1].as_ref().expect("gpu gate_up");
     let d_x_mid = m2
-        .mlp_backward_gpu(
+        .mlp_backward_gpu_dev(
             &gpu,
             1,
             &acts2.d_norm_h,
             &acts2.x_mid_per_layer[1],
-            &acts2.gate_up_per_layer[1],
+            gu_dev,
             &acts2.norm2_w_per_layer[1],
+            None,
+            None,
             &[],
             &[],
             0,
@@ -1371,13 +1374,15 @@ fn rocm_batched_decode_matches_sequential_decode_bit_for_bit() {
     let a_nz = vec![0.1f32; d_h * 4];
     let b_nz = vec![0.05f32; 4 * d_h];
     let d_x_mid_lora = m2
-        .mlp_backward_gpu(
+        .mlp_backward_gpu_dev(
             &gpu,
             1,
             &acts2.d_norm_h,
             &acts2.x_mid_per_layer[1],
-            &acts2.gate_up_per_layer[1],
+            gu_dev,
             &acts2.norm2_w_per_layer[1],
+            None,
+            None,
             &a_nz,
             &b_nz,
             4,
@@ -1392,13 +1397,15 @@ fn rocm_batched_decode_matches_sequential_decode_bit_for_bit() {
         .sum();
     assert!(lora_delta > 1e-4, "non-zero LoRA (A, B) must contribute to mlp_backward_gpu");
     assert!(
-        m2.mlp_backward_gpu(
+        m2.mlp_backward_gpu_dev(
             &gpu,
             1,
             &acts2.d_norm_h,
             &acts2.x_mid_per_layer[1],
-            &acts2.gate_up_per_layer[1],
+            gu_dev,
             &acts2.norm2_w_per_layer[1],
+            None,
+            None,
             &[0.0],
             &b_nz,
             4,

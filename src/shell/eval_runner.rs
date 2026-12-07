@@ -1100,8 +1100,12 @@ pub mod rocm_eval {
                 }
             }
 
-            // 4. Verify held-out Rust coding tasks (bounded <=2 parallel `rustc`).
+            // 4. Overlap ALL CPU code verifiers (Rust + Polyglot + Mini-Repo) in a background thread
+            //    WHILE the GPU immediately decodes `short_prompts` (context + Anvil) — zero GPU idle gap!
             let rust_res: Vec<_> = std_res.by_ref().take(n_rust).collect();
+            let poly_res: Vec<_> = std_res.by_ref().take(n_poly).collect();
+            let repo_res: Vec<_> = std_res.by_ref().take(n_repo).collect();
+
             let mut rust_pending = Vec::with_capacity(rust_tasks.len());
             for (task, (resp, n, s)) in rust_tasks.iter().zip(rust_res) {
                 total_toks += n;
@@ -1111,54 +1115,61 @@ pub mod rocm_eval {
                 }
                 rust_pending.push((task.id.to_string(), task.test_harness, resp));
             }
-            while !rust_pending.is_empty() {
-                let take = rust_pending.len().min(2);
-                let mut handles = Vec::with_capacity(take);
-                for (task_id, harness, resp) in rust_pending.drain(..take) {
-                    handles.push(std::thread::spawn(move || {
-                        (task_id, verify_rust_code_sandboxed(&resp, harness))
-                    }));
+            let mut poly_pending = Vec::with_capacity(polyglot_tasks.len());
+            for (idx, (task, (resp, n, s))) in polyglot_tasks.iter().zip(poly_res).enumerate() {
+                total_toks += n;
+                total_secs += s;
+                if strip_think_block(&resp).is_none() {
+                    truncated_thoughts += 1;
                 }
-                let mut first_err: Option<String> = None;
-                for handle in handles {
-                    match handle.join() {
-                        Ok((task_id, ver)) => {
-                            outcomes.push((task_id.clone(), ver.passed));
-                            if ver.passed {
-                                code_passed += 1;
-                            } else {
-                                failures.push(EvalFailure {
-                                    task_id,
-                                    category: "rust_code",
-                                    diagnostics: ver.diagnostics,
-                                });
-                            }
-                        }
-                        Err(_) => {
-                            if first_err.is_none() {
-                                first_err =
-                                    Some("Rust verifier worker thread panicked.".to_string());
-                            }
-                        }
-                    }
+                poly_pending.push((idx, task.id.to_string(), task.lang, task.test_harness, resp));
+            }
+            let mut repo_pending = Vec::with_capacity(repo_tasks.len());
+            for (task, (resp, n, s)) in repo_tasks.iter().zip(repo_res) {
+                total_toks += n;
+                total_secs += s;
+                if strip_think_block(&resp).is_none() {
+                    truncated_thoughts += 1;
                 }
-                if let Some(err) = first_err {
-                    return Err(err);
-                }
+                repo_pending.push((task.clone(), resp));
             }
 
-            // 4a. Verify held-out Polyglot coding tasks (bounded <=4 parallel verify).
-            let mut poly_failed_attempts: Vec<(usize, String, String)> = Vec::new();
-            let poly_res: Vec<_> = std_res.by_ref().take(n_poly).collect();
-            if !polyglot_tasks.is_empty() {
-                let mut poly_pending = Vec::with_capacity(polyglot_tasks.len());
-                for (idx, (task, (resp, n, s))) in polyglot_tasks.iter().zip(poly_res).enumerate() {
-                    total_toks += n;
-                    total_secs += s;
-                    if strip_think_block(&resp).is_none() {
-                        truncated_thoughts += 1;
+            struct BgVerifyOut {
+                outcomes: Vec<(String, bool)>,
+                failures: Vec<EvalFailure>,
+                code_passed: usize,
+                poly_failed: Vec<(usize, String, String)>,
+            }
+            let repair_enabled = opts.repair_turns > 0;
+            let verify_bg = std::thread::spawn(move || -> Result<BgVerifyOut, String> {
+                let mut bg_outcomes = Vec::new();
+                let mut bg_failures = Vec::new();
+                let mut bg_code_passed = 0usize;
+                let mut bg_poly_failed = Vec::new();
+
+                while !rust_pending.is_empty() {
+                    let take = rust_pending.len().min(2);
+                    let mut handles = Vec::with_capacity(take);
+                    for (task_id, harness, resp) in rust_pending.drain(..take) {
+                        handles.push(std::thread::spawn(move || {
+                            (task_id, verify_rust_code_sandboxed(&resp, harness))
+                        }));
                     }
-                    poly_pending.push((idx, task.id.to_string(), task.lang, task.test_harness, resp));
+                    for handle in handles {
+                        let (task_id, ver) = handle
+                            .join()
+                            .map_err(|_| "Rust verifier worker thread panicked.".to_string())?;
+                        bg_outcomes.push((task_id.clone(), ver.passed));
+                        if ver.passed {
+                            bg_code_passed += 1;
+                        } else {
+                            bg_failures.push(EvalFailure {
+                                task_id,
+                                category: "rust_code",
+                                diagnostics: ver.diagnostics,
+                            });
+                        }
+                    }
                 }
                 while !poly_pending.is_empty() {
                     let take = poly_pending.len().min(4);
@@ -1169,45 +1180,86 @@ pub mod rocm_eval {
                             (idx, task_id, lang, resp, ver)
                         }));
                     }
-                    let mut first_err: Option<String> = None;
                     for handle in handles {
-                        match handle.join() {
-                            Ok((idx, task_id, lang, resp, ver)) => {
-                                outcomes.push((task_id.clone(), ver.passed));
-                                if ver.passed {
-                                    code_passed += 1;
-                                } else {
-                                    if opts.repair_turns > 0 {
-                                        let prev = strip_think_block(&resp)
-                                            .map(|b| b.trim().to_string())
-                                            .filter(|b| !b.is_empty())
-                                            .unwrap_or(resp);
-                                        poly_failed_attempts.push((
-                                            idx,
-                                            prev,
-                                            ver.diagnostics.clone(),
-                                        ));
-                                    }
-                                    failures.push(EvalFailure {
-                                        task_id,
-                                        category: lang.as_str(),
-                                        diagnostics: ver.diagnostics,
-                                    });
-                                }
+                        let (idx, task_id, lang, resp, ver) = handle
+                            .join()
+                            .map_err(|_| "Polyglot verifier worker thread panicked.".to_string())?;
+                        bg_outcomes.push((task_id.clone(), ver.passed));
+                        if ver.passed {
+                            bg_code_passed += 1;
+                        } else {
+                            if repair_enabled {
+                                let prev = strip_think_block(&resp)
+                                    .map(|b| b.trim().to_string())
+                                    .filter(|b| !b.is_empty())
+                                    .unwrap_or(resp);
+                                bg_poly_failed.push((idx, prev, ver.diagnostics.clone()));
                             }
-                            Err(_) => {
-                                if first_err.is_none() {
-                                    first_err =
-                                        Some("Polyglot verifier worker thread panicked.".to_string());
-                                }
-                            }
+                            bg_failures.push(EvalFailure {
+                                task_id,
+                                category: lang.as_str(),
+                                diagnostics: ver.diagnostics,
+                            });
                         }
                     }
-                    if let Some(err) = first_err {
-                        return Err(err);
+                }
+                while !repo_pending.is_empty() {
+                    let take = repo_pending.len().min(4);
+                    let mut handles = Vec::with_capacity(take);
+                    for (task, resp) in repo_pending.drain(..take) {
+                        handles.push(std::thread::spawn(move || {
+                            let ver = verify_mini_repo_sandboxed(&resp, &task);
+                            (task.id.to_string(), ver)
+                        }));
+                    }
+                    for handle in handles {
+                        let (tid, ver) = handle
+                            .join()
+                            .map_err(|_| "Mini-repo verifier worker thread panicked.".to_string())?;
+                        bg_outcomes.push((tid.clone(), ver.passed));
+                        if !ver.passed {
+                            bg_failures.push(EvalFailure {
+                                task_id: tid,
+                                category: "mini_repo",
+                                diagnostics: ver.diagnostics,
+                            });
+                        }
                     }
                 }
+                Ok(BgVerifyOut {
+                    outcomes: bg_outcomes,
+                    failures: bg_failures,
+                    code_passed: bg_code_passed,
+                    poly_failed: bg_poly_failed,
+                })
+            });
+
+            // 4a2-4b. GPU immediately runs short-answer mega-batch (context + Anvil) while CPU verifies!
+            let short_max_tok = if opts.think {
+                opts.max_tokens
+            } else {
+                opts.max_tokens.min(64)
+            };
+            let n_ctx = context_tasks.len();
+            let mut short_prompts = Vec::with_capacity(n_ctx + anvil_tasks.len());
+            for t in &context_tasks {
+                short_prompts.push(format_smollm3_chat(None, &t.prompt, opts.think));
             }
+            for t in &anvil_tasks {
+                short_prompts.push(format_smollm3_chat(None, &t.prompt, opts.think));
+            }
+            let mut short_res = ctx
+                .generate_batch(&short_prompts, short_max_tok, &batched_caches, &d_batch_pos)?
+                .into_iter();
+
+            // Join background CPU code verifiers before merging outcomes in deterministic order.
+            let bg = verify_bg
+                .join()
+                .map_err(|_| "Background verifier coordinator panicked.".to_string())??;
+            outcomes.extend(bg.outcomes);
+            failures.extend(bg.failures);
+            code_passed += bg.code_passed;
+            let poly_failed_attempts = bg.poly_failed;
 
             // 4a1b. Optional 2-turn compiler/test-feedback repair on failed polyglot tasks
             //       (reported separately as repair@2; `outcomes` stays strictly pass@1 for McNemar parity).
@@ -1258,60 +1310,6 @@ pub mod rocm_eval {
                 }
             }
 
-            // 4a1c. Verify localized multi-file mini-repo tasks (<=4 parallel verify).
-            let repo_res: Vec<_> = std_res.by_ref().take(n_repo).collect();
-            if !repo_tasks.is_empty() {
-                let mut repo_pending = Vec::with_capacity(repo_tasks.len());
-                for (task, (resp, n, s)) in repo_tasks.iter().zip(repo_res) {
-                    total_toks += n;
-                    total_secs += s;
-                    if strip_think_block(&resp).is_none() {
-                        truncated_thoughts += 1;
-                    }
-                    repo_pending.push((task.clone(), resp));
-                }
-                while !repo_pending.is_empty() {
-                    let take = repo_pending.len().min(4);
-                    let mut handles = Vec::with_capacity(take);
-                    for (task, resp) in repo_pending.drain(..take) {
-                        handles.push(std::thread::spawn(move || {
-                            let ver = verify_mini_repo_sandboxed(&resp, &task);
-                            (task.id.to_string(), ver)
-                        }));
-                    }
-                    for h in handles {
-                        let (tid, ver) = h
-                            .join()
-                            .map_err(|_| "Mini-repo verifier worker thread panicked.".to_string())?;
-                        outcomes.push((tid.clone(), ver.passed));
-                        if !ver.passed {
-                            failures.push(EvalFailure {
-                                task_id: tid,
-                                category: "mini_repo",
-                                diagnostics: ver.diagnostics,
-                            });
-                        }
-                    }
-                }
-            }
-
-            // 4a2-4b. Mega-batch ALL short-answer prompts (context + Anvil) in one B<=32 pass!
-            let short_max_tok = if opts.think {
-                opts.max_tokens
-            } else {
-                opts.max_tokens.min(64)
-            };
-            let n_ctx = context_tasks.len();
-            let mut short_prompts = Vec::with_capacity(n_ctx + anvil_tasks.len());
-            for t in &context_tasks {
-                short_prompts.push(format_smollm3_chat(None, &t.prompt, opts.think));
-            }
-            for t in &anvil_tasks {
-                short_prompts.push(format_smollm3_chat(None, &t.prompt, opts.think));
-            }
-            let mut short_res = ctx
-                .generate_batch(&short_prompts, short_max_tok, &batched_caches, &d_batch_pos)?
-                .into_iter();
             let ctx_res: Vec<_> = short_res.by_ref().take(n_ctx).collect();
             if !context_tasks.is_empty() {
                 for (task, (resp, n, s)) in context_tasks.iter().zip(ctx_res) {

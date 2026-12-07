@@ -1065,14 +1065,41 @@ impl RocmBackend {
         Ok(out)
     }
 
-    /// Fused GPU MLP backward chain: `d_h_mlp = SwiGLU_bwd(d_x_out @ W_down, gate_up) @ W_gate_up`.
-    /// Keeps `d_act` and `d_gate_up_bf16` strictly in VRAM (eliminates d_act D2H, CPU exp(), d_gate_up H2D).
     fn mlp_swiglu_chain_backward_gpu(
         &self,
         d_x_out: &[f32],
         gate_up: &[f32],
         w_down: &GpuLinearWeight,
         w_gate_up: &GpuLinearWeight,
+        num_rows: usize,
+    ) -> Result<Vec<f32>, String> {
+        Self::ensure_scratch(&self.scratch_ce_out, gate_up.len() * 4)?;
+        let gu_guard = self.scratch_ce_out.borrow();
+        let gu_buf = gu_guard.as_ref().unwrap();
+        gu_buf.upload_f32_slice(gate_up)?;
+        self.mlp_swiglu_chain_backward_dev_gpu(
+            d_x_out,
+            gu_buf,
+            w_down,
+            w_gate_up,
+            None,
+            None,
+            num_rows,
+        )
+    }
+
+    /// Fused GPU MLP backward chain operating directly on a VRAM-resident `gate_up_dev` buffer
+    /// and optional pre-dequantized BF16 `(w_down, w_gate_up)` caches (zero gate_up PCIe traffic,
+    /// zero per-step Q4 dequantization!).
+    #[allow(clippy::too_many_arguments)]
+    fn mlp_swiglu_chain_backward_dev_gpu(
+        &self,
+        d_x_out: &[f32],
+        gate_up_dev: &DeviceBuf,
+        w_down: &GpuLinearWeight,
+        w_gate_up: &GpuLinearWeight,
+        cached_w_down: Option<&DeviceBuf>,
+        cached_w_gate_up: Option<&DeviceBuf>,
         num_rows: usize,
     ) -> Result<Vec<f32>, String> {
         let (d, inter) = match w_down {
@@ -1082,24 +1109,21 @@ impl RocmBackend {
         let d_y_bf16: Vec<u16> = d_x_out.iter().map(|&v| f32_to_bf16(v)).collect();
         Self::ensure_scratch(&self.scratch_in, d_y_bf16.len() * 2)?;
         Self::ensure_scratch(&self.scratch_out, num_rows * inter * 4)?;
-        Self::ensure_scratch(&self.scratch_ce_out, gate_up.len() * 4)?;
         Self::ensure_scratch(&self.scratch_ce_grad_bf16, num_rows * 2 * inter * 2)?;
 
         let in_guard = self.scratch_in.borrow();
         let d_act_guard = self.scratch_out.borrow();
-        let gu_guard = self.scratch_ce_out.borrow();
         let d_gu_guard = self.scratch_ce_grad_bf16.borrow();
         let d_y_buf = in_guard.as_ref().unwrap();
         let d_act_buf = d_act_guard.as_ref().unwrap();
-        let gu_buf = gu_guard.as_ref().unwrap();
         let d_gu_bf16_buf = d_gu_guard.as_ref().unwrap();
 
         d_y_buf.upload_u16_slice(&d_y_bf16)?;
-        gu_buf.upload_f32_slice(gate_up)?;
 
         let alpha: f32 = 1.0;
         let beta: f32 = 0.0;
         let run_t_gemm = |w: &GpuLinearWeight,
+                          cached_bf16: Option<&DeviceBuf>,
                           in_ptr: *const c_void,
                           out_ptr: *mut c_void,
                           out_f: usize,
@@ -1138,6 +1162,9 @@ impl RocmBackend {
                     "rocblas_gemm_ex(mlp_swiglu_chain_bwd)",
                 )
             };
+            if let Some(buf) = cached_bf16 {
+                return launch(buf.ptr as *const c_void);
+            }
             match w {
                 GpuLinearWeight::Bf16(mat) => launch(mat.buf.ptr as *const c_void),
                 GpuLinearWeight::Q4(mat) => {
@@ -1163,13 +1190,20 @@ impl RocmBackend {
         };
 
         // 1. d_act = d_x_out @ W_down ([num_rows, inter]) on GPU
-        run_t_gemm(w_down, d_y_buf.ptr as *const c_void, d_act_buf.ptr, d, inter)?;
-        // 2. d_gate_up_bf16 = SwiGLU_bwd(d_act, gate_up) ([num_rows, 2*inter]) on GPU
+        run_t_gemm(
+            w_down,
+            cached_w_down,
+            d_y_buf.ptr as *const c_void,
+            d_act_buf.ptr,
+            d,
+            inter,
+        )?;
+        // 2. d_gate_up_bf16 = SwiGLU_bwd(d_act, gate_up_dev) ([num_rows, 2*inter]) on GPU
         check_hip(
             unsafe {
                 tc_swiglu_backward_f32_to_bf16(
                     d_act_buf.ptr.cast::<f32>(),
-                    gu_buf.ptr.cast::<f32>(),
+                    gate_up_dev.ptr.cast::<f32>(),
                     d_gu_bf16_buf.ptr.cast::<u16>(),
                     num_rows as c_int,
                     inter as c_int,
@@ -1179,7 +1213,14 @@ impl RocmBackend {
             "tc_swiglu_backward_f32_to_bf16",
         )?;
         // 3. d_h_mlp = d_gate_up_bf16 @ W_gate_up ([num_rows, d]) into d_act_buf (inter >= d)
-        run_t_gemm(w_gate_up, d_gu_bf16_buf.ptr as *const c_void, d_act_buf.ptr, 2 * inter, d)?;
+        run_t_gemm(
+            w_gate_up,
+            cached_w_gate_up,
+            d_gu_bf16_buf.ptr as *const c_void,
+            d_act_buf.ptr,
+            2 * inter,
+            d,
+        )?;
         let mut out = vec![0.0f32; num_rows * d];
         d_act_buf.copy_to_f32_slice(&mut out)?;
         Ok(out)
@@ -1720,7 +1761,7 @@ impl GpuWorkspace {
                     .ok_or_else(|| "GpuWorkspace batched logits size overflow.".to_string())?,
             )?,
             d_argmax: DeviceBuf::alloc_bytes(4)?,
-            d_argmax_batch: DeviceBuf::alloc_bytes(LM_HEAD_BATCH_CHUNK * 4)?,
+            d_argmax_batch: DeviceBuf::alloc_bytes(64 * 4)?,
             d_pos_len: DeviceBuf::alloc_bytes(8)?,
         })
     }
@@ -3088,6 +3129,52 @@ impl GpuResidentModel {
         }
     }
 
+    /// Pre-dequantizes Q4 `(w_down, w_gate_up)` for trainable layers `start_layer + 1..L` ONCE
+    /// into BF16 VRAM buffers so multi-step LoRA backprop never re-dequantizes ~135 MiB/layer per trace.
+    #[allow(clippy::type_complexity)]
+    pub fn cache_top_k_mlp_bf16_gpu(
+        &self,
+        start_layer: usize,
+    ) -> Result<Vec<(Option<DeviceBuf>, Option<DeviceBuf>)>, String> {
+        let num_layers = self.blocks.len().saturating_sub(start_layer);
+        let mut out = Vec::with_capacity(num_layers);
+        let dequant = |w: &GpuLinearWeight| -> Result<Option<DeviceBuf>, String> {
+            match w {
+                GpuLinearWeight::Bf16(_) => Ok(None),
+                GpuLinearWeight::Q4(mat) => {
+                    let buf = DeviceBuf::alloc_bytes(mat.out_features * mat.in_features * 2)?;
+                    check_hip(
+                        unsafe {
+                            tc_dequant_q4_to_bf16(
+                                mat.qdata_buf.ptr.cast::<u8>(),
+                                mat.scales_buf.ptr.cast::<u16>(),
+                                buf.ptr.cast::<u16>(),
+                                mat.out_features as c_int,
+                                mat.in_features as c_int,
+                                ptr::null_mut(),
+                            )
+                        },
+                        "tc_dequant_q4_to_bf16(cache_top_k_mlp)",
+                    )?;
+                    Ok(Some(buf))
+                }
+            }
+        };
+        for li in 0..num_layers {
+            if li == 0 {
+                out.push((None, None));
+            } else {
+                let block = &self.blocks[start_layer + li];
+                out.push((dequant(&block.w_down)?, dequant(&block.w_gate_up)?));
+            }
+        }
+        check_hip(
+            unsafe { hipDeviceSynchronize() },
+            "hipDeviceSynchronize(cache_top_k_mlp)",
+        )?;
+        Ok(out)
+    }
+
     /// Exact batched backward projection through the LM head on GPU using an optional pre-dequantized
     /// BF16 `lm_head` cache: `d_norm_h[M, D] = d_logits[M, V] @ W_lm[V, D]`.
     pub fn lm_head_backward_rows_gpu_cached(
@@ -3406,7 +3493,7 @@ impl GpuResidentModel {
         let mut layer_indices = Vec::with_capacity(num_layers);
         let mut h_mlp_per_layer = Vec::with_capacity(num_layers);
         let mut x_mid_per_layer = Vec::with_capacity(num_layers);
-        let mut gate_up_per_layer = Vec::with_capacity(num_layers);
+        let mut d_gate_up_per_layer: Vec<Option<DeviceBuf>> = Vec::with_capacity(num_layers);
         let mut norm2_w_per_layer = Vec::with_capacity(num_layers);
         let mut h_all_bf16 = if compute_backward {
             vec![0u16; rows * d]
@@ -3420,11 +3507,6 @@ impl GpuResidentModel {
         };
         let mut mlp_tmp = if compute_backward && num_layers > 1 {
             vec![0.0f32; rows * d]
-        } else {
-            Vec::new()
-        };
-        let mut gu_tmp = if compute_backward && num_layers > 1 {
-            vec![0.0f32; rows * 2 * inter]
         } else {
             Vec::new()
         };
@@ -3447,16 +3529,29 @@ impl GpuResidentModel {
                         .zip(mlp_tmp[row_start * d..].iter())
                         .map(|(&xo, &m)| xo - m)
                         .collect();
-                    ws.d_gate_up.copy_to_f32_slice(&mut gu_tmp)?;
-                    let gu_sel = gu_tmp[row_start * 2 * inter..].to_vec();
+                    // Keep `gate_up` strictly in VRAM via fast 320 GB/s D2D copy (zero PCIe bounce!).
+                    let gu_bytes = sel_rows * 2 * inter * std::mem::size_of::<f32>();
+                    let gu_dev = DeviceBuf::alloc_bytes(gu_bytes)?;
+                    let src_ptr = unsafe {
+                        ws.d_gate_up
+                            .ptr
+                            .cast::<f32>()
+                            .add(row_start * 2 * inter) as *const c_void
+                    };
+                    check_hip(
+                        unsafe {
+                            hipMemcpy(gu_dev.ptr, src_ptr, gu_bytes, HIP_MEMCPY_DEVICE_TO_DEVICE)
+                        },
+                        "hipMemcpyD2D(gate_up_sel)",
+                    )?;
                     let mut n2w = vec![0.0f32; d];
                     self.blocks[idx].norm2_gpu.copy_to_f32_slice(&mut n2w)?;
                     x_mid_per_layer.push(x_mid);
-                    gate_up_per_layer.push(gu_sel);
+                    d_gate_up_per_layer.push(Some(gu_dev));
                     norm2_w_per_layer.push(n2w);
                 } else {
                     x_mid_per_layer.push(Vec::new());
-                    gate_up_per_layer.push(Vec::new());
+                    d_gate_up_per_layer.push(None);
                     norm2_w_per_layer.push(Vec::new());
                 }
             }
@@ -3665,7 +3760,7 @@ impl GpuResidentModel {
             layer_indices,
             h_mlp_per_layer,
             x_mid_per_layer,
-            gate_up_per_layer,
+            d_gate_up_per_layer,
             norm2_w_per_layer,
             rows: sel_rows,
             hidden_size: d,
@@ -3717,6 +3812,66 @@ impl GpuResidentModel {
             &block.w_gate_up,
             num_rows,
         )?;
+        self.finish_mlp_backward_host(block, d_x_out, x_mid, norm2_w, a_l, b_l, rank, num_rows, &mut d_h_mlp)
+    }
+
+    /// Fast VRAM-resident MLP backward using GPU-resident `gate_up_dev` and optional pre-dequantized
+    /// BF16 `(w_down, w_gate_up)` caches.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mlp_backward_gpu_dev(
+        &self,
+        gpu: &RocmBackend,
+        layer_idx: usize,
+        d_x_out: &[f32],
+        x_mid: &[f32],
+        gate_up_dev: &DeviceBuf,
+        norm2_w: &[f32],
+        cached_w_down: Option<&DeviceBuf>,
+        cached_w_gate_up: Option<&DeviceBuf>,
+        a_l: &[f32],
+        b_l: &[f32],
+        rank: usize,
+        num_rows: usize,
+    ) -> Result<Vec<f32>, String> {
+        let block = self
+            .blocks
+            .get(layer_idx)
+            .ok_or_else(|| format!("mlp_backward_gpu_dev invalid layer_idx={layer_idx}."))?;
+        let d = self.config.hidden_size;
+        if num_rows == 0
+            || d_x_out.len() != num_rows * d
+            || x_mid.len() != num_rows * d
+            || norm2_w.len() != d
+            || (rank > 0 && (a_l.len() != d * rank || b_l.len() != rank * d))
+        {
+            return Err("mlp_backward_gpu_dev input shape mismatch.".to_string());
+        }
+        let mut d_h_mlp = gpu.mlp_swiglu_chain_backward_dev_gpu(
+            d_x_out,
+            gate_up_dev,
+            &block.w_down,
+            &block.w_gate_up,
+            cached_w_down,
+            cached_w_gate_up,
+            num_rows,
+        )?;
+        self.finish_mlp_backward_host(block, d_x_out, x_mid, norm2_w, a_l, b_l, rank, num_rows, &mut d_h_mlp)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_mlp_backward_host(
+        &self,
+        block: &GpuTransformerBlock,
+        d_x_out: &[f32],
+        x_mid: &[f32],
+        norm2_w: &[f32],
+        a_l: &[f32],
+        b_l: &[f32],
+        rank: usize,
+        num_rows: usize,
+        d_h_mlp: &mut [f32],
+    ) -> Result<Vec<f32>, String> {
+        let d = self.config.hidden_size;
         if rank > 0 {
             let mut d_z = vec![0.0f32; rank];
             for r in 0..num_rows {
@@ -4063,6 +4218,7 @@ impl GpuResidentModel {
         while off < batch {
             let chunk = (batch - off).min(LM_HEAD_BATCH_CHUNK);
             let h_ptr = unsafe { ws.d_h_bf16.ptr.cast::<u16>().add(off * d) as *const c_void };
+            let argmax_ptr = unsafe { ws.d_argmax_batch.ptr.cast::<u32>().add(off) };
             gpu.linear_dev(
                 h_ptr,
                 &self.lm_head_gpu,
@@ -4076,16 +4232,16 @@ impl GpuResidentModel {
                         ws.d_logits_batch.ptr.cast::<f32>(),
                         chunk as c_int,
                         vocab as c_int,
-                        ws.d_argmax_batch.ptr.cast::<u32>(),
+                        argmax_ptr,
                         stream,
                     )
                 },
                 "tc_argmax_f32_rows(batched)",
             )?;
-            ws.d_argmax_batch
-                .copy_to_u32_slice(&mut out[off..off + chunk])?;
             off += chunk;
         }
+        // Single D2H copy for all `batch` argmax IDs (eliminates 3/4 sync stalls per step!).
+        ws.d_argmax_batch.copy_to_u32_slice(&mut out)?;
         for &id in &out {
             if id == u32::MAX {
                 return Err("NaN logit detected on GPU batched decode argmax.".to_string());
@@ -4471,13 +4627,12 @@ pub struct TopKLayerActivations {
     pub logits: Vec<f32>,
 }
 
-/// Fused GPU top-K forward + cross-entropy NLL + LM-head backward output (zero D2H logit copies!).
-#[derive(Debug, Clone)]
+/// Fused GPU top-K forward + cross-entropy NLL + LM-head backward output (zero D2H logit/gate_up copies!).
 pub struct TopKBackwardActivations {
     pub layer_indices: Vec<usize>,
     pub h_mlp_per_layer: Vec<Vec<f32>>,
     pub x_mid_per_layer: Vec<Vec<f32>>,
-    pub gate_up_per_layer: Vec<Vec<f32>>,
+    pub d_gate_up_per_layer: Vec<Option<DeviceBuf>>,
     pub norm2_w_per_layer: Vec<Vec<f32>>,
     pub rows: usize,
     pub hidden_size: usize,
