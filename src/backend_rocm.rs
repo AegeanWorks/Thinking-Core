@@ -956,9 +956,21 @@ impl RocmBackend {
             ));
         }
         let d_y_bf16: Vec<u16> = d_y.iter().map(|&v| f32_to_bf16(v)).collect();
-        let d_y_buf = DeviceBuf::alloc_bytes(d_y_bf16.len() * std::mem::size_of::<u16>())?;
+        let dy_bytes = d_y_bf16
+            .len()
+            .checked_mul(std::mem::size_of::<u16>())
+            .ok_or_else(|| "linear_transpose_bf16_gpu d_y byte overflow.".to_string())?;
+        let dx_bytes = num_rows
+            .checked_mul(in_f)
+            .and_then(|n| n.checked_mul(std::mem::size_of::<f32>()))
+            .ok_or_else(|| "linear_transpose_bf16_gpu d_x byte overflow.".to_string())?;
+        Self::ensure_scratch(&self.scratch_in, dy_bytes)?;
+        Self::ensure_scratch(&self.scratch_out, dx_bytes)?;
+        let in_guard = self.scratch_in.borrow();
+        let out_guard = self.scratch_out.borrow();
+        let d_y_buf = in_guard.as_ref().unwrap();
+        let d_x_buf = out_guard.as_ref().unwrap();
         d_y_buf.upload_u16_slice(&d_y_bf16)?;
-        let d_x_buf = DeviceBuf::alloc_bytes(num_rows * in_f * std::mem::size_of::<f32>())?;
 
         let alpha: f32 = 1.0;
         let beta: f32 = 0.0;
@@ -999,7 +1011,10 @@ impl RocmBackend {
         match w {
             GpuLinearWeight::Bf16(mat) => launch_gemm(mat.buf.ptr as *const c_void)?,
             GpuLinearWeight::Q4(mat) => {
-                let w_bytes = out_f * in_f * 2;
+                let w_bytes = out_f
+                    .checked_mul(in_f)
+                    .and_then(|n| n.checked_mul(2))
+                    .ok_or_else(|| "linear_transpose_bf16_gpu weight byte overflow.".to_string())?;
                 Self::ensure_scratch(&self.scratch_dequant_bf16, w_bytes)?;
                 let w_guard = self.scratch_dequant_bf16.borrow();
                 let d_w = w_guard.as_ref().unwrap();
@@ -3306,9 +3321,13 @@ impl GpuResidentModel {
         }
 
         let x_out = if compute_backward {
-            let mut x_all = vec![0.0f32; rows * d];
-            ws.d_x.copy_to_f32_slice(&mut x_all)?;
-            x_all[row_start * d..].to_vec()
+            if num_layers > 1 {
+                x_tmp[row_start * d..].to_vec()
+            } else {
+                let mut x_all = vec![0.0f32; rows * d];
+                ws.d_x.copy_to_f32_slice(&mut x_all)?;
+                x_all[row_start * d..].to_vec()
+            }
         } else {
             Vec::new()
         };
@@ -3353,8 +3372,14 @@ impl GpuResidentModel {
             }
         }
 
+        // Invariant: `linear_q4_dev` with `m <= 8` uses multi-row Q4 GEMM without touching `scratch_dequant_bf16`.
+        const _: () = assert!(LM_HEAD_BATCH_CHUNK <= 8);
         let max_chunk = sel_rows.min(LM_HEAD_BATCH_CHUNK);
-        let d_grad_bf16 = DeviceBuf::alloc_bytes(max_chunk * vocab * std::mem::size_of::<u16>())?;
+        let d_grad_bf16 = if compute_backward {
+            Some(DeviceBuf::alloc_bytes(max_chunk * vocab * std::mem::size_of::<u16>())?)
+        } else {
+            None
+        };
         let d_targets = DeviceBuf::alloc_bytes(max_chunk * std::mem::size_of::<i32>())?;
         let d_nll = DeviceBuf::alloc_bytes(max_chunk * std::mem::size_of::<f32>())?;
         let d_out_chunk = if compute_backward {
@@ -3407,12 +3432,15 @@ impl GpuResidentModel {
                 host_targets[k] = t as i32;
             }
             d_targets.upload_i32_slice(&host_targets[..chunk])?;
+            let grad_ptr = d_grad_bf16
+                .as_ref()
+                .map_or(ptr::null_mut(), |b| b.ptr.cast::<u16>());
             check_hip(
                 unsafe {
                     tc_cross_entropy_grad_f32_to_bf16(
                         ws.d_logits_batch.ptr.cast::<f32>(),
                         d_targets.ptr.cast::<i32>(),
-                        d_grad_bf16.ptr.cast::<u16>(),
+                        grad_ptr,
                         d_nll.ptr.cast::<f32>(),
                         chunk as c_int,
                         vocab as c_int,
@@ -3421,7 +3449,7 @@ impl GpuResidentModel {
                 },
                 "tc_cross_entropy_grad_f32_to_bf16",
             )?;
-            if let Some(ref d_out_buf) = d_out_chunk {
+            if let (Some(ref d_out_buf), Some(ref d_grad_buf)) = (&d_out_chunk, &d_grad_bf16) {
                 let w_guard = gpu.scratch_dequant_bf16.borrow();
                 let d_w_ptr = if let Some(buf) = cached_lm_head_bf16 {
                     buf.ptr as *const c_void
@@ -3444,7 +3472,7 @@ impl GpuResidentModel {
                             d_w_ptr,
                             ROCBLAS_DATATYPE_BF16_R,
                             d as c_int,
-                            d_grad_bf16.ptr as *const c_void,
+                            d_grad_buf.ptr as *const c_void,
                             ROCBLAS_DATATYPE_BF16_R,
                             vocab as c_int,
                             (&beta as *const f32).cast::<c_void>(),
@@ -3523,6 +3551,7 @@ impl GpuResidentModel {
             || x_mid.len() != num_rows * d
             || gate_up.len() != num_rows * 2 * inter
             || norm2_w.len() != d
+            || (rank > 0 && (a_l.len() != d * rank || b_l.len() != rank * d))
         {
             return Err("mlp_backward_gpu input shape mismatch.".to_string());
         }
@@ -3538,9 +3567,16 @@ impl GpuResidentModel {
             for j in 0..inter {
                 let g = gate_up[gu_off + j];
                 let u = gate_up[gu_off + inter + j];
-                let sig = 1.0 / (1.0 + (-g).exp());
-                let silu = g * sig;
-                let d_silu = sig * (1.0 + g * (1.0 - sig));
+                let (silu, d_silu) = if g.is_infinite() {
+                    if g.is_sign_positive() {
+                        (f32::INFINITY, 1.0f32)
+                    } else {
+                        (0.0f32, 0.0f32)
+                    }
+                } else {
+                    let sig = 1.0 / (1.0 + (-g).exp());
+                    (g * sig, sig * (1.0 + g * (1.0 - sig)))
+                };
                 let da = d_act[da_off + j];
                 d_gate_up[gu_off + j] = da * u * d_silu;
                 d_gate_up[gu_off + inter + j] = da * silu;
@@ -3549,7 +3585,7 @@ impl GpuResidentModel {
 
         // 3. d_h_mlp = d_gate_up @ W_gate_up ([M, d]) + LoRA_mlp backward
         let mut d_h_mlp = gpu.linear_transpose_bf16_gpu(&d_gate_up, &block.w_gate_up, num_rows)?;
-        if rank > 0 && a_l.len() == d * rank && b_l.len() == rank * d {
+        if rank > 0 {
             let mut d_z = vec![0.0f32; rank];
             for r in 0..num_rows {
                 let dy = &d_x_out[r * d..(r + 1) * d];

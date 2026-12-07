@@ -918,10 +918,16 @@ pub fn run_continuous_self_improve(
             || opts.self_play.exact_code_tasks > 0
         {
             let mut sp_opts = opts.self_play.clone();
+            let stride = opts
+                .self_play
+                .math_tasks
+                .max(opts.self_play.reasoning_tasks)
+                .max(opts.self_play.exact_code_tasks)
+                .max(1);
             sp_opts.train_math_offset = opts
                 .self_play
                 .train_math_offset
-                .wrapping_add((cycle - 1) * opts.self_play.math_tasks.max(1));
+                .wrapping_add((cycle - 1) * stride);
             sp_opts.seed = opts.self_play.seed.wrapping_add((cycle as u64) * 7919);
             let fresh = collect_train_traces(model, gpu, tok, &sp_opts)?;
             let _ = replay_buffer.merge(fresh);

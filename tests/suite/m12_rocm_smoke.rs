@@ -1325,8 +1325,14 @@ fn rocm_batched_decode_matches_sequential_decode_bit_for_bit() {
         "fused GPU CE d_norm_h mismatch: max_diff={max_diff}"
     );
 
-    // 6. Verify exact multi-layer MLP-Jacobian backward (`mlp_backward_gpu`) produces finite,
-    // non-zero gradients across `train_layers = 2` and decreases NLL on both layers.
+    // 6. Verify fused GPU CE `compute_backward == false` matches NLL without grad allocation,
+    // and verify exact multi-layer `mlp_backward_gpu` with both rank == 0 and non-zero LoRA (A, B).
+    let nll_only = model
+        .forward_top_k_ce_backward_gpu(&gpu, &x_prefix, 5, 2, targets, 1, None, false, &mut seq_caches, &mut ws)
+        .unwrap();
+    assert!((nll_only.nll_sum - ref_nll).abs() < 1e-4);
+    assert!(nll_only.d_norm_h.is_empty());
+
     let mut m2 = build_gpu_micro_model();
     m2.spawn_zero_init_expert_slot_top_half("test_2layer", 4).unwrap();
     let x_pre0 = m2
@@ -1360,6 +1366,47 @@ fn rocm_batched_decode_matches_sequential_decode_bit_for_bit() {
         .map(|(a, b)| (a - b).abs())
         .sum();
     assert!(diff_from_id > 1e-4, "mlp_backward_gpu must propagate non-trivial MLP Jacobian");
+
+    let d_h = m2.config.hidden_size;
+    let a_nz = vec![0.1f32; d_h * 4];
+    let b_nz = vec![0.05f32; 4 * d_h];
+    let d_x_mid_lora = m2
+        .mlp_backward_gpu(
+            &gpu,
+            1,
+            &acts2.d_norm_h,
+            &acts2.x_mid_per_layer[1],
+            &acts2.gate_up_per_layer[1],
+            &acts2.norm2_w_per_layer[1],
+            &a_nz,
+            &b_nz,
+            4,
+            targets.len(),
+        )
+        .unwrap();
+    assert!(d_x_mid_lora.iter().all(|v| v.is_finite()));
+    let lora_delta: f32 = d_x_mid_lora
+        .iter()
+        .zip(d_x_mid.iter())
+        .map(|(a, b)| (a - b).abs())
+        .sum();
+    assert!(lora_delta > 1e-4, "non-zero LoRA (A, B) must contribute to mlp_backward_gpu");
+    assert!(
+        m2.mlp_backward_gpu(
+            &gpu,
+            1,
+            &acts2.d_norm_h,
+            &acts2.x_mid_per_layer[1],
+            &acts2.gate_up_per_layer[1],
+            &acts2.norm2_w_per_layer[1],
+            &[0.0],
+            &b_nz,
+            4,
+            targets.len(),
+        )
+        .is_err(),
+        "mismatched LoRA (a_l, b_l) lengths with rank > 0 must fail"
+    );
 }
 
 /// Manual live 3B verified-task wave (`--ignored`): proves the full GPU loop and persistence.

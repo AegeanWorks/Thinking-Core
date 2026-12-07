@@ -539,7 +539,7 @@ pub mod rocm_eval {
         let mut caches = model.new_gpu_kv_caches(max_seq)?;
         let mut ws = GpuWorkspace::allocate(&model.config, 512)?;
         let max_batch = [
-            opts.math_count + opts.reasoning_count,
+            opts.math_count.saturating_add(opts.reasoning_count),
             opts.pair_count.saturating_mul(2),
             opts.code_count,
             anvil_tasks.len(),
@@ -549,12 +549,15 @@ pub mod rocm_eval {
         .unwrap_or(0)
         .min(8);
         let batched_max_seq = (opts.max_tokens + 768).min(1536);
-        let per_slot_bytes = model.config.num_hidden_layers
-            * 2
-            * batched_max_seq
-            * model.config.num_key_value_heads
-            * model.config.head_dim
-            * std::mem::size_of::<f32>();
+        let per_slot_bytes = model
+            .config
+            .num_hidden_layers
+            .checked_mul(2)
+            .and_then(|v| v.checked_mul(batched_max_seq))
+            .and_then(|v| v.checked_mul(model.config.num_key_value_heads))
+            .and_then(|v| v.checked_mul(model.config.head_dim))
+            .and_then(|v| v.checked_mul(std::mem::size_of::<f32>()))
+            .unwrap_or(usize::MAX);
         let headroom_bytes: usize = 384 * 1024 * 1024;
         let free_vram = crate::backend_rocm::rocm_device_info()
             .map_or(0, |info| info.free_vram_bytes);
@@ -694,30 +697,39 @@ pub mod rocm_eval {
                 }
                 rust_pending.push((task.id.to_string(), task.test_harness, resp));
             }
-            for batch in rust_pending.chunks(4) {
-                let mut handles = Vec::with_capacity(batch.len());
-                for (task_id, harness, resp) in batch {
-                    let task_id = task_id.clone();
-                    let harness = *harness;
-                    let resp = resp.clone();
+            while !rust_pending.is_empty() {
+                let take = rust_pending.len().min(4);
+                let mut handles = Vec::with_capacity(take);
+                for (task_id, harness, resp) in rust_pending.drain(..take) {
                     handles.push(std::thread::spawn(move || {
                         (task_id, verify_rust_code_sandboxed(&resp, harness))
                     }));
                 }
+                let mut first_err: Option<String> = None;
                 for handle in handles {
-                    let (task_id, ver) = handle
-                        .join()
-                        .map_err(|_| "Rust verifier worker thread panicked.".to_string())?;
-                    outcomes.push((task_id.clone(), ver.passed));
-                    if ver.passed {
-                        code_passed += 1;
-                    } else {
-                        failures.push(EvalFailure {
-                            task_id,
-                            category: "rust_code",
-                            diagnostics: ver.diagnostics,
-                        });
+                    match handle.join() {
+                        Ok((task_id, ver)) => {
+                            outcomes.push((task_id.clone(), ver.passed));
+                            if ver.passed {
+                                code_passed += 1;
+                            } else {
+                                failures.push(EvalFailure {
+                                    task_id,
+                                    category: "rust_code",
+                                    diagnostics: ver.diagnostics,
+                                });
+                            }
+                        }
+                        Err(_) => {
+                            if first_err.is_none() {
+                                first_err =
+                                    Some("Rust verifier worker thread panicked.".to_string());
+                            }
+                        }
                     }
+                }
+                if let Some(err) = first_err {
+                    return Err(err);
                 }
             }
 

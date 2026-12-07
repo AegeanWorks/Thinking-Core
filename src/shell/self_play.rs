@@ -210,12 +210,13 @@ pub mod rocm_self_play {
             }
         }
 
-        // 2. Train-split Rust coding tasks.
-        for (ti, task) in rust_tasks_for_split(EvalSplit::Train)
-            .into_iter()
-            .take(opts.rust_tasks)
-            .enumerate()
-        {
+        // 2. Train-split Rust coding tasks (rotated by offset across cycles).
+        let mut train_rust = rust_tasks_for_split(EvalSplit::Train);
+        if !train_rust.is_empty() {
+            let rot = opts.train_math_offset % train_rust.len();
+            train_rust.rotate_left(rot);
+        }
+        for (ti, task) in train_rust.into_iter().take(opts.rust_tasks).enumerate() {
             let formatted = format_smollm3_chat(None, task.prompt, opts.think);
             let mut win: Option<String> = None;
             let mut lose: Option<String> = None;
@@ -271,6 +272,11 @@ pub mod rocm_self_play {
                 top_p: 1.0,
                 seed: opts.seed ^ 0x5A5A_0000 ^ (ti as u64),
             };
+            let exact_max_tok = if opts.think {
+                opts.max_tokens
+            } else {
+                opts.max_tokens.min(64)
+            };
             let reply = sample_reply(
                 model,
                 gpu,
@@ -279,7 +285,7 @@ pub mod rocm_self_play {
                 &mut ws,
                 &mut graph,
                 &formatted,
-                opts.max_tokens.min(64),
+                exact_max_tok,
                 &params,
                 eos,
             )?;

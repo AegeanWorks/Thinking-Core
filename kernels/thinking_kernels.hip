@@ -1210,18 +1210,29 @@ __global__ void k_cross_entropy_grad_f32_to_bf16(
     int row = blockIdx.x;
     int tid = threadIdx.x;
     const float* l_row = logits + static_cast<size_t>(row) * vocab;
-    uint16_t* g_row = grad_bf16 + static_cast<size_t>(row) * vocab;
+    uint16_t* g_row = grad_bf16 ? (grad_bf16 + static_cast<size_t>(row) * vocab) : nullptr;
+    int tgt = targets[row];
+    if (tgt < 0 || tgt >= vocab) {
+        if (tid == 0) out_nll[row] = 0.0f;
+        if (g_row != nullptr) {
+            for (int j = tid; j < vocab; j += blockDim.x) g_row[j] = 0u;
+        }
+        return;
+    }
 
-    float max_val = -1e30f;
+    float max_val = -INFINITY;
     for (int j = tid; j < vocab; j += blockDim.x) {
         float v = l_row[j];
-        if (v > max_val) max_val = v;
+        if (isnan(v) || v > max_val) max_val = v;
     }
     smem[tid] = max_val;
     __syncthreads();
     for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
-        if (tid < stride && smem[tid + stride] > smem[tid]) {
-            smem[tid] = smem[tid + stride];
+        if (tid < stride) {
+            float b = smem[tid + stride];
+            if (isnan(b) || (!isnan(smem[tid]) && b > smem[tid])) {
+                smem[tid] = b;
+            }
         }
         __syncthreads();
     }
@@ -1240,18 +1251,19 @@ __global__ void k_cross_entropy_grad_f32_to_bf16(
         }
         __syncthreads();
     }
-    sum_exp = fmaxf(smem[0], 1e-30f);
+    float s_raw = smem[0];
+    sum_exp = isnan(s_raw) ? s_raw : fmaxf(s_raw, 1e-30f);
     float inv_sum = 1.0f / sum_exp;
-    int tgt = targets[row];
     if (tid == 0) {
-        float t_logit = (tgt >= 0 && tgt < vocab) ? l_row[tgt] : max_val;
-        out_nll[row] = -(t_logit - max_val - logf(sum_exp));
+        out_nll[row] = -(l_row[tgt] - max_val - logf(sum_exp));
     }
 
-    for (int j = tid; j < vocab; j += blockDim.x) {
-        float p = expf(l_row[j] - max_val) * inv_sum;
-        float g = (j == tgt) ? (p - 1.0f) : p;
-        g_row[j] = f32_to_bf16_rn(g);
+    if (g_row != nullptr) {
+        for (int j = tid; j < vocab; j += blockDim.x) {
+            float p = expf(l_row[j] - max_val) * inv_sum;
+            float g = (j == tgt) ? (p - 1.0f) : p;
+            g_row[j] = f32_to_bf16_rn(g);
+        }
     }
 }
 
@@ -1266,8 +1278,8 @@ int tc_cross_entropy_grad_f32_to_bf16(
     int vocab,
     void* stream_ptr
 ) {
-    if (rows <= 0) return 0;
-    if (vocab <= 0) return static_cast<int>(hipErrorInvalidValue);
+    if (rows == 0) return 0;
+    if (rows < 0 || vocab <= 0) return static_cast<int>(hipErrorInvalidValue);
     hipStream_t s = static_cast<hipStream_t>(stream_ptr);
     hipLaunchKernelGGL(
         k_cross_entropy_grad_f32_to_bf16,

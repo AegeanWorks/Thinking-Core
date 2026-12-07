@@ -140,6 +140,13 @@ pub fn reasoning_puzzles_for_split(
     offset: usize,
     count: usize,
 ) -> Vec<ProceduralPuzzle> {
+    if split == EvalSplit::AllHeldOut {
+        let locked_n = count / 2;
+        let val_n = count - locked_n;
+        let mut out = reasoning_puzzles_for_split(EvalSplit::Validation, offset, val_n);
+        out.extend(reasoning_puzzles_for_split(EvalSplit::LockedTest, offset, locked_n));
+        return out;
+    }
     const BAND: u64 = 10_000;
     let base: u64 = match split {
         EvalSplit::Train => 200_000,
@@ -154,8 +161,8 @@ pub fn reasoning_puzzles_for_split(
             let h2 = h1.wrapping_mul(6364136223846793005).wrapping_add(1);
             let (prompt, exact_answer) = match seed % 5 {
                 0 => {
-                    // Family 0: Multi-step linear inventory / rate word problem.
-                    let start = ((h1 % 40) + 20) as i64;
+                    // Family 0: Multi-step linear inventory / rate word problem (always non-negative).
+                    let start = ((h1 % 40) + 45) as i64;
                     let ship = (((h1 >> 8) % 7) + 3) as i64;
                     let arrive = (((h1 >> 16) % 9) + 4) as i64;
                     let days = (((h2 >> 8) % 6) + 3) as i64;
@@ -293,6 +300,7 @@ pub fn exact_code_tasks_for_train_offset(offset: usize, count: usize) -> Vec<Ext
     (0..count)
         .map(|i| {
             let seed = (offset as u64).wrapping_add(i as u64);
+            let q = seed / 20;
             let a = ((seed.wrapping_mul(17).wrapping_add(3)) % 9 + 2) as i64;
             let b = ((seed.wrapping_mul(31).wrapping_add(5)) % 8 + 2) as i64;
             let c = ((seed.wrapping_mul(13).wrapping_add(7)) % 11) as i64;
@@ -318,7 +326,7 @@ pub fn exact_code_tasks_for_train_offset(offset: usize, count: usize) -> Vec<Ext
                     a.min(b).to_string(),
                 ),
                 3 => {
-                    let v = if (seed / 16).is_multiple_of(2) { a } else { -b };
+                    let v = if q.is_multiple_of(2) { a } else { -b };
                     (
                         format!(
                             "Read this JavaScript function:\n\n```js\nfunction isPositive(v) {{ return v > 0; }}\n```\n\nWhat does isPositive({v}) return? Reply with only the value."
@@ -327,8 +335,8 @@ pub fn exact_code_tasks_for_train_offset(offset: usize, count: usize) -> Vec<Ext
                     )
                 }
                 4 => {
-                    let wa = WORDS_A[(seed as usize) % WORDS_A.len()];
-                    let wb = WORDS_B[((seed / 16) as usize) % WORDS_B.len()];
+                    let wa = WORDS_A[(q as usize) % WORDS_A.len()];
+                    let wb = WORDS_B[((q / 6) as usize) % WORDS_B.len()];
                     (
                         format!(
                             "Read this JavaScript function:\n\n```js\nfunction concatPair(a, b) {{ return a + \"-\" + b; }}\n```\n\nWhat does concatPair(\"{wa}\", \"{wb}\") return? Reply with only the value."
@@ -337,7 +345,7 @@ pub fn exact_code_tasks_for_train_offset(offset: usize, count: usize) -> Vec<Ext
                     )
                 }
                 5 => {
-                    let len = (seed % 5 + 2) as usize;
+                    let len = (q % 5 + 2) as usize;
                     let elems: Vec<String> = (0..len).map(|k| ((a as usize) + k).to_string()).collect();
                     (
                         format!(
@@ -361,7 +369,7 @@ pub fn exact_code_tasks_for_train_offset(offset: usize, count: usize) -> Vec<Ext
                     (3 * a).to_string(),
                 ),
                 8 => {
-                    let n = (seed % 5 + 2) as i64;
+                    let n = (q % 5 + 2) as i64;
                     let mut acc = 0i64;
                     for k in 1..=n {
                         acc += 2 * k;
@@ -374,7 +382,7 @@ pub fn exact_code_tasks_for_train_offset(offset: usize, count: usize) -> Vec<Ext
                     )
                 }
                 9 => {
-                    let wa = WORDS_A[(seed as usize) % WORDS_A.len()];
+                    let wa = WORDS_A[(q as usize) % WORDS_A.len()];
                     let rev: String = wa.chars().rev().collect();
                     (
                         format!(
@@ -384,7 +392,7 @@ pub fn exact_code_tasks_for_train_offset(offset: usize, count: usize) -> Vec<Ext
                     )
                 }
                 10 => {
-                    let wa = WORDS_A[(seed as usize) % WORDS_A.len()];
+                    let wa = WORDS_A[(q as usize) % WORDS_A.len()];
                     (
                         format!(
                             "Read this JavaScript function:\n\n```js\nfunction shoutWord(w) {{ return w.toUpperCase(); }}\n```\n\nWhat does shoutWord(\"{wa}\") return? Reply with only the value."
@@ -424,7 +432,7 @@ pub fn exact_code_tasks_for_train_offset(offset: usize, count: usize) -> Vec<Ext
                     )
                 }
                 14 => {
-                    let wa = WORDS_A[(seed as usize) % WORDS_A.len()];
+                    let wa = WORDS_A[(q as usize) % WORDS_A.len()];
                     let first = wa.chars().next().unwrap_or('a');
                     (
                         format!(
@@ -486,7 +494,7 @@ pub fn exact_code_tasks_for_train_offset(offset: usize, count: usize) -> Vec<Ext
                     )
                 }
                 _ => {
-                    let key = if seed.is_multiple_of(2) { "alpha" } else { "beta" };
+                    let key = if q.is_multiple_of(2) { "alpha" } else { "beta" };
                     let ans = if key == "alpha" { a } else { b };
                     (
                         format!(

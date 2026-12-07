@@ -1889,7 +1889,7 @@ fn main() -> ExitCode {
                         i += 1;
                     }
                     other => {
-                        eprintln!("Error: unrecognized or unexpected argument '{other}'.\nWhy: 'self-improve' rejects unknown flags and extra positional args.\nFix: run 'thinking-core --help' for valid 'self-improve' options.");
+                        eprintln!("Error: unrecognized or unexpected argument '{other}'.\nWhy: 'self-improve' rejects unknown flags and extra positional args.\nFix: valid flags are --cycles, --quant, --think, --no-think, --experts, --baseline, --suite, --load-traces, --save-traces, --save-candidate, --train-math, --train-reasoning, --train-offset, --train-code, --train-exact, --samples, --steps, --train-layers, --rank, --lr, --cpo-beta, --cpo-gamma, --sft-weight, --eval-math, --eval-reasoning, --eval-pairs, --eval-code, --eval-anvil, --max-tokens, --alpha, --comparisons, --kl-budget, --json.");
                         return ExitCode::from(2);
                     }
                 }

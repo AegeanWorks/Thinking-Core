@@ -300,7 +300,7 @@ mod tests { use super::*; #[test] fn t() { assert_eq!(partition_parity(&[3, 2, 5
 mod tests { use super::*; #[test] fn t() { assert_eq!(mode_byte(b"bbcaa"), Some(b'a')); assert_eq!(mode_byte(b""), None); } }"#,
         },
         RustCodeTask {
-            id: "rust-rotate-right",
+            id: "rust-rotate-vec-right",
             prompt: "Write a Rust function `pub fn rotate_vec_right(nums: &[i32], k: usize) -> Vec<i32>` returning a new Vec rotated right by `k` positions (handling `k >= nums.len()` and empty slices). Reply with only the Rust code.",
             test_harness: r#"#[cfg(test)]
 mod tests { use super::*; #[test] fn t() { assert_eq!(rotate_vec_right(&[1, 2, 3, 4, 5], 7), vec![4, 5, 1, 2, 3]); assert_eq!(rotate_vec_right(&[], 3), vec![]); } }"#,
@@ -338,7 +338,7 @@ mod tests { use super::*; #[test] fn t() { let mut c = Counter::new(5); c.inc(3)
     ]
 }
 
-/// Disjoint 10-task locked test suite touched ONLY at milestone promotion.
+/// Disjoint 20-task locked test suite touched ONLY at milestone promotion.
 pub fn locked_test_rust_tasks() -> Vec<RustCodeTask> {
     vec![
         RustCodeTask {
@@ -464,7 +464,7 @@ mod tests { use super::*; #[test] fn t() { assert_eq!(word_byte_lens("  rust  is
     ]
 }
 
-/// Disjoint 8-task training suite strictly for Milestone 3 self-play (never in val/test).
+/// Disjoint 34-task training suite strictly for self-play/distillation (never in val/test).
 pub fn train_rust_tasks() -> Vec<RustCodeTask> {
     vec![
         RustCodeTask {
@@ -704,7 +704,7 @@ pub fn train_rust_reference_solution(task_id: &str) -> Option<&'static str> {
         "train-rust-count-words" => Some("pub fn word_count(s: &str) -> usize { s.split_whitespace().count() }"),
         "train-rust-index-of-max" => Some("pub fn argmax(nums: &[i32]) -> Option<usize> { let mut best = 0usize; if nums.is_empty() { return None; } for (i, &x) in nums.iter().enumerate() { if x > nums[best] { best = i; } } Some(best) }"),
         "train-rust-chunk-max" => Some("pub fn chunk_max(nums: &[i32], size: usize) -> Vec<i32> { if size == 0 { return vec![]; } nums.chunks(size).filter_map(|c| c.iter().copied().max()).collect() }"),
-        "train-rust-count-freq-map" => Some("pub fn most_common_i32(nums: &[i32]) -> Option<i32> { let mut m = std::collections::BTreeMap::new(); for &x in nums { *m.entry(x).or_insert(0usize) += 1; } m.into_iter().fold(None, |best, (k, v)| match best { None => Some((k, v)), Some((bk, bv)) if v > bv => Some((k, v)), other => other }).map(|(k, _)| k) }"),
+        "train-rust-count-freq-map" => Some("pub fn most_common_i32(nums: &[i32]) -> Option<i32> { let mut m = std::collections::BTreeMap::new(); for &x in nums { *m.entry(x).or_insert(0usize) += 1; } m.into_iter().fold(None, |best, (k, v)| match best { None => Some((k, v)), Some((_, bv)) if v > bv => Some((k, v)), other => other }).map(|(k, _)| k) }"),
         "train-rust-sort-pairs-first" => Some("pub fn sort_pairs(mut pairs: Vec<(i32, i32)>) -> Vec<(i32, i32)> { pairs.sort(); pairs }"),
         "train-rust-u64-digit-sum" => Some("pub fn digit_sum_u64(mut n: u64) -> u64 { let mut s = 0; while n > 0 { s += n % 10; n /= 10; } s }"),
         "train-rust-parse-int-list" => Some("pub fn parse_ws_ints(s: &str) -> Option<Vec<i32>> { s.split_whitespace().map(|t| t.parse::<i32>().ok()).collect() }"),

@@ -209,6 +209,9 @@ fn wilson_newcombe_bonferroni_three_way_splits_and_jsonl_suite_parser() {
     let s_train: HashSet<_> = r_train.iter().map(|t| t.id).collect();
     let s_val: HashSet<_> = r_val.iter().map(|t| t.id).collect();
     let s_test: HashSet<_> = r_test.iter().map(|t| t.id).collect();
+    assert_eq!(s_train.len(), r_train.len(), "Duplicate task ID in Train Rust suite");
+    assert_eq!(s_val.len(), r_val.len(), "Duplicate task ID in Validation Rust suite");
+    assert_eq!(s_test.len(), r_test.len(), "Duplicate task ID in LockedTest Rust suite");
     assert!(s_train.is_disjoint(&s_val) && s_train.is_disjoint(&s_test) && s_val.is_disjoint(&s_test));
 
     // String-aware JSONL parser with escaped quotes, newlines, and braces inside Rust harness
@@ -316,28 +319,42 @@ fn audit_regressions_mcnemar_benchmark_and_rust_extraction() {
     let max_off_batch = math_puzzles_for_train_offset(usize::MAX, 5);
     assert_eq!(max_off_batch.len(), 5);
 
-    // 8. Train-only exact-value code-reading tasks are deterministic and 100% disjoint from Anvil.
+    // 8. Train-only exact-value code-reading tasks are deterministic, non-degenerate, and disjoint from Anvil.
     use thinking_core::eval::benchmark::{
         exact_code_tasks_for_train_offset, reasoning_puzzles_for_split,
     };
-    let train_exact = exact_code_tasks_for_train_offset(0, 40);
-    assert_eq!(train_exact.len(), 40);
-    assert_eq!(train_exact, exact_code_tasks_for_train_offset(0, 40));
+    let train_exact = exact_code_tasks_for_train_offset(0, 100);
+    assert_eq!(train_exact.len(), 100);
+    assert_eq!(train_exact[..40], exact_code_tasks_for_train_offset(0, 40)[..]);
     for t in &train_exact {
         assert!(!v_ids.contains(t.id.as_str()));
         assert!(!t_ids.contains(t.id.as_str()));
         assert!(!t.expected.is_empty());
     }
+    // Verify arms 5 (listLen), 8 (sumDoubles), and 19 (lookupVal) vary across cycles (non-degenerate).
+    let arm5_vals: HashSet<_> = (0..5).map(|k| train_exact[k * 20 + 5].expected.as_str()).collect();
+    let arm8_vals: HashSet<_> = (0..5).map(|k| train_exact[k * 20 + 8].expected.as_str()).collect();
+    let arm19_alpha = (0..5).any(|k| train_exact[k * 20 + 19].prompt.contains("\"alpha\""));
+    let arm19_beta = (0..5).any(|k| train_exact[k * 20 + 19].prompt.contains("\"beta\""));
+    assert!(arm5_vals.len() >= 3, "arm 5 (listLen) collapsed: {arm5_vals:?}");
+    assert!(arm8_vals.len() >= 3, "arm 8 (sumDoubles) collapsed: {arm8_vals:?}");
+    assert!(arm19_alpha && arm19_beta, "arm 19 (lookupVal) must vary between alpha and beta");
 
-    // 9. 5-family procedural reasoning suite is deterministic and 100% disjoint across 3 splits.
-    let reas_tr = reasoning_puzzles_for_split(EvalSplit::Train, 0, 25);
-    let reas_va = reasoning_puzzles_for_split(EvalSplit::Validation, 0, 25);
-    let reas_te = reasoning_puzzles_for_split(EvalSplit::LockedTest, 0, 25);
-    assert_eq!(reas_tr, reasoning_puzzles_for_split(EvalSplit::Train, 0, 25));
+    // 9. 5-family procedural reasoning suite is deterministic, non-negative, and disjoint across splits.
+    let reas_tr = reasoning_puzzles_for_split(EvalSplit::Train, 0, 50);
+    let reas_va = reasoning_puzzles_for_split(EvalSplit::Validation, 0, 50);
+    let reas_te = reasoning_puzzles_for_split(EvalSplit::LockedTest, 0, 50);
+    let reas_all = reasoning_puzzles_for_split(EvalSplit::AllHeldOut, 0, 20);
+    assert_eq!(reas_tr, reasoning_puzzles_for_split(EvalSplit::Train, 0, 50));
     let r_tr_ids: HashSet<_> = reas_tr.iter().map(|p| p.task.id.as_str()).collect();
     let r_va_ids: HashSet<_> = reas_va.iter().map(|p| p.task.id.as_str()).collect();
     let r_te_ids: HashSet<_> = reas_te.iter().map(|p| p.task.id.as_str()).collect();
     assert!(r_tr_ids.is_disjoint(&r_va_ids) && r_tr_ids.is_disjoint(&r_te_ids) && r_va_ids.is_disjoint(&r_te_ids));
+    assert!(reas_all.iter().any(|p| r_va_ids.contains(p.task.id.as_str())));
+    assert!(reas_all.iter().any(|p| r_te_ids.contains(p.task.id.as_str())));
+    for p in reas_tr.iter().chain(reas_va.iter()).chain(reas_te.iter()) {
+        assert!(p.exact_answer >= 0, "reasoning puzzle '{}' had negative answer {}", p.task.id, p.exact_answer);
+    }
     assert!(reas_tr.iter().any(|p| p.task.prompt.contains("depot")));
     assert!(reas_tr.iter().any(|p| p.task.prompt.contains("mod")));
     assert!(reas_tr.iter().any(|p| p.task.prompt.contains("Repeat")));
