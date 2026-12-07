@@ -926,19 +926,15 @@ pub mod rocm_eval {
         gpu.release_scratch();
         let mut caches = model.new_gpu_kv_caches(max_seq)?;
         let mut ws = GpuWorkspace::allocate(&model.config, 512)?;
-        let max_batch = [
-            opts.math_count.saturating_add(opts.reasoning_count),
-            opts.pair_count.saturating_mul(2),
-            opts.code_count,
-            opts.polyglot_count,
-            opts.repo_count,
-            opts.context_count,
-            anvil_tasks.len(),
-        ]
-        .into_iter()
-        .max()
-        .unwrap_or(0)
-        .min(32);
+        let std_pool_len = opts
+            .math_count
+            .saturating_add(opts.reasoning_count)
+            .saturating_add(opts.pair_count.saturating_mul(2))
+            .saturating_add(opts.code_count)
+            .saturating_add(opts.polyglot_count)
+            .saturating_add(opts.repo_count);
+        let short_pool_len = opts.context_count.saturating_add(anvil_tasks.len());
+        let max_batch = std_pool_len.max(short_pool_len).min(32);
         let batched_max_seq = (opts.max_tokens + 768).min(1536);
         let per_slot_bytes = model
             .config
@@ -1025,12 +1021,37 @@ pub mod rocm_eval {
             let (_, probe_toks, probe_secs) = ctx.generate_no_pld(&probe_prompt, 128)?;
             let pure_tps = probe_toks as f64 / probe_secs;
 
-            // 2. Held-out procedural math puzzles (batched B=8 decode).
-            let math_prompts: Vec<String> = puzzles
-                .iter()
-                .map(|p| format_smollm3_chat(None, &p.task.prompt, opts.think))
-                .collect();
-            let math_res = ctx.generate_batch(&math_prompts, opts.max_tokens, &batched_caches, &d_batch_pos)?;
+            // 2-4a1c. Mega-batch ALL standard-budget prompts (math + pairs + rust + polyglot + mini-repo)
+            //         into one active-compacted B<=32 decode pass so no small category underfills the GPU!
+            let n_math = puzzles.len();
+            let n_pair_prompts = pairs.len() * 2;
+            let n_rust = rust_tasks.len();
+            let n_poly = polyglot_tasks.len();
+            let n_repo = repo_tasks.len();
+            let mut std_prompts =
+                Vec::with_capacity(n_math + n_pair_prompts + n_rust + n_poly + n_repo);
+            for p in &puzzles {
+                std_prompts.push(format_smollm3_chat(None, &p.task.prompt, opts.think));
+            }
+            for (a, b) in &pairs {
+                std_prompts.push(format_smollm3_chat(None, &a.task.prompt, opts.think));
+                std_prompts.push(format_smollm3_chat(None, &b.task.prompt, opts.think));
+            }
+            for t in &rust_tasks {
+                std_prompts.push(format_smollm3_chat(None, t.prompt, opts.think));
+            }
+            for t in &polyglot_tasks {
+                std_prompts.push(format_smollm3_chat(None, t.prompt, opts.think));
+            }
+            for t in &repo_tasks {
+                std_prompts.push(format_smollm3_chat(None, t.prompt, opts.think));
+            }
+            let mut std_res = ctx
+                .generate_batch(&std_prompts, opts.max_tokens, &batched_caches, &d_batch_pos)?
+                .into_iter();
+
+            // 2. Verify held-out procedural math & reasoning puzzles.
+            let math_res: Vec<_> = std_res.by_ref().take(n_math).collect();
             for (p, (resp, n, s)) in puzzles.iter().zip(math_res) {
                 total_toks += n;
                 total_secs += s;
@@ -1050,13 +1071,8 @@ pub mod rocm_eval {
                 }
             }
 
-            // 3. Held-out counterfactual boundary pairs (< vs <=, batched B=8 decode).
-            let mut pair_prompts = Vec::with_capacity(pairs.len() * 2);
-            for (a, b) in &pairs {
-                pair_prompts.push(format_smollm3_chat(None, &a.task.prompt, opts.think));
-                pair_prompts.push(format_smollm3_chat(None, &b.task.prompt, opts.think));
-            }
-            let pair_res = ctx.generate_batch(&pair_prompts, opts.max_tokens, &batched_caches, &d_batch_pos)?;
+            // 3. Verify held-out counterfactual boundary pairs.
+            let pair_res: Vec<_> = std_res.by_ref().take(n_pair_prompts).collect();
             for ((a, b), pair_chunk) in pairs.iter().zip(pair_res.as_chunks::<2>().0) {
                 let (ref ra, na, sa) = pair_chunk[0];
                 let (ref rb, nb, sb) = pair_chunk[1];
@@ -1084,12 +1100,8 @@ pub mod rocm_eval {
                 }
             }
 
-            // 4. Held-out Rust coding tasks: batched B=8 GPU decode + bounded (<=4) parallel `rustc`.
-            let rust_prompts: Vec<String> = rust_tasks
-                .iter()
-                .map(|t| format_smollm3_chat(None, t.prompt, opts.think))
-                .collect();
-            let rust_res = ctx.generate_batch(&rust_prompts, opts.max_tokens, &batched_caches, &d_batch_pos)?;
+            // 4. Verify held-out Rust coding tasks (bounded <=2 parallel `rustc`).
+            let rust_res: Vec<_> = std_res.by_ref().take(n_rust).collect();
             let mut rust_pending = Vec::with_capacity(rust_tasks.len());
             for (task, (resp, n, s)) in rust_tasks.iter().zip(rust_res) {
                 total_toks += n;
@@ -1135,15 +1147,10 @@ pub mod rocm_eval {
                 }
             }
 
-            // 4a. Held-out Polyglot coding tasks (Python, C++20, structural HTML: B=8 decode + <=4 parallel verify).
+            // 4a. Verify held-out Polyglot coding tasks (bounded <=4 parallel verify).
             let mut poly_failed_attempts: Vec<(usize, String, String)> = Vec::new();
+            let poly_res: Vec<_> = std_res.by_ref().take(n_poly).collect();
             if !polyglot_tasks.is_empty() {
-                let poly_prompts: Vec<String> = polyglot_tasks
-                    .iter()
-                    .map(|t| format_smollm3_chat(None, t.prompt, opts.think))
-                    .collect();
-                let poly_res =
-                    ctx.generate_batch(&poly_prompts, opts.max_tokens, &batched_caches, &d_batch_pos)?;
                 let mut poly_pending = Vec::with_capacity(polyglot_tasks.len());
                 for (idx, (task, (resp, n, s))) in polyglot_tasks.iter().zip(poly_res).enumerate() {
                     total_toks += n;
@@ -1251,18 +1258,9 @@ pub mod rocm_eval {
                 }
             }
 
-            // 4a1c. Localized multi-file mini-repo fault-localization & patch tasks (B=32 decode + <=4 parallel verify).
+            // 4a1c. Verify localized multi-file mini-repo tasks (<=4 parallel verify).
+            let repo_res: Vec<_> = std_res.by_ref().take(n_repo).collect();
             if !repo_tasks.is_empty() {
-                let repo_prompts: Vec<String> = repo_tasks
-                    .iter()
-                    .map(|t| format_smollm3_chat(None, t.prompt, opts.think))
-                    .collect();
-                let repo_res = ctx.generate_batch(
-                    &repo_prompts,
-                    opts.max_tokens,
-                    &batched_caches,
-                    &d_batch_pos,
-                )?;
                 let mut repo_pending = Vec::with_capacity(repo_tasks.len());
                 for (task, (resp, n, s)) in repo_tasks.iter().zip(repo_res) {
                     total_toks += n;
@@ -1297,23 +1295,25 @@ pub mod rocm_eval {
                 }
             }
 
-            // 4a2. Procedural context-retrieval / needle-in-a-haystack tasks (B=8 decode, short exact answer).
+            // 4a2-4b. Mega-batch ALL short-answer prompts (context + Anvil) in one B<=32 pass!
+            let short_max_tok = if opts.think {
+                opts.max_tokens
+            } else {
+                opts.max_tokens.min(64)
+            };
+            let n_ctx = context_tasks.len();
+            let mut short_prompts = Vec::with_capacity(n_ctx + anvil_tasks.len());
+            for t in &context_tasks {
+                short_prompts.push(format_smollm3_chat(None, &t.prompt, opts.think));
+            }
+            for t in &anvil_tasks {
+                short_prompts.push(format_smollm3_chat(None, &t.prompt, opts.think));
+            }
+            let mut short_res = ctx
+                .generate_batch(&short_prompts, short_max_tok, &batched_caches, &d_batch_pos)?
+                .into_iter();
+            let ctx_res: Vec<_> = short_res.by_ref().take(n_ctx).collect();
             if !context_tasks.is_empty() {
-                let ctx_max_tok = if opts.think {
-                    opts.max_tokens
-                } else {
-                    opts.max_tokens.min(64)
-                };
-                let ctx_prompts: Vec<String> = context_tasks
-                    .iter()
-                    .map(|t| format_smollm3_chat(None, &t.prompt, opts.think))
-                    .collect();
-                let ctx_res = ctx.generate_batch(
-                    &ctx_prompts,
-                    ctx_max_tok,
-                    &batched_caches,
-                    &d_batch_pos,
-                )?;
                 for (task, (resp, n, s)) in context_tasks.iter().zip(ctx_res) {
                     total_toks += n;
                     total_secs += s;
@@ -1337,17 +1337,8 @@ pub mod rocm_eval {
                 }
             }
 
-            // 4b. Built-in Anvil tasks (batched B=8 for short prompts, chunked sequential for 16K).
-            let anvil_max_tok = if opts.think {
-                opts.max_tokens
-            } else {
-                opts.max_tokens.min(64)
-            };
-            let anvil_prompts: Vec<String> = anvil_tasks
-                .iter()
-                .map(|t| format_smollm3_chat(None, &t.prompt, opts.think))
-                .collect();
-            let anvil_res = ctx.generate_batch(&anvil_prompts, anvil_max_tok, &batched_caches, &d_batch_pos)?;
+            // 4b. Verify built-in Anvil tasks.
+            let anvil_res: Vec<_> = short_res.collect();
             for (task, (resp, n, s)) in anvil_tasks.iter().zip(anvil_res) {
                 total_toks += n;
                 total_secs += s;

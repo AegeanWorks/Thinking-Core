@@ -4094,6 +4094,246 @@ impl GpuResidentModel {
         Ok(out)
     }
 
+    /// Active-compacted batched GPU decode returning `[batch, vocab]` f32 logits (for batched
+    /// top-p/temperature sampling in `self_play.rs`, `batch <= LM_HEAD_BATCH_CHUNK`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_batched_decode_logits_slots_gpu(
+        &mut self,
+        gpu: &RocmBackend,
+        token_ids: &[u32],
+        positions: &[i32],
+        slot_ids: Option<&[i32]>,
+        batched_caches: &[GpuBatchedLayerKvCache],
+        d_batch_pos: &DeviceBuf,
+        d_slot_ids: Option<&DeviceBuf>,
+        ws: &mut GpuWorkspace,
+    ) -> Result<Vec<f32>, String> {
+        let batch = token_ids.len();
+        if batch == 0 || batch > LM_HEAD_BATCH_CHUNK || positions.len() != batch {
+            return Err(format!(
+                "Invalid batched logits decode size: tokens={batch}, positions={}, max={LM_HEAD_BATCH_CHUNK}.",
+                positions.len()
+            ));
+        }
+        let d = self.config.hidden_size;
+        let q_dim = self.config.num_attention_heads * self.config.head_dim;
+        let inter = self.config.intermediate_size;
+        let vocab = self.config.vocab_size;
+
+        ws.ensure_rows(&self.config, batch)?;
+        let emb = self.embed_token_ids(token_ids)?;
+        ws.d_x.upload_f32_slice(&emb)?;
+        d_batch_pos.upload_i32_slice(positions)?;
+        let d_slot_ptr: *const i32 = match (slot_ids, d_slot_ids) {
+            (Some(sids), Some(buf)) => {
+                buf.upload_i32_slice(sids)?;
+                buf.ptr.cast::<i32>()
+            }
+            _ => ptr::null(),
+        };
+        let stream: HipStream = ptr::null_mut();
+
+        for (block, bcache) in self.blocks.iter_mut().zip(batched_caches.iter()) {
+            check_hip(
+                unsafe {
+                    tc_rms_norm_f32_to_bf16(
+                        ws.d_x.ptr.cast::<f32>(),
+                        block.norm1_gpu.ptr.cast::<f32>(),
+                        ws.d_h_bf16.ptr.cast::<u16>(),
+                        batch as c_int,
+                        d as c_int,
+                        block.rms_norm_eps,
+                        stream,
+                    )
+                },
+                "tc_rms_norm_f32_to_bf16(batched_sample_n1)",
+            )?;
+            gpu.linear_dev(
+                ws.d_h_bf16.ptr as *const c_void,
+                &block.w_qkv,
+                ws.d_qkv.ptr,
+                batch,
+                stream,
+            )?;
+            let q_target = ExpertDeltaTarget {
+                d_in_bf16: &ws.d_h_bf16,
+                d_target_f32: &ws.d_qkv,
+                target_stride: q_dim + 2 * bcache.kv_dim,
+                dims: ExpertDeltaDims { rows: batch, in_dim: d, out_dim: q_dim },
+            };
+            apply_gpu_expert_delta(
+                &mut block.q_experts,
+                &mut block.gpu_experts.q,
+                gpu,
+                q_target,
+                ws,
+                stream,
+            )?;
+            check_hip(
+                unsafe {
+                    tc_split_qkv_rope_append_kv_batched(
+                        ws.d_qkv.ptr.cast::<f32>(),
+                        ws.d_q.ptr.cast::<f32>(),
+                        bcache.k_buf.ptr.cast::<f32>(),
+                        bcache.v_buf.ptr.cast::<f32>(),
+                        batch as c_int,
+                        bcache.max_seq as c_int,
+                        block.num_q_heads as c_int,
+                        block.num_kv_heads as c_int,
+                        block.head_dim as c_int,
+                        d_batch_pos.ptr.cast::<i32>(),
+                        d_slot_ptr,
+                        i32::from(block.use_rope),
+                        block.rope_theta,
+                        stream,
+                    )
+                },
+                "tc_split_qkv_rope_append_kv_batched(sample)",
+            )?;
+            check_hip(
+                unsafe {
+                    tc_gqa_sdpa_f32_to_bf16_batched(
+                        ws.d_q.ptr.cast::<f32>(),
+                        bcache.k_buf.ptr.cast::<f32>(),
+                        bcache.v_buf.ptr.cast::<f32>(),
+                        ws.d_attn_bf16.ptr.cast::<u16>(),
+                        batch as c_int,
+                        bcache.max_seq as c_int,
+                        d_batch_pos.ptr.cast::<i32>(),
+                        d_slot_ptr,
+                        block.num_q_heads as c_int,
+                        block.num_kv_heads as c_int,
+                        block.head_dim as c_int,
+                        stream,
+                    )
+                },
+                "tc_gqa_sdpa_f32_to_bf16_batched(sample)",
+            )?;
+            gpu.linear_dev(
+                ws.d_attn_bf16.ptr as *const c_void,
+                &block.w_o,
+                ws.d_o.ptr,
+                batch,
+                stream,
+            )?;
+            let o_target = ExpertDeltaTarget {
+                d_in_bf16: &ws.d_attn_bf16,
+                d_target_f32: &ws.d_o,
+                target_stride: d,
+                dims: ExpertDeltaDims { rows: batch, in_dim: q_dim, out_dim: d },
+            };
+            apply_gpu_expert_delta(
+                &mut block.o_experts,
+                &mut block.gpu_experts.o,
+                gpu,
+                o_target,
+                ws,
+                stream,
+            )?;
+            check_hip(
+                unsafe {
+                    tc_add_residual_f32(
+                        ws.d_x.ptr.cast::<f32>(),
+                        ws.d_o.ptr.cast::<f32>(),
+                        (batch * d) as c_int,
+                        stream,
+                    )
+                },
+                "tc_add_residual_f32(batched_sample_o)",
+            )?;
+            check_hip(
+                unsafe {
+                    tc_rms_norm_f32_to_bf16(
+                        ws.d_x.ptr.cast::<f32>(),
+                        block.norm2_gpu.ptr.cast::<f32>(),
+                        ws.d_h_bf16.ptr.cast::<u16>(),
+                        batch as c_int,
+                        d as c_int,
+                        block.rms_norm_eps,
+                        stream,
+                    )
+                },
+                "tc_rms_norm_f32_to_bf16(batched_sample_n2)",
+            )?;
+            gpu.linear_dev(
+                ws.d_h_bf16.ptr as *const c_void,
+                &block.w_gate_up,
+                ws.d_gate_up.ptr,
+                batch,
+                stream,
+            )?;
+            check_hip(
+                unsafe {
+                    tc_swiglu_fused_bf16(
+                        ws.d_gate_up.ptr.cast::<f32>(),
+                        ws.d_swiglu_bf16.ptr.cast::<u16>(),
+                        batch as c_int,
+                        inter as c_int,
+                        stream,
+                    )
+                },
+                "tc_swiglu_fused_bf16(batched_sample)",
+            )?;
+            gpu.linear_dev(
+                ws.d_swiglu_bf16.ptr as *const c_void,
+                &block.w_down,
+                ws.d_mlp.ptr,
+                batch,
+                stream,
+            )?;
+            let mlp_target = ExpertDeltaTarget {
+                d_in_bf16: &ws.d_h_bf16,
+                d_target_f32: &ws.d_mlp,
+                target_stride: d,
+                dims: ExpertDeltaDims { rows: batch, in_dim: d, out_dim: d },
+            };
+            apply_gpu_expert_delta(
+                &mut block.mlp_experts,
+                &mut block.gpu_experts.mlp,
+                gpu,
+                mlp_target,
+                ws,
+                stream,
+            )?;
+            check_hip(
+                unsafe {
+                    tc_add_residual_f32(
+                        ws.d_x.ptr.cast::<f32>(),
+                        ws.d_mlp.ptr.cast::<f32>(),
+                        (batch * d) as c_int,
+                        stream,
+                    )
+                },
+                "tc_add_residual_f32(batched_sample_mlp)",
+            )?;
+        }
+
+        check_hip(
+            unsafe {
+                tc_rms_norm_f32_to_bf16(
+                    ws.d_x.ptr.cast::<f32>(),
+                    self.final_norm_gpu.ptr.cast::<f32>(),
+                    ws.d_h_bf16.ptr.cast::<u16>(),
+                    batch as c_int,
+                    d as c_int,
+                    self.config.rms_norm_eps,
+                    stream,
+                )
+            },
+            "tc_rms_norm_f32_to_bf16(batched_sample_final)",
+        )?;
+        gpu.linear_dev(
+            ws.d_h_bf16.ptr as *const c_void,
+            &self.lm_head_gpu,
+            ws.d_logits_batch.ptr,
+            batch,
+            stream,
+        )?;
+        let mut logits = vec![0.0f32; batch * vocab];
+        ws.d_logits_batch.copy_to_f32_slice(&mut logits)?;
+        Ok(logits)
+    }
+
     /// Snapshots `(A, B)` of the active (last) `mlp_experts` slot across the top `top_k` layers.
     pub fn snapshot_top_k_mlp_slots_ab(&self, top_k: usize) -> Option<Vec<(Vec<f32>, Vec<f32>)>> {
         if top_k == 0 || top_k > self.blocks.len() {
