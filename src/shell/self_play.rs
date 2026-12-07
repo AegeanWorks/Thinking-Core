@@ -281,9 +281,8 @@ pub mod rocm_self_play {
         if items.is_empty() || max_tokens == 0 {
             return Ok(results);
         }
-        let b_cap = batched_caches.first().map_or(0, |c| c.batch_size).min(8);
+        let b_cap = batched_caches.first().map_or(0, |c| c.batch_size);
         let b_max_seq = batched_caches.first().map_or(0, |c| c.max_seq);
-        let vocab = model.config.vocab_size;
 
         let mut short: Vec<(usize, Vec<u32>, SamplingParams)> = Vec::new();
         for (idx, (p, params)) in items.iter().enumerate() {
@@ -310,36 +309,46 @@ pub mod rocm_self_play {
             let mut active = vec![true; b];
             let mut generated: Vec<Vec<u32>> =
                 (0..b).map(|_| Vec::with_capacity(max_tokens)).collect();
+            let mut last_prefill_ids: Option<&[u32]> = None;
+            let mut last_logits = Vec::new();
             for (s, (_, prompt_ids, params)) in chunk.iter().enumerate() {
-                let mut prefill_pos = 0usize;
-                let mut logits = Vec::new();
                 let total_len = prompt_ids.len();
-                while prefill_pos < total_len {
-                    let end = (prefill_pos + 512).min(total_len);
-                    let pchunk = &prompt_ids[prefill_pos..end];
-                    if end == total_len {
-                        logits =
-                            model.forward_last_logits_gpu(gpu, pchunk, prefill_pos, caches, ws)?;
-                    } else {
-                        let _ =
-                            model.forward_step_gpu_argmax(gpu, pchunk, prefill_pos, caches, ws)?;
+                if last_prefill_ids != Some(prompt_ids.as_slice()) {
+                    let mut prefill_pos = 0usize;
+                    while prefill_pos < total_len {
+                        let end = (prefill_pos + 512).min(total_len);
+                        let pchunk = &prompt_ids[prefill_pos..end];
+                        if end == total_len {
+                            last_logits = model
+                                .forward_last_logits_gpu(gpu, pchunk, prefill_pos, caches, ws)?;
+                        } else {
+                            let _ = model
+                                .forward_step_gpu_argmax(gpu, pchunk, prefill_pos, caches, ws)?;
+                        }
+                        prefill_pos = end;
                     }
-                    prefill_pos = end;
+                    last_prefill_ids = Some(prompt_ids.as_slice());
                 }
                 for (bc, sc) in batched_caches.iter().zip(caches.iter()) {
                     bc.copy_slot_from(s, sc, total_len)?;
                 }
-                cur_toks[s] = sample_next_token(&logits, params, 0)?;
+                cur_toks[s] = sample_next_token(&last_logits, params, 0)?;
                 positions[s] = total_len as i32;
             }
             let d_slot_ids = DeviceBuf::alloc_bytes(b * std::mem::size_of::<i32>())?;
             let mut comp_toks = Vec::with_capacity(b);
             let mut comp_pos = Vec::with_capacity(b);
             let mut comp_slots = Vec::with_capacity(b);
+            let mut comp_temps = Vec::with_capacity(b);
+            let mut comp_top_ps = Vec::with_capacity(b);
+            let mut comp_seeds = Vec::with_capacity(b);
             for step in 0..max_tokens {
                 comp_toks.clear();
                 comp_pos.clear();
                 comp_slots.clear();
+                comp_temps.clear();
+                comp_top_ps.clear();
+                comp_seeds.clear();
                 for s in 0..b {
                     if !active[s] {
                         continue;
@@ -352,12 +361,19 @@ pub mod rocm_self_play {
                         comp_toks.push(cur_toks[s]);
                         comp_pos.push(positions[s]);
                         comp_slots.push(s as i32);
+                        let p = &chunk[s].2;
+                        comp_temps.push(p.temperature);
+                        comp_top_ps.push(p.top_p);
+                        comp_seeds.push(
+                            p.seed
+                                .wrapping_add(((step + 1) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)),
+                        );
                     }
                 }
                 if comp_toks.is_empty() || step + 1 >= max_tokens {
                     break;
                 }
-                let batch_logits = model.forward_batched_decode_logits_slots_gpu(
+                let next_ids = model.forward_batched_decode_sample_slots_gpu(
                     gpu,
                     &comp_toks,
                     &comp_pos,
@@ -365,12 +381,14 @@ pub mod rocm_self_play {
                     batched_caches,
                     d_batch_pos,
                     Some(&d_slot_ids),
+                    &comp_temps,
+                    &comp_top_ps,
+                    &comp_seeds,
                     ws,
                 )?;
                 for (ci, &slot_i32) in comp_slots.iter().enumerate() {
                     let s = slot_i32 as usize;
-                    let row = &batch_logits[ci * vocab..(ci + 1) * vocab];
-                    cur_toks[s] = sample_next_token(row, &chunk[s].2, step + 1)?;
+                    cur_toks[s] = next_ids[ci];
                     positions[s] += 1;
                 }
             }
@@ -393,6 +411,7 @@ pub mod rocm_self_play {
         gpu.release_scratch();
         let mut caches = model.new_gpu_kv_caches(max_seq)?;
         let mut ws = GpuWorkspace::allocate(&model.config, 512)?;
+        let sample_mult = opts.samples_per_task.saturating_sub(1).max(1);
         let max_batch = [
             opts.math_tasks.saturating_add(opts.reasoning_tasks),
             opts.rust_tasks,
@@ -403,6 +422,7 @@ pub mod rocm_self_play {
         .into_iter()
         .max()
         .unwrap_or(0)
+        .saturating_mul(sample_mult)
         .min(32);
         let batched_max_seq = (opts.max_tokens + 512).min(1536);
         let per_slot_bytes = model

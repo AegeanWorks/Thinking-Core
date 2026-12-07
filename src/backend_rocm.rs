@@ -333,6 +333,16 @@ extern "C" {
         add_to_dst: c_int,
         stream: *mut c_void,
     ) -> HipError;
+    fn tc_sample_top_p_rows_f32(
+        logits: *const f32,
+        temps: *const f32,
+        top_ps: *const f32,
+        seeds: *const u64,
+        out_ids: *mut u32,
+        rows: c_int,
+        vocab: c_int,
+        stream: *mut c_void,
+    ) -> HipError;
 }
 
 fn check_hip(code: HipError, op: &str) -> Result<(), String> {
@@ -527,6 +537,30 @@ impl DeviceBuf {
                     )
                 },
                 "hipMemcpy(H2D i32)",
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn upload_u64_slice(&self, data: &[u64]) -> Result<(), String> {
+        let bytes = std::mem::size_of_val(data);
+        if bytes > self.bytes {
+            return Err(format!(
+                "DeviceBuf u64 upload overflow: requested {bytes} bytes, capacity {}",
+                self.bytes
+            ));
+        }
+        if bytes > 0 {
+            check_hip(
+                unsafe {
+                    hipMemcpy(
+                        self.ptr,
+                        data.as_ptr().cast::<c_void>(),
+                        bytes,
+                        HIP_MEMCPY_HOST_TO_DEVICE,
+                    )
+                },
+                "hipMemcpy(H2D u64)",
             )?;
         }
         Ok(())
@@ -2002,6 +2036,10 @@ pub struct GpuWorkspace {
     d_argmax: DeviceBuf,
     /// Batched argmax indices `[MAX_ARGMAX_BATCH]` for PLD verification and batched decode.
     d_argmax_batch: DeviceBuf,
+    /// Per-row sampling metadata `[MAX_ARGMAX_BATCH]` for GPU batched top-p/temperature decode.
+    d_sample_temps: DeviceBuf,
+    d_sample_top_ps: DeviceBuf,
+    d_sample_seeds: DeviceBuf,
     /// 2-int GPU metadata `[start_pos, kv_len]` updated per decode step for static HIP Graphs.
     d_pos_len: DeviceBuf,
 }
@@ -2039,6 +2077,9 @@ impl GpuWorkspace {
             )?,
             d_argmax: DeviceBuf::alloc_bytes(4)?,
             d_argmax_batch: DeviceBuf::alloc_bytes(MAX_ARGMAX_BATCH * std::mem::size_of::<u32>())?,
+            d_sample_temps: DeviceBuf::alloc_bytes(MAX_ARGMAX_BATCH * std::mem::size_of::<f32>())?,
+            d_sample_top_ps: DeviceBuf::alloc_bytes(MAX_ARGMAX_BATCH * std::mem::size_of::<f32>())?,
+            d_sample_seeds: DeviceBuf::alloc_bytes(MAX_ARGMAX_BATCH * std::mem::size_of::<u64>())?,
             d_pos_len: DeviceBuf::alloc_bytes(8)?,
         })
     }
@@ -4521,6 +4562,68 @@ impl GpuResidentModel {
         d_slot_ids: Option<&DeviceBuf>,
         ws: &mut GpuWorkspace,
     ) -> Result<Vec<u32>, String> {
+        self.forward_batched_decode_select_slots_gpu(
+            gpu,
+            token_ids,
+            positions,
+            slot_ids,
+            batched_caches,
+            d_batch_pos,
+            d_slot_ids,
+            None,
+            ws,
+        )
+    }
+
+    /// Active-compacted batched GPU decode with on-device temperature + top-p nucleus sampling
+    /// for up to `B = MAX_ARGMAX_BATCH` sequences (returns only `B` `u32` IDs — zero 4 MB D2H logits!).
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_batched_decode_sample_slots_gpu(
+        &mut self,
+        gpu: &RocmBackend,
+        token_ids: &[u32],
+        positions: &[i32],
+        slot_ids: Option<&[i32]>,
+        batched_caches: &[GpuBatchedLayerKvCache],
+        d_batch_pos: &DeviceBuf,
+        d_slot_ids: Option<&DeviceBuf>,
+        temps: &[f32],
+        top_ps: &[f32],
+        seeds: &[u64],
+        ws: &mut GpuWorkspace,
+    ) -> Result<Vec<u32>, String> {
+        if temps.len() != token_ids.len()
+            || top_ps.len() != token_ids.len()
+            || seeds.len() != token_ids.len()
+        {
+            return Err("Batched GPU sample parameter length mismatch.".to_string());
+        }
+        self.forward_batched_decode_select_slots_gpu(
+            gpu,
+            token_ids,
+            positions,
+            slot_ids,
+            batched_caches,
+            d_batch_pos,
+            d_slot_ids,
+            Some((temps, top_ps, seeds)),
+            ws,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_batched_decode_select_slots_gpu(
+        &mut self,
+        gpu: &RocmBackend,
+        token_ids: &[u32],
+        positions: &[i32],
+        slot_ids: Option<&[i32]>,
+        batched_caches: &[GpuBatchedLayerKvCache],
+        d_batch_pos: &DeviceBuf,
+        d_slot_ids: Option<&DeviceBuf>,
+        sample_cfg: Option<(&[f32], &[f32], &[u64])>,
+        ws: &mut GpuWorkspace,
+    ) -> Result<Vec<u32>, String> {
         self.validate_batched_decode_inputs(
             token_ids,
             positions,
@@ -4743,6 +4846,11 @@ impl GpuResidentModel {
             },
             "tc_rms_norm_f32_to_bf16(batched_final)",
         )?;
+        if let Some((temps, top_ps, seeds)) = sample_cfg {
+            ws.d_sample_temps.upload_f32_slice(temps)?;
+            ws.d_sample_top_ps.upload_f32_slice(top_ps)?;
+            ws.d_sample_seeds.upload_u64_slice(seeds)?;
+        }
         let mut out = vec![0u32; batch];
         let mut off = 0usize;
         while off < batch {
@@ -4756,25 +4864,43 @@ impl GpuResidentModel {
                 chunk,
                 stream,
             )?;
-            check_hip(
-                unsafe {
-                    tc_argmax_f32_rows(
-                        ws.d_logits_batch.ptr.cast::<f32>(),
-                        chunk as c_int,
-                        vocab as c_int,
-                        argmax_ptr,
-                        stream,
-                    )
-                },
-                "tc_argmax_f32_rows(batched)",
-            )?;
+            if sample_cfg.is_some() {
+                check_hip(
+                    unsafe {
+                        tc_sample_top_p_rows_f32(
+                            ws.d_logits_batch.ptr.cast::<f32>(),
+                            ws.d_sample_temps.ptr.cast::<f32>().add(off),
+                            ws.d_sample_top_ps.ptr.cast::<f32>().add(off),
+                            ws.d_sample_seeds.ptr.cast::<u64>().add(off),
+                            argmax_ptr,
+                            chunk as c_int,
+                            vocab as c_int,
+                            stream,
+                        )
+                    },
+                    "tc_sample_top_p_rows_f32(batched)",
+                )?;
+            } else {
+                check_hip(
+                    unsafe {
+                        tc_argmax_f32_rows(
+                            ws.d_logits_batch.ptr.cast::<f32>(),
+                            chunk as c_int,
+                            vocab as c_int,
+                            argmax_ptr,
+                            stream,
+                        )
+                    },
+                    "tc_argmax_f32_rows(batched)",
+                )?;
+            }
             off += chunk;
         }
-        // Single D2H copy for all `batch` argmax IDs (eliminates 3/4 sync stalls per step!).
+        // Single D2H copy for all `batch` selected IDs (eliminates 3/4 sync stalls & 4 MB logits D2H!).
         ws.d_argmax_batch.copy_to_u32_slice(&mut out)?;
         for &id in &out {
             if id == u32::MAX {
-                return Err("NaN logit detected on GPU batched decode argmax.".to_string());
+                return Err("NaN logit detected on GPU batched decode selection.".to_string());
             }
         }
         Ok(out)

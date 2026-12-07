@@ -1823,6 +1823,153 @@ __global__ void k_scale_rows_f32(
     }
 }
 
+__device__ __forceinline__ uint64_t tc_splitmix64(uint64_t x) {
+    x += 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+}
+
+__global__ void k_sample_top_p_rows_f32(
+    const float* __restrict__ logits,
+    const float* __restrict__ temps,
+    const float* __restrict__ top_ps,
+    const uint64_t* __restrict__ seeds,
+    uint32_t* __restrict__ out_ids,
+    int rows,
+    int vocab
+) {
+    int row = blockIdx.x;
+    if (row >= rows) return;
+    int tid = threadIdx.x;
+    const float* row_ptr = logits + static_cast<size_t>(row) * static_cast<size_t>(vocab);
+
+    __shared__ float s_max[256];
+    __shared__ uint32_t s_idx[256];
+    __shared__ int s_nan[256];
+
+    float local_max = -INFINITY;
+    uint32_t local_idx = 0;
+    int local_nan = 0;
+    for (int i = tid; i < vocab; i += blockDim.x) {
+        float v = row_ptr[i];
+        if (isnan(v)) {
+            local_nan = 1;
+        } else if (v > local_max || (v == local_max && static_cast<uint32_t>(i) < local_idx)) {
+            local_max = v;
+            local_idx = static_cast<uint32_t>(i);
+        }
+    }
+    s_max[tid] = local_max;
+    s_idx[tid] = local_idx;
+    s_nan[tid] = local_nan;
+    __syncthreads();
+
+    for (int stride = 128; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            s_nan[tid] |= s_nan[tid + stride];
+            float rhs = s_max[tid + stride];
+            uint32_t ridx = s_idx[tid + stride];
+            if (rhs > s_max[tid] || (rhs == s_max[tid] && ridx < s_idx[tid])) {
+                s_max[tid] = rhs;
+                s_idx[tid] = ridx;
+            }
+        }
+        __syncthreads();
+    }
+
+    if (s_nan[0]) {
+        if (tid == 0) out_ids[row] = UINT32_MAX;
+        return;
+    }
+
+    float temp = temps[row];
+    float top_p = top_ps[row];
+    if (temp <= 0.0f || top_p <= 0.0f) {
+        if (tid == 0) out_ids[row] = s_idx[0];
+        return;
+    }
+    if (top_p > 1.0f) top_p = 1.0f;
+    float max_val = s_max[0];
+    float inv_temp = 1.0f / temp;
+
+    __shared__ double s_sum[256];
+    double local_sum = 0.0;
+    for (int i = tid; i < vocab; i += blockDim.x) {
+        local_sum += exp(static_cast<double>((row_ptr[i] - max_val) * inv_temp));
+    }
+    s_sum[tid] = local_sum;
+    __syncthreads();
+    for (int stride = 128; stride > 0; stride >>= 1) {
+        if (tid < stride) s_sum[tid] += s_sum[tid + stride];
+        __syncthreads();
+    }
+    double total_sum = s_sum[0];
+    if (!(total_sum > 0.0) || !isfinite(total_sum)) {
+        if (tid == 0) out_ids[row] = s_idx[0];
+        return;
+    }
+
+    __shared__ float cand_p[64];
+    __shared__ uint32_t cand_id[64];
+    __shared__ int cand_cnt;
+    if (tid == 0) cand_cnt = 0;
+    __syncthreads();
+
+    double inv_total = 1.0 / total_sum;
+    for (int i = tid; i < vocab; i += blockDim.x) {
+        float p = static_cast<float>(exp(static_cast<double>((row_ptr[i] - max_val) * inv_temp)) * inv_total);
+        if (p >= 1e-3f) {
+            int pos = atomicAdd(&cand_cnt, 1);
+            if (pos < 64) {
+                cand_p[pos] = p;
+                cand_id[pos] = static_cast<uint32_t>(i);
+            }
+        }
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        int n = cand_cnt < 64 ? cand_cnt : 64;
+        if (n <= 0) {
+            out_ids[row] = s_idx[0];
+            return;
+        }
+        for (int i = 1; i < n; ++i) {
+            float kp = cand_p[i];
+            uint32_t kid = cand_id[i];
+            int j = i - 1;
+            while (j >= 0 && (cand_p[j] < kp || (cand_p[j] == kp && cand_id[j] > kid))) {
+                cand_p[j + 1] = cand_p[j];
+                cand_id[j + 1] = cand_id[j];
+                --j;
+            }
+            cand_p[j + 1] = kp;
+            cand_id[j + 1] = kid;
+        }
+        double cum = 0.0;
+        int keep = 0;
+        for (int i = 0; i < n; ++i) {
+            cum += static_cast<double>(cand_p[i]);
+            keep = i + 1;
+            if (cum >= static_cast<double>(top_p)) break;
+        }
+        uint64_t r = tc_splitmix64(seeds[row]);
+        double u = static_cast<double>(r >> 11) * (1.0 / 9007199254740992.0);
+        double target = u * cum;
+        double acc = 0.0;
+        uint32_t chosen = cand_id[keep - 1];
+        for (int i = 0; i < keep; ++i) {
+            acc += static_cast<double>(cand_p[i]);
+            if (acc >= target) {
+                chosen = cand_id[i];
+                break;
+            }
+        }
+        out_ids[row] = chosen;
+    }
+}
+
 extern "C" {
 
 int tc_f32_to_bf16(const float* src, uint16_t* dst, int n, void* stream_ptr) {
@@ -1904,6 +2051,29 @@ int tc_rms_norm_backward_f32(
         0,
         static_cast<hipStream_t>(stream_ptr),
         d_y, x, w, dst_dx, d, eps, add_to_dst
+    );
+    return static_cast<int>(hipGetLastError());
+}
+
+int tc_sample_top_p_rows_f32(
+    const float* logits,
+    const float* temps,
+    const float* top_ps,
+    const uint64_t* seeds,
+    uint32_t* out_ids,
+    int rows,
+    int vocab,
+    void* stream_ptr
+) {
+    if (rows == 0) return 0;
+    if (rows < 0 || vocab <= 0) return static_cast<int>(hipErrorInvalidValue);
+    hipLaunchKernelGGL(
+        k_sample_top_p_rows_f32,
+        dim3(static_cast<unsigned int>(rows)),
+        dim3(256),
+        0,
+        static_cast<hipStream_t>(stream_ptr),
+        logits, temps, top_ps, seeds, out_ids, rows, vocab
     );
     return static_cast<int>(hipGetLastError());
 }
