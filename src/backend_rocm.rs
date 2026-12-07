@@ -4084,7 +4084,14 @@ impl GpuResidentModel {
     ) -> Result<Vec<f32>, String> {
         let d = self.config.hidden_size;
         if rank > 0 {
-            let mut d_z = vec![0.0f32; rank];
+            let mut d_z_stack = [0.0f32; MAX_EXPERT_RANK];
+            let mut d_z_heap;
+            let d_z: &mut [f32] = if rank <= MAX_EXPERT_RANK {
+                &mut d_z_stack[..rank]
+            } else {
+                d_z_heap = vec![0.0f32; rank];
+                &mut d_z_heap
+            };
             for r in 0..num_rows {
                 let dy = &d_x_out[r * d..(r + 1) * d];
                 for k in 0..rank {

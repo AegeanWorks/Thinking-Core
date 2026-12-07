@@ -102,8 +102,15 @@ pub fn accumulate_lora_ab_grads(
     {
         return Err("accumulate_lora_ab_grads shape mismatch.".to_string());
     }
-    // 1. hidden[r] = sum_i h_in[i] * A[i, r]
-    let mut hidden = vec![0.0f32; rank];
+    // 1. hidden[r] = sum_i h_in[i] * A[i, r] (stack-allocated for rank <= 64, zero heap churn)
+    let mut hidden_stack = [0.0f32; 64];
+    let mut hidden_heap;
+    let hidden: &mut [f32] = if rank <= 64 {
+        &mut hidden_stack[..rank]
+    } else {
+        hidden_heap = vec![0.0f32; rank];
+        &mut hidden_heap
+    };
     for i in 0..d {
         let hi = h_in[i];
         let a_row = &a[i * rank..(i + 1) * rank];
@@ -112,7 +119,14 @@ pub fn accumulate_lora_ab_grads(
         }
     }
     // 2. grad_b[r, j] += hidden[r] * d_out[j], and d_hidden[r] = sum_j d_out[j] * B[r, j]
-    let mut d_hidden = vec![0.0f32; rank];
+    let mut d_hidden_stack = [0.0f32; 64];
+    let mut d_hidden_heap;
+    let d_hidden: &mut [f32] = if rank <= 64 {
+        &mut d_hidden_stack[..rank]
+    } else {
+        d_hidden_heap = vec![0.0f32; rank];
+        &mut d_hidden_heap
+    };
     for r in 0..rank {
         let hr = hidden[r];
         let b_row = &b[r * d..(r + 1) * d];
