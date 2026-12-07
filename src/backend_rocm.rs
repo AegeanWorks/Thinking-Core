@@ -1067,6 +1067,39 @@ impl RocmBackend {
         }
     }
 
+    fn linear_dev_cached(
+        &self,
+        d_x_bf16: *const c_void,
+        w: &GpuLinearWeight,
+        cached_bf16: Option<&DeviceBuf>,
+        d_out_f32: *mut c_void,
+        m: usize,
+        stream: HipStream,
+    ) -> Result<(), String> {
+        if let Some(buf) = cached_bf16 {
+            let need = w
+                .out_features()
+                .checked_mul(w.in_features())
+                .and_then(|n| n.checked_mul(2))
+                .ok_or_else(|| "linear_dev_cached weight byte size overflow.".to_string())?;
+            if buf.bytes < need {
+                return Err(format!(
+                    "linear_dev_cached buffer too small: have {} bytes, need {need} bytes.",
+                    buf.bytes
+                ));
+            }
+            return self.gemm_bf16_raw_dev(
+                d_x_bf16,
+                buf.ptr as *const c_void,
+                d_out_f32,
+                m,
+                w.in_features(),
+                w.out_features(),
+            );
+        }
+        self.linear_dev(d_x_bf16, w, d_out_f32, m, stream)
+    }
+
     /// Computes exact backward transpose projection `d_x[M, in_features] = d_y[M, out_features] @ W[out_features, in_features]`
     /// on GPU via `rocblas_gemm_ex` (BF16 inputs, F32 accumulation).
     pub fn linear_transpose_bf16_gpu(
@@ -1882,6 +1915,9 @@ impl GpuLayerKvCache {
 /// Max rows batched in a single `lm_head` projection (`8 * 128K * 4 = 4 MiB` bounded VRAM).
 const LM_HEAD_BATCH_CHUNK: usize = 8;
 
+/// Max rows batched in a single cached-BF16 training `lm_head` projection (`32 * 128K * 4 = 16 MiB`).
+const LM_HEAD_TRAIN_CHUNK: usize = 32;
+
 /// Max rows batched in a single batched argmax decode step (`d_argmax_batch` capacity).
 const MAX_ARGMAX_BATCH: usize = 64;
 
@@ -2200,9 +2236,38 @@ impl GpuTransformerBlock {
         cache: &mut GpuLayerKvCache,
         ws: &GpuWorkspace,
     ) -> Result<(), String> {
-        self.forward_in_place_on_stream(gpu, (rows, start_pos), cache, ws, ptr::null_mut(), false)
+        self.forward_in_place_on_stream(
+            gpu,
+            (rows, start_pos),
+            cache,
+            ws,
+            ptr::null_mut(),
+            false,
+            (None, None),
+        )
     }
 
+    pub fn forward_in_place_gpu_cached(
+        &mut self,
+        gpu: &RocmBackend,
+        rows: usize,
+        start_pos: usize,
+        cache: &mut GpuLayerKvCache,
+        ws: &GpuWorkspace,
+        cached_mlp: (Option<&DeviceBuf>, Option<&DeviceBuf>),
+    ) -> Result<(), String> {
+        self.forward_in_place_on_stream(
+            gpu,
+            (rows, start_pos),
+            cache,
+            ws,
+            ptr::null_mut(),
+            false,
+            cached_mlp,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn forward_in_place_on_stream(
         &mut self,
         gpu: &RocmBackend,
@@ -2211,6 +2276,7 @@ impl GpuTransformerBlock {
         ws: &GpuWorkspace,
         stream: *mut c_void,
         use_dev_pos: bool,
+        cached_mlp: (Option<&DeviceBuf>, Option<&DeviceBuf>),
     ) -> Result<(), String> {
         let d = self.w_qkv.in_features();
         let q_dim = self.num_q_heads * self.head_dim;
@@ -2397,9 +2463,10 @@ impl GpuTransformerBlock {
             },
             "tc_rms_norm_f32_to_bf16(norm2)",
         )?;
-        gpu.linear_dev(
+        gpu.linear_dev_cached(
             ws.d_h_bf16.ptr as *const c_void,
             &self.w_gate_up,
+            cached_mlp.1,
             ws.d_gate_up.ptr,
             rows,
             stream,
@@ -2416,9 +2483,10 @@ impl GpuTransformerBlock {
             },
             "tc_swiglu_fused_bf16",
         )?;
-        gpu.linear_dev(
+        gpu.linear_dev_cached(
             ws.d_swiglu_bf16.ptr as *const c_void,
             &self.w_down,
+            cached_mlp.0,
             ws.d_mlp.ptr,
             rows,
             stream,
@@ -2964,7 +3032,15 @@ impl GpuResidentModel {
             )?;
             capturing = true;
             for (block, cache) in self.blocks.iter_mut().zip(caches.iter_mut()) {
-                block.forward_in_place_on_stream(gpu, (1, 0), cache, ws, stream, true)?;
+                block.forward_in_place_on_stream(
+                    gpu,
+                    (1, 0),
+                    cache,
+                    ws,
+                    stream,
+                    true,
+                    (None, None),
+                )?;
             }
             let d = self.config.hidden_size;
             check_hip(
@@ -3921,9 +3997,10 @@ impl GpuResidentModel {
                 },
                 "tc_rms_norm_f32_to_bf16(fused_ce)",
             )?;
-            gpu.linear_dev(
+            gpu.linear_dev_cached(
                 ws.d_h_bf16.ptr as *const c_void,
                 &self.lm_head_gpu,
+                cached_lm_head_bf16,
                 ws.d_logits_batch.ptr,
                 chunk,
                 ptr::null_mut(),
@@ -4902,7 +4979,7 @@ impl GpuResidentModel {
     /// Runs trainable layers `start_layer..blocks.len()` + fused GPU CE & `lm_head` backward
     /// storing ALL intermediate activations strictly inside a reusable `GpuTopKSeqPool`
     /// (zero per-sequence `hipMalloc`/`hipFree`, zero activation D2H/H2D copies!).
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     pub fn forward_top_k_ce_backward_pooled_gpu(
         &mut self,
         gpu: &RocmBackend,
@@ -4912,6 +4989,7 @@ impl GpuResidentModel {
         targets: &[u32],
         start_layer: usize,
         cached_lm_head_bf16: Option<&DeviceBuf>,
+        cached_mlp: &[(Option<DeviceBuf>, Option<DeviceBuf>)],
         caches: &mut [GpuLayerKvCache],
         ws: &mut GpuWorkspace,
         pool: &mut GpuTopKSeqPool,
@@ -4965,7 +5043,10 @@ impl GpuResidentModel {
 
         let stream: HipStream = ptr::null_mut();
         for (li, idx) in (start_layer..self.blocks.len()).enumerate() {
-            self.blocks[idx].forward_in_place_gpu(gpu, rows, 0, &mut caches[idx], ws)?;
+            let cm = cached_mlp
+                .get(li)
+                .map_or((None, None), |(a, b)| (a.as_ref(), b.as_ref()));
+            self.blocks[idx].forward_in_place_gpu_cached(gpu, rows, 0, &mut caches[idx], ws, cm)?;
             check_hip(
                 unsafe {
                     tc_bf16_to_f32_offset(
@@ -5049,7 +5130,16 @@ impl GpuResidentModel {
         }
 
         const _: () = assert!(LM_HEAD_BATCH_CHUNK <= 8);
-        let max_chunk = sel_rows.min(LM_HEAD_BATCH_CHUNK);
+        let max_chunk = if cached_lm_head_bf16.is_some() {
+            sel_rows.min(LM_HEAD_TRAIN_CHUNK)
+        } else {
+            sel_rows.min(LM_HEAD_BATCH_CHUNK)
+        };
+        let d_logits_ptr = if cached_lm_head_bf16.is_some() {
+            pool.d_logits_chunk.ptr
+        } else {
+            ws.d_logits_batch.ptr
+        };
         let grad_bytes = max_chunk
             .checked_mul(vocab)
             .and_then(|n| n.checked_mul(std::mem::size_of::<u16>()))
@@ -5100,10 +5190,11 @@ impl GpuResidentModel {
                 },
                 "tc_rms_norm_f32_to_bf16(pooled_ce)",
             )?;
-            gpu.linear_dev(
+            gpu.linear_dev_cached(
                 ws.d_h_bf16.ptr as *const c_void,
                 &self.lm_head_gpu,
-                ws.d_logits_batch.ptr,
+                cached_lm_head_bf16,
+                d_logits_ptr,
                 chunk,
                 stream,
             )?;
@@ -5111,7 +5202,7 @@ impl GpuResidentModel {
             check_hip(
                 unsafe {
                     tc_cross_entropy_grad_f32_to_bf16(
-                        ws.d_logits_batch.ptr.cast::<f32>(),
+                        d_logits_ptr.cast::<f32>(),
                         d_targets.ptr.cast::<i32>().add(offset),
                         d_grad_bf16.ptr.cast::<u16>(),
                         d_nll.ptr.cast::<f32>().add(offset),
@@ -5560,6 +5651,7 @@ pub struct GpuTopKSeqPool {
     pub d_gate_up: Vec<DeviceBuf>,
     pub d_x_out: DeviceBuf,
     pub d_norm_h: DeviceBuf,
+    pub d_logits_chunk: DeviceBuf,
 }
 
 impl GpuTopKSeqPool {
@@ -5582,6 +5674,10 @@ impl GpuTopKSeqPool {
             .and_then(|n| n.checked_mul(inter))
             .and_then(|n| n.checked_mul(f32_sz))
             .ok_or_else(|| "GpuTopKSeqPool gu_bytes overflow.".to_string())?;
+        let logits_bytes = LM_HEAD_TRAIN_CHUNK
+            .checked_mul(cfg.vocab_size)
+            .and_then(|n| n.checked_mul(f32_sz))
+            .ok_or_else(|| "GpuTopKSeqPool logits_bytes overflow.".to_string())?;
         let mut d_h_mlp = Vec::with_capacity(num_layers);
         let mut d_h_o = Vec::with_capacity(num_layers);
         let mut d_x_mid = Vec::with_capacity(num_layers);
@@ -5602,6 +5698,7 @@ impl GpuTopKSeqPool {
             d_gate_up,
             d_x_out: DeviceBuf::alloc_bytes(d_bytes)?,
             d_norm_h: DeviceBuf::alloc_bytes(d_bytes)?,
+            d_logits_chunk: DeviceBuf::alloc_bytes(logits_bytes)?,
         })
     }
 }
