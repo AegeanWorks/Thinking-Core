@@ -484,6 +484,37 @@ impl DeviceBuf {
         Ok(())
     }
 
+    pub fn copy_offset_to_f32_slice(&self, elem_offset: usize, out: &mut [f32]) -> Result<(), String> {
+        let off_bytes = elem_offset
+            .checked_mul(std::mem::size_of::<f32>())
+            .ok_or_else(|| "DeviceBuf f32 offset overflow.".to_string())?;
+        let bytes = std::mem::size_of_val(out);
+        let end_bytes = off_bytes
+            .checked_add(bytes)
+            .ok_or_else(|| "DeviceBuf f32 offset+len overflow.".to_string())?;
+        if end_bytes > self.bytes {
+            return Err(format!(
+                "DeviceBuf f32 offset copy overflow: end {end_bytes} bytes, capacity {}",
+                self.bytes
+            ));
+        }
+        if bytes > 0 {
+            let src = unsafe { self.ptr.cast::<u8>().add(off_bytes) as *const c_void };
+            check_hip(
+                unsafe {
+                    hipMemcpy(
+                        out.as_mut_ptr().cast::<c_void>(),
+                        src,
+                        bytes,
+                        HIP_MEMCPY_DEVICE_TO_HOST,
+                    )
+                },
+                "hipMemcpy(D2H f32 offset)",
+            )?;
+        }
+        Ok(())
+    }
+
     pub fn copy_to_u16_slice(&self, out: &mut [u16]) -> Result<(), String> {
         let bytes = std::mem::size_of_val(out);
         if bytes > self.bytes {
@@ -503,6 +534,37 @@ impl DeviceBuf {
                     )
                 },
                 "hipMemcpy(D2H bf16)",
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn copy_offset_to_u16_slice(&self, elem_offset: usize, out: &mut [u16]) -> Result<(), String> {
+        let off_bytes = elem_offset
+            .checked_mul(std::mem::size_of::<u16>())
+            .ok_or_else(|| "DeviceBuf bf16 offset overflow.".to_string())?;
+        let bytes = std::mem::size_of_val(out);
+        let end_bytes = off_bytes
+            .checked_add(bytes)
+            .ok_or_else(|| "DeviceBuf bf16 offset+len overflow.".to_string())?;
+        if end_bytes > self.bytes {
+            return Err(format!(
+                "DeviceBuf bf16 offset copy overflow: end {end_bytes} bytes, capacity {}",
+                self.bytes
+            ));
+        }
+        if bytes > 0 {
+            let src = unsafe { self.ptr.cast::<u8>().add(off_bytes) as *const c_void };
+            check_hip(
+                unsafe {
+                    hipMemcpy(
+                        out.as_mut_ptr().cast::<c_void>(),
+                        src,
+                        bytes,
+                        HIP_MEMCPY_DEVICE_TO_HOST,
+                    )
+                },
+                "hipMemcpy(D2H bf16 offset)",
             )?;
         }
         Ok(())
@@ -3583,18 +3645,24 @@ impl GpuResidentModel {
         let mut x_mid_per_layer = Vec::with_capacity(num_layers);
         let mut d_gate_up_per_layer: Vec<Option<DeviceBuf>> = Vec::with_capacity(num_layers);
         let mut norm2_w_per_layer = Vec::with_capacity(num_layers);
-        let mut h_all_bf16 = if compute_backward {
-            vec![0u16; rows * d]
+        let sel_elems = sel_rows
+            .checked_mul(d)
+            .ok_or_else(|| "forward_top_k_ce_backward_gpu sel_rows*d overflow.".to_string())?;
+        let row_start_elems = row_start
+            .checked_mul(d)
+            .ok_or_else(|| "forward_top_k_ce_backward_gpu row_start*d overflow.".to_string())?;
+        let mut h_sel_bf16 = if compute_backward {
+            vec![0u16; sel_elems]
         } else {
             Vec::new()
         };
-        let mut x_tmp = if compute_backward && num_layers > 1 {
-            vec![0.0f32; rows * d]
+        let mut x_sel = if compute_backward && num_layers > 1 {
+            vec![0.0f32; sel_elems]
         } else {
             Vec::new()
         };
-        let mut mlp_tmp = if compute_backward && num_layers > 1 {
-            vec![0.0f32; rows * d]
+        let mut mlp_sel = if compute_backward && num_layers > 1 {
+            vec![0.0f32; sel_elems]
         } else {
             Vec::new()
         };
@@ -3602,19 +3670,16 @@ impl GpuResidentModel {
         for idx in start_layer..self.blocks.len() {
             self.blocks[idx].forward_in_place_gpu(gpu, rows, 0, &mut caches[idx], ws)?;
             if compute_backward {
-                ws.d_h_bf16.copy_to_u16_slice(&mut h_all_bf16)?;
-                let h_sel: Vec<f32> = h_all_bf16[row_start * d..]
-                    .iter()
-                    .map(|&bits| bf16_to_f32(bits))
-                    .collect();
+                ws.d_h_bf16.copy_offset_to_u16_slice(row_start_elems, &mut h_sel_bf16)?;
+                let h_sel: Vec<f32> = h_sel_bf16.iter().map(|&bits| bf16_to_f32(bits)).collect();
                 layer_indices.push(idx);
                 h_mlp_per_layer.push(h_sel);
                 if num_layers > 1 && idx > start_layer {
-                    ws.d_x.copy_to_f32_slice(&mut x_tmp)?;
-                    ws.d_mlp.copy_to_f32_slice(&mut mlp_tmp)?;
-                    let x_mid: Vec<f32> = x_tmp[row_start * d..]
+                    ws.d_x.copy_offset_to_f32_slice(row_start_elems, &mut x_sel)?;
+                    ws.d_mlp.copy_offset_to_f32_slice(row_start_elems, &mut mlp_sel)?;
+                    let x_mid: Vec<f32> = x_sel
                         .iter()
-                        .zip(mlp_tmp[row_start * d..].iter())
+                        .zip(mlp_sel.iter())
                         .map(|(&xo, &m)| xo - m)
                         .collect();
                     // Keep `gate_up` strictly in VRAM via fast 320 GB/s D2D copy (zero PCIe bounce!).
@@ -3655,11 +3720,11 @@ impl GpuResidentModel {
 
         let x_out = if compute_backward {
             if num_layers > 1 {
-                x_tmp[row_start * d..].to_vec()
+                x_sel
             } else {
-                let mut x_all = vec![0.0f32; rows * d];
-                ws.d_x.copy_to_f32_slice(&mut x_all)?;
-                x_all[row_start * d..].to_vec()
+                let mut x_out_sel = vec![0.0f32; sel_elems];
+                ws.d_x.copy_offset_to_f32_slice(row_start_elems, &mut x_out_sel)?;
+                x_out_sel
             }
         } else {
             Vec::new()
