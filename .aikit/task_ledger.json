@@ -1,289 +1,19 @@
 {
   "active_task": {
     "active_phase": 5,
-    "completed_at": 1796717066.49501,
-    "completed_head": "bd3b873a6756e97050432e10a2f1179723fef8ca",
-    "completed_tree": "d96004e09217f85ffe3dc818bc33bdc4c0b62aa3",
-    "continuations": [
-      {
-        "agent": "kilo",
-        "at": 1796499358.83603,
-        "from": "antigravity"
-      },
-      {
-        "agent": "antigravity",
-        "at": 1796539409.73856,
-        "from": "kilo"
-      },
-      {
-        "agent": "opencode:ses_dade481bbffdJYm4yhtREmWsLw",
-        "at": 1796678980.54816,
-        "from": "antigravity"
-      }
-    ],
-    "last_phase": "implementation",
-    "lease_until": 1796723655.73506,
-    "owner": "opencode",
-    "started_by": "antigravity:1",
+    "completed_at": 1796720281.85544,
+    "completed_head": "378e6dfe4aa791edbdb34808e60cf97d3aee75a3",
+    "completed_tree": "bc1590a1d68ac970ac1f07c6639e51ff0b07bf57",
+    "continuations": [],
+    "last_phase": "verification",
+    "lease_until": 1796727451.31343,
+    "owner": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
+    "started_by": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
     "status": "completed",
-    "task_id": "thinking-core-v1",
-    "updated_at": 1796716455.73506,
-    "workspaces": [
-      {
-        "name": "thinking-core",
-        "path": "projects/thinking-core"
-      }
-    ]
+    "task_id": "thinking-core-loop-2026-12-08",
+    "updated_at": 1796720251.31343
   },
   "checkpoints": [
-    {
-      "agent": "kilo",
-      "description": "[1/4] Wave 10: stateful multi-turn conversations and token streaming for the hot daemon (ChatTranscript FSM, incremental UTF-8 decode, GENERATE_STREAM/RESET IPC, ask --stream, live WSL multi-turn reuse proof)",
-      "files_affected": [],
-      "handoff": {
-        "evidence": "Wave 9 1.76x PLD verified",
-        "next": "implement tokenizer header/turn helpers plus engine ChatTranscript",
-        "open": "live WSL streaming proof pending"
-      },
-      "impact_assessment": {
-        "benefits": "Full KV prefix reuse across turns (only the new user turn is prefilled) plus first-token streaming over the existing 127.0.0.1 line protocol, with zero new deps",
-        "mitigation": "Pure ChatTranscript tests, incremental byte-decode UTF-8 tests, mock-daemon stream tests, live WSL multi-turn reuse proof, full AIKit gates",
-        "risks": "Contract: daemon protocol adds GENERATE_STREAM/RESET and JSON history fields; Dependency: none; Concurrency: single-threaded daemon writes stream lines inline; State: transcript must reset on think-mode change or context-budget overflow",
-        "why": "ask is stateless single-turn and non-streaming, so multi-turn chat re-prefills history and users cannot see tokens as they generate"
-      },
-      "phase": "phase 2",
-      "phase_num": 2,
-      "plan_digest": "31a0be0cebda4b98ba8cae5b18564a1556903370c8021272ab03549816b7e645",
-      "status": "in_progress",
-      "task_id": "thinking-core-v1",
-      "timestamp": 1796511447.27308,
-      "timestamp_str": "2026-12-06 01:57:27",
-      "workspaces": [
-        {
-          "name": "thinking-core",
-          "path": "projects/thinking-core"
-        }
-      ]
-    },
-    {
-      "agent": "kilo",
-      "checklists": "passed",
-      "description": "[4/4] Wave 10 complete: stateful multi-turn ChatTranscript with exact KV prefix reuse, GENERATE_STREAM/RESET IPC with hex UTF-8 token streaming, ask --stream, reset CLI, gamma-clamped KV budget; live WSL proof; 98 CPU + 8 ROCm tests and 5/5 gates green",
-      "files_affected": [
-        ".aikit/codebase_map.md",
-        ".aikit/task_ledger.json",
-        ".aikit/task_ledger_archive.jsonl",
-        "README.md",
-        "docs/AGENT_GUIDE.md",
-        "docs/state_machines.md",
-        "kernels/thinking_kernels.hip",
-        "src/backend_rocm.rs",
-        "src/engine/mod.rs",
-        "src/main.rs",
-        "src/model/tokenizer.rs",
-        "src/shell/daemon.rs",
-        "tests/suite/m12_rocm_smoke.rs",
-        "tests/suite/m14_fsm_audit_wave2.rs",
-        "tests/suite/mod.rs",
-        "src/engine/conversation.rs",
-        "src/engine/spec_decode.rs",
-        "tests/suite/m17_pld_spec_decode.rs",
-        "tests/suite/m18_conversation_stream.rs"
-      ],
-      "handoff": {
-        "evidence": "follow-up prefill 950.6ms to 71.3ms, TTFT 80.8ms of 846.5ms, 106 tests green in WSL, 5/5 gates",
-        "next": "wire the background GPU micro-wave loop in up --model with real SmolLM3-3B coding/math tasks and expert-delta persistence, then native Windows HIP",
-        "open": "history resets by design when max-seq budget is too small (reports history_reset=true)",
-        "state": "multi-turn+streaming done with exact prefix reuse and gamma-clamped KV"
-      },
-      "measurements": [
-        {
-          "baseline": 950.6,
-          "candidate": 71.3,
-          "command": "thinking-core ask (WSL, port 7878)",
-          "metric": "Q4 follow-up turn prefill after one prior exchange",
-          "qualified": "no",
-          "unit": "ms",
-          "workload": "SmolLM3-3B Q4 daemon, turn1 'My favorite number is 42. Remember it.' max32 then turn2 'What is my favorite number?' max24"
-        },
-        {
-          "baseline": 846.5,
-          "candidate": 80.8,
-          "command": "python3 socket client timing first TOKEN vs END",
-          "metric": "Q4 streaming TTFT for 48-token list reply",
-          "qualified": "no",
-          "unit": "ms",
-          "workload": "GENERATE_STREAM 48 0 Write a numbered list from 1 to 20"
-        }
-      ],
-      "phase": "phase 4",
-      "phase_num": 4,
-      "status": "in_progress",
-      "task_id": "thinking-core-v1",
-      "timestamp": 1796516242.83709,
-      "timestamp_str": "2026-12-06 03:17:22",
-      "workspaces": [
-        {
-          "name": "thinking-core",
-          "path": "projects/thinking-core"
-        }
-      ]
-    },
-    {
-      "agent": "kilo",
-      "checklists": "passed",
-      "description": "[4/4] Wave 11 complete: live verified-task GPU self-improvement loop - procedural exact-answer tasks, teacher-forced NLL, Rademacher perturbation of top-half expert slot, anchor KL gate, exact undo on reject, atomic checksummed experts.tc persistence and startup reload; TRAIN/status IPC and --train/--train-every flags; 110 CPU + 120 ROCm tests and 5/5 gates green",
-      "files_affected": [
-        ".aikit/codebase_map.md",
-        ".aikit/task_ledger.json",
-        ".aikit/task_ledger_archive.jsonl",
-        "README.md",
-        "docs/AGENT_GUIDE.md",
-        "docs/state_machines.md",
-        "kernels/thinking_kernels.hip",
-        "src/backend_rocm.rs",
-        "src/engine/mod.rs",
-        "src/main.rs",
-        "src/model/mod.rs",
-        "src/model/tokenizer.rs",
-        "src/shell/daemon.rs",
-        "src/shell/mod.rs",
-        "tests/suite/m12_rocm_smoke.rs",
-        "tests/suite/m14_fsm_audit_wave2.rs",
-        "tests/suite/m15_agent_ergonomics.rs",
-        "tests/suite/mod.rs",
-        "src/engine/conversation.rs",
-        "src/engine/micro_trainer.rs",
-        "src/engine/self_improve.rs",
-        "src/engine/spec_decode.rs",
-        "src/model/expert_checkpoint.rs",
-        "src/shell/expert_store.rs",
-        "src/shell/gpu_train.rs",
-        "tests/suite/m17_pld_spec_decode.rs",
-        "tests/suite/m18_conversation_stream.rs",
-        "tests/suite/m19_self_improve.rs"
-      ],
-      "handoff": {
-        "evidence": "5.2s for 2 waves, KL 0.0001, 110 CPU tests, 120 ROCm-enabled tests, clippy clean both, 5/5 gates",
-        "next": "replace one-sided random search with antithetic/SPSA multi-candidate waves and add fused GPU expert forward to remove the CPU bridge",
-        "open": "random search accepts about half of symmetric directions so improvement is not guaranteed per wave",
-        "state": "accepted wave persisted 14MB experts.tc, restart restored experts=1 and answered 2+2=4 at 43.84 tok/s, TRAIN works with or without --train and auto waves run before every Nth turn"
-      },
-      "measurements": [
-        {
-          "baseline": 5.7752,
-          "candidate": 5.8888,
-          "command": "TC_BENCH_QUANT=q4 cargo test --release --features rocm --test all rocm_live_gpu_micro_wave_training -- --ignored --nocapture",
-          "metric": "verified-task teacher-forced NLL per answer token (2 waves, SmolLM3-3B Q4)",
-          "qualified": "no",
-          "unit": "nll",
-          "workload": "2 procedural modular-arithmetic tasks, 2 waves with kl-budget 0.05"
-        },
-        {
-          "baseline": 0.0,
-          "candidate": 0.0001,
-          "command": "same",
-          "metric": "anchor KL drift of rejected wave",
-          "qualified": "no",
-          "unit": "kl",
-          "workload": "fixed anchor prompt, scale 0.002"
-        },
-        {
-          "baseline": 0.0,
-          "candidate": 5.2,
-          "command": "same",
-          "metric": "2-wave wall time",
-          "qualified": "no",
-          "unit": "s",
-          "workload": "SmolLM3-3B Q4 in WSL2 RX 9060 XT"
-        }
-      ],
-      "phase": "phase 4",
-      "phase_num": 4,
-      "status": "in_progress",
-      "task_id": "thinking-core-v1",
-      "timestamp": 1796521578.70916,
-      "timestamp_str": "2026-12-06 04:46:18",
-      "workspaces": [
-        {
-          "name": "thinking-core",
-          "path": "projects/thinking-core"
-        }
-      ]
-    },
-    {
-      "agent": "kilo",
-      "checklists": "passed",
-      "description": "[4/4] Wave 12 complete: antithetic (+/-scale) verified-task micro-waves with adaptive perturbation radius (halve on reject, 1.5x on accept, 1e-4 floor) and 1e-6 improvement gate; live 3B accepted 2 waves for cumulative -0.01903 NLL/token (0.33%) with exact restore on rejects; 112 CPU + 122 ROCm tests and 5/5 gates green",
-      "files_affected": [
-        ".aikit/codebase_map.md",
-        ".aikit/task_ledger.json",
-        ".aikit/task_ledger_archive.jsonl",
-        "README.md",
-        "docs/AGENT_GUIDE.md",
-        "docs/state_machines.md",
-        "kernels/thinking_kernels.hip",
-        "src/backend_rocm.rs",
-        "src/engine/mod.rs",
-        "src/main.rs",
-        "src/model/mod.rs",
-        "src/model/tokenizer.rs",
-        "src/shell/daemon.rs",
-        "src/shell/mod.rs",
-        "tests/suite/m12_rocm_smoke.rs",
-        "tests/suite/m14_fsm_audit_wave2.rs",
-        "tests/suite/m15_agent_ergonomics.rs",
-        "tests/suite/mod.rs",
-        "src/engine/conversation.rs",
-        "src/engine/micro_trainer.rs",
-        "src/engine/self_improve.rs",
-        "src/engine/spec_decode.rs",
-        "src/model/expert_checkpoint.rs",
-        "src/shell/expert_store.rs",
-        "src/shell/gpu_train.rs",
-        "tests/suite/m17_pld_spec_decode.rs",
-        "tests/suite/m18_conversation_stream.rs",
-        "tests/suite/m19_self_improve.rs"
-      ],
-      "handoff": {
-        "evidence": "5.77518 -> 5.76369 -> 5.75615 across committed waves, KL <= 0.0001, 112 CPU tests, 122 ROCm tests, clippy clean both, 5/5 gates",
-        "next": "add fused GPU expert forward to remove the CPU bridge on active experts, then wire coding-task verification into the suite",
-        "open": "one-sided search could not accept at 1e-5 scale because achievable gain fell below the 1e-4 threshold, fixed by the floor",
-        "state": "accepted deltas persist to experts.tc (14MB) and reload baseline exactly, counters reflect last checkpoint, scale floor 1e-4 with min improvement 1e-6"
-      },
-      "measurements": [
-        {
-          "baseline": 5.77518,
-          "candidate": 5.75615,
-          "command": "thinking-core up --model ... --quant q4 followed by thinking-core train 8 then train 1 (WSL2)",
-          "metric": "verified-task NLL per answer token after 2 committed waves",
-          "qualified": "no",
-          "unit": "nll",
-          "workload": "SmolLM3-3B Q4 daemon, 8+1 antithetic waves, 2 procedural tasks per wave"
-        },
-        {
-          "baseline": 10.4,
-          "candidate": 18.7,
-          "command": "thinking-core train 8",
-          "metric": "wave block wall time for 8 antithetic waves",
-          "qualified": "no",
-          "unit": "s",
-          "workload": "2 tasks, 2 score+KL evals per wave"
-        }
-      ],
-      "phase": "phase 4",
-      "phase_num": 4,
-      "status": "in_progress",
-      "task_id": "thinking-core-v1",
-      "timestamp": 1796523016.34753,
-      "timestamp_str": "2026-12-06 05:10:16",
-      "workspaces": [
-        {
-          "name": "thinking-core",
-          "path": "projects/thinking-core"
-        }
-      ]
-    },
     {
       "agent": "kilo",
       "checklists": "passed",
@@ -693,6 +423,77 @@
       "task_id": "thinking-core-v1",
       "timestamp": 1796717066.49501,
       "timestamp_str": "2026-12-08 11:04:26"
+    },
+    {
+      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
+      "description": "[1/4] Diagnose the 16-wave no-promotion plateau (candidate-vs-baseline flips on the 241 Validation suite) and test whether the fixed 6-step/1-layer update budget is the bottleneck with a controlled stronger-training A/B",
+      "files_affected": [],
+      "impact_assessment": {
+        "benefits": "Evidence-based diagnosis plus an adaptive train-strength policy that escalates optimization only when a cycle is behaviorally inconclusive, so continuous waves stop burning GPU time on no-op candidates",
+        "mitigation": "Pure policy unit tests, failing-first, full CPU suite, 6/6 AIKit gates, then a measured wave against the frozen wave14 Validation baseline before delivery",
+        "risks": "contract: self-improve human summary and JSON gain additive strength fields; dependency: none (std only); concurrency: single-threaded GPU waves stay serial; state: per-run adaptive strength must never corrupt experts.tc or the replay buffer",
+        "why": "Waves 17-32 produced 16 consecutive non-promotions with candidate net gains of -11..+0, so the loop is stuck perturbing about 9 of 241 tasks with no accumulated improvement"
+      },
+      "phase": "planning",
+      "phase_num": 2,
+      "plan_digest": "1c907c5a05bbf00d03d5ac276b05f4b7aa4a5efa9198211531ada48d2d704d6d",
+      "status": "in_progress",
+      "task_id": "thinking-core-loop-2026-12-08",
+      "timestamp": 1796717956.10164,
+      "timestamp_str": "2026-12-08 11:19:16"
+    },
+    {
+      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
+      "description": "[1/4] Re-plan from measured diagnosis: waves 17-32 changed only 1-31/241 tasks with net -11..+0; 12-step training improved train NLL 2.2614->2.2033 and stayed in KL budget but regressed Validation math 21->16, while 34/95 pooled math traces teach a bare reference integer with no derivation. M2: add a verifier-checked worked parity solution and use it for unsolved Train math traces; M3: measure the fix in a gated A/B; M4: sync docs and deliver",
+      "files_affected": [],
+      "impact_assessment": {
+        "benefits": "Process supervision gives the model a derivable chain for exactly the tasks it fails, while the solution text is locally re-verified against the exact answer so no unverified target can enter the replay buffer",
+        "mitigation": "Failing-first pure tests over hundreds of seeds plus a non-parity negative case, full CPU suite, 6/6 gates, and a measured pool-fixed A/B against the frozen wave14 baseline",
+        "risks": "contract: self-play trace winning_reply text changes, no CLI/JSON field change; dependency: none (existing math_logic); concurrency: trace generation stays on the existing single-threaded collection path; state: trace TSV format unchanged and older buffers still decode",
+        "why": "The loop is not data-starved but supervision-starved: hard math examples are taught as a bare answer, so stronger optimization memorizes answers and damages held-out math reasoning"
+      },
+      "phase": "planning",
+      "phase_num": 2,
+      "plan_digest": "5885f57c6c1a014531b6217beb66bab402bdbb752a4035420872937570977dde",
+      "status": "in_progress",
+      "task_id": "thinking-core-loop-2026-12-08",
+      "timestamp": 1796718771.19121,
+      "timestamp_str": "2026-12-08 11:32:51"
+    },
+    {
+      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
+      "checklists": "passed",
+      "description": "[3/4] Measured fix + diagnosis complete: waves 17-32 changed 1-31/241 tasks with net -11..0; controlled A/B/C showed 12-step 4-layer updates maximize train NLL (2.2614->2.2033, KL 0.026) but regress Validation net -7..-9, math 21->16 regardless of math supervision (D: -9, E without math traces: -8), and 40 steps diverge (KL 0.75). Added verifier-checked parity derivations for bare unsolved math traces (32/128 wave-32, 34/95 pooled) with a 300-seed test and ADR-002; documented the plateau and open levers. 142 tests, clippy clean, 6/6 AIKit gates",
+      "files_affected": [],
+      "handoff": {
+        "evidence": "docs/self_improve_plateau.md, exp_b/exp_d/exp_e logs and TSVs under ~/.thinking-core/v4",
+        "next": "implement accuracy-aligned expert search and trainable router growth, then instrument post-train free VRAM",
+        "open": "math accuracy is a brittle boundary at 12 steps",
+        "state": "fix and docs committed, no promotion"
+      },
+      "phase": "verification",
+      "phase_num": 4,
+      "status": "in_progress",
+      "task_id": "thinking-core-loop-2026-12-08",
+      "timestamp": 1796720251.31343,
+      "timestamp_str": "2026-12-08 11:57:31"
+    },
+    {
+      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
+      "delivery": {
+        "forced": false,
+        "roots": [
+          ""
+        ]
+      },
+      "description": "Task 'thinking-core-loop-2026-12-08' completed successfully.",
+      "head": "378e6dfe4aa791edbdb34808e60cf97d3aee75a3",
+      "phase": "completed",
+      "phase_num": 5,
+      "status": "completed",
+      "task_id": "thinking-core-loop-2026-12-08",
+      "timestamp": 1796720281.85544,
+      "timestamp_str": "2026-12-08 11:58:01"
     }
   ],
   "version": 1
