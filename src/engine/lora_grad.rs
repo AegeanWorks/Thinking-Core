@@ -247,3 +247,27 @@ pub fn should_promote_net_gain(
             && improvements >= regressions.saturating_add(n)
     })
 }
+
+/// LockedTest confirmation for a dev-gate promotion: accept a significant improvement or the
+/// same net-gain rule, and always reject a significant regression.
+pub fn should_confirm_locked_test(
+    improvements: usize,
+    regressions: usize,
+    is_sig_regression: bool,
+    is_sig_improvement: bool,
+) -> bool {
+    is_sig_improvement
+        || should_promote_net_gain(improvements, regressions, is_sig_regression, Some(2))
+}
+
+/// Returns a warning when the confirmation baseline size is inconsistent with the
+/// 240-task LockedTest suite. Empty baselines are handled by the caller.
+pub fn confirmation_baseline_warning(len: usize) -> Option<String> {
+    if len != 0 && !(200..=260).contains(&len) {
+        Some(format!(
+            "LockedTest confirmation baseline has {len} tasks; expected about 240."
+        ))
+    } else {
+        None
+    }
+}

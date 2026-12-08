@@ -42,7 +42,12 @@ pub fn parse_file_patches(response: &str) -> Option<Vec<(String, String)>> {
     let flush = |name: &mut Option<String>, lines: &mut Vec<&str>, acc: &mut Vec<(String, String)>| {
         if let Some(fname) = name.take() {
             let raw = lines.join("\n");
-            let trimmed = strip_outer_fence(raw.trim());
+            let trimmed = extract_fenced_code(&raw)
+                .or_else(|| {
+                    let fallback = strip_outer_fence(raw.trim());
+                    (!fallback.is_empty()).then_some(fallback)
+                })
+                .unwrap_or("");
             if !trimmed.is_empty() {
                 acc.push((fname, trimmed.to_string()));
             }
@@ -74,6 +79,20 @@ fn is_safe_rel_filename(name: &str) -> bool {
         && name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/'))
+}
+
+/// Extracts the first fenced code block from a file body, allowing the model to put an
+/// explanation before the fence. Returns None when no fenced block is present.
+fn extract_fenced_code(raw: &str) -> Option<&str> {
+    let start = raw.find("```")?;
+    let after = &raw[start + 3..];
+    let after = after
+        .strip_prefix("python")
+        .or_else(|| after.strip_prefix("rust"))
+        .unwrap_or(after);
+    let end = after.find("```").unwrap_or(after.len());
+    let code = after[..end].trim();
+    (!code.is_empty()).then_some(code)
 }
 
 fn strip_outer_fence(s: &str) -> &str {

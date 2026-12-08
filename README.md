@@ -25,6 +25,12 @@ cargo +stable-x86_64-pc-windows-gnu test
 | Repair memory and map, then check | `aikit fix thinking-core` |
 | Resume an interrupted task | `aikit resume thinking-core` |
 
+## Benchmark Profiles & 3-Pillar Scorecard
+
+`thinking-core eval --profile full` runs the balanced 241-task Validation suite: **92 Coding & SWE** (code generation, repo patching, code tracing), **82 Reasoning & Math** (math, reasoning, counterfactual pairs), and **67 Context & Recall** (long-context retrieval and exact recall). The summary prints both the three capability pillars and the readable sub-skill labels (`code-gen`, `repo-patch`, `code-trace`, `math`, `reasoning`, `counterfactual`, `long-context`, `recall`). `--profile fast` is a short smoke mix. Individual `--math`/`--code`/... and `--train-*` flags override any preset value, in any argument order. `--think` still raises the token cap to 512 unless `--max-tokens` is explicit, and `--split all` keeps the preset counts instead of doubling them per split. The 241 suite is an internal composite (173 custom + 68 embedded Anvil tasks), not a public benchmark; see [`benchmarks/BENCHMARK_CARD.md`](benchmarks/BENCHMARK_CARD.md) for the frozen v1 composition, scoring, provenance, splits and limitations. Anvil is the internal OOD suite, reported as code comprehension, exact recall, long context and short reasoning; `--anvil`/`--ood` controls its count. `--repo-proc N` runs N procedural supplemental repo tasks; they are separate from the frozen 241 v1 suite.
+
+On-policy self-play batches up to four samples per prompt (shared-prompt prefill) and verifies with a work-stealing pool of 4-8 sandbox workers. Rust training also draws fresh procedural tasks each cycle, so continuous waves are no longer limited to the fixed Train set.
+
 ## Speculative Decoding (PLD)
 
 Greedy decode uses adaptive Prompt Lookup speculative decoding (`gamma = 4`). One batched verification pass checks up to `1 + gamma` tokens, and a shared-weight Q4 multi-row kernel reads each packed weight once per 8-row tile. Low-acceptance batches disable drafting for 16 steps, so chat never regresses below plain greedy decode. On RX 9060 XT Q4, a 5-row verification batch is 1.76x faster than five sequential decode steps; pass `--no-pld` to `generate` for A/B benchmarks.

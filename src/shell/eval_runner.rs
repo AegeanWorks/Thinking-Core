@@ -590,6 +590,7 @@ pub mod rocm_eval {
         pub code_count: usize,
         pub polyglot_count: usize,
         pub repo_count: usize,
+        pub repo_proc_count: usize,
         pub context_count: usize,
         pub anvil_count: usize,
         pub repair_turns: usize,
@@ -941,7 +942,8 @@ pub mod rocm_eval {
             .saturating_add(opts.pair_count.saturating_mul(2))
             .saturating_add(opts.code_count)
             .saturating_add(opts.polyglot_count)
-            .saturating_add(opts.repo_count);
+            .saturating_add(opts.repo_count)
+            .saturating_add(opts.repo_proc_count);
         let short_pool_len = opts.context_count.saturating_add(anvil_tasks.len());
         let mut puzzles = math_puzzles_for_split(opts.split, opts.math_count);
         if opts.reasoning_count > 0 {
@@ -956,10 +958,17 @@ pub mod rocm_eval {
             .into_iter()
             .take(opts.polyglot_count)
             .collect();
-        let repo_tasks: Vec<_> = mini_repo_tasks_for_split(opts.split)
+        let mut repo_tasks: Vec<_> = mini_repo_tasks_for_split(opts.split)
             .into_iter()
             .take(opts.repo_count)
             .collect();
+        if opts.repo_proc_count > 0 {
+            repo_tasks.extend(
+                crate::verify::repo_proc::procedural_repo_tasks(0, opts.repo_proc_count)
+                    .into_iter()
+                    .map(|task| task.into_static()),
+            );
+        }
         let context_tasks = context_tasks_for_split(opts.split, opts.context_count);
 
         let max_batch = std_pool_len.max(short_pool_len).min(32);
@@ -1049,8 +1058,17 @@ pub mod rocm_eval {
                     false,
                 );
                 let _ = ctx.generate_no_pld(&probe_prompt, 16)?;
-                let (_, probe_toks, probe_secs) = ctx.generate_no_pld(&probe_prompt, 128)?;
-                probe_toks as f64 / probe_secs
+                // Median of three 128-token probes so a single clock/thermal spike cannot
+                // trip or hide the promotion speed floor.
+                let mut samples = Vec::with_capacity(3);
+                for _ in 0..3 {
+                    let (_, probe_toks, probe_secs) = ctx.generate_no_pld(&probe_prompt, 128)?;
+                    if probe_secs > 0.0 {
+                        samples.push(probe_toks as f64 / probe_secs);
+                    }
+                }
+                samples.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                samples.get(samples.len() / 2).copied().unwrap_or(0.0)
             };
 
             // 2-4a1c. Mega-batch ALL standard-budget prompts (math + pairs + rust + polyglot + mini-repo)

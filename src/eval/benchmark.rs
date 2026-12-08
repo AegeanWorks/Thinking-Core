@@ -198,6 +198,22 @@ pub fn math_puzzles_for_train_offset(offset: usize, count: usize) -> Vec<Procedu
         .collect()
 }
 
+/// Generates Train-only counterfactual math pairs for CPO: each pair shares the same
+/// numeric structure but differs at the boundary, so the two answers differ by one.
+/// The offset rotates deterministically inside the Train seed band.
+pub fn perturbation_train_pairs(
+    offset: usize,
+    count: usize,
+) -> Vec<(ProceduralPuzzle, ProceduralPuzzle)> {
+    let base = EvalSplit::Train.math_base_seed() + 10_000;
+    (0..count)
+        .map(|i| {
+            let s = base + ((offset + i) as u64) * 2;
+            generate_perturbation_pair(s)
+        })
+        .collect()
+}
+
 /// Generates `count` diverse procedural reasoning puzzles across 5 distinct families
 /// (multi-step inventory/linear word problems, modular/CRT constraint search, conditional
 /// state-machine recurrence, pair combinatorics, and deductive ordering logic).
@@ -722,6 +738,7 @@ pub fn classify_outcome_category(task_id: &str) -> &'static str {
         "reasoning"
     } else if task_id.starts_with("rust-")
         || task_id.starts_with("train-rust-")
+        || task_id.starts_with("train-proc-rust-")
         || task_id.starts_with("val-rust-")
         || task_id.starts_with("test-rust-")
     {
@@ -813,6 +830,94 @@ pub fn format_category_breakdown_json(cats: &[(&'static str, usize, usize)]) -> 
         .collect::<Vec<_>>()
         .join(",");
     format!("{{{inner}}}")
+}
+
+/// Maps any benchmark `task_id` into one of the 3 top-level capability pillars and a readable
+/// sub-skill label (`code-gen`, `repo-patch`, `code-trace`, `math`, `reasoning`, `counterfactual`,
+/// `long-context`, `recall`).
+pub fn classify_outcome_pillar(task_id: &str) -> (&'static str, &'static str) {
+    match classify_outcome_category(task_id) {
+        "rust" | "python" | "cpp" | "html" => ("Coding & SWE", "code-gen"),
+        "mini_repo" => ("Coding & SWE", "repo-patch"),
+        "ood_code_read" => ("Coding & SWE", "code-trace"),
+        "math" => ("Reasoning & Math", "math"),
+        "reasoning" | "ood_reasoning" => ("Reasoning & Math", "reasoning"),
+        "pairs" => ("Reasoning & Math", "counterfactual"),
+        "context" | "ood_context" => ("Context & Recall", "long-context"),
+        "ood_recall" => ("Context & Recall", "recall"),
+        _ => ("Other", "other"),
+    }
+}
+
+/// Aggregates `(task_id, passed)` outcomes into the 3 top-level capability pillars.
+pub fn summarize_outcomes_by_pillar(
+    outcomes: &[(String, bool)],
+) -> Vec<(&'static str, usize, usize)> {
+    const ORDER: [&str; 4] = [
+        "Coding & SWE",
+        "Reasoning & Math",
+        "Context & Recall",
+        "Other",
+    ];
+    let mut counts = [(0usize, 0usize); 4];
+    for (tid, passed) in outcomes {
+        let (pillar, _) = classify_outcome_pillar(tid);
+        if let Some(idx) = ORDER.iter().position(|&k| k == pillar) {
+            counts[idx].1 += 1;
+            if *passed {
+                counts[idx].0 += 1;
+            }
+        }
+    }
+    ORDER
+        .iter()
+        .zip(counts)
+        .filter(|(_, (_, total))| *total > 0)
+        .map(|(&name, (p, t))| (name, p, t))
+        .collect()
+}
+
+/// Aggregates `(task_id, passed)` outcomes into readable sub-skill labels (`code-gen`,
+/// `repo-patch`, `code-trace`, `math`, `reasoning`, `counterfactual`, `long-context`, `recall`).
+pub fn summarize_outcomes_by_subskill(
+    outcomes: &[(String, bool)],
+) -> Vec<(&'static str, usize, usize)> {
+    const ORDER: [&str; 9] = [
+        "code-gen",
+        "repo-patch",
+        "code-trace",
+        "math",
+        "reasoning",
+        "counterfactual",
+        "long-context",
+        "recall",
+        "other",
+    ];
+    let mut counts = [(0usize, 0usize); 9];
+    for (tid, passed) in outcomes {
+        let (_, sub) = classify_outcome_pillar(tid);
+        if let Some(idx) = ORDER.iter().position(|&k| k == sub) {
+            counts[idx].1 += 1;
+            if *passed {
+                counts[idx].0 += 1;
+            }
+        }
+    }
+    ORDER
+        .iter()
+        .zip(counts)
+        .filter(|(_, (_, total))| *total > 0)
+        .map(|(&name, (p, t))| (name, p, t))
+        .collect()
+}
+
+/// Formats a compact 1-line human-readable 3-pillar summary.
+pub fn format_pillar_breakdown_line(pillars: &[(&'static str, usize, usize)]) -> String {
+    pillars
+        .iter()
+        .map(|(name, p, t)| format!("{name}={p}/{t} ({:.1}%)", (*p as f64 / *t as f64) * 100.0))
+        .collect::<Vec<_>>()
+        .join(" | ")
 }
 
 /// Procedural context-retrieval & needle-in-a-haystack suite (3 families: distractor KV needle,

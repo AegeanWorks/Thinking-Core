@@ -22,6 +22,40 @@ pub fn load_traces(path: &Path) -> Result<TraceBuffer, String> {
     decode_traces(&text)
 }
 
+/// Phase-level self-play counters. Instrumentation only; it never changes sampling or verification.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SelfPlayStats {
+    pub attempts: usize,
+    pub solved: usize,
+    pub math_secs: f64,
+    pub rust_secs: f64,
+    pub poly_secs: f64,
+    pub repo_secs: f64,
+    pub exact_secs: f64,
+    pub context_secs: f64,
+}
+
+/// Formats the one-line self-play measurement log used by the controlled speed A/B.
+pub fn format_self_play_stats(
+    samples: usize,
+    batch_cap: usize,
+    traces: usize,
+    elapsed_secs: f64,
+    stats: &SelfPlayStats,
+) -> String {
+    format!(
+        "[self-play] samples={samples} batch_cap={batch_cap} attempts={} solved={} traces={traces} elapsed={elapsed_secs:.2}s math={:.2}s rust={:.2}s poly={:.2}s repo={:.2}s exact={:.2}s context={:.2}s",
+        stats.attempts,
+        stats.solved,
+        stats.math_secs,
+        stats.rust_secs,
+        stats.poly_secs,
+        stats.repo_secs,
+        stats.exact_secs,
+        stats.context_secs
+    )
+}
+
 #[cfg(feature = "rocm")]
 pub mod rocm_self_play {
     use crate::backend_rocm::{
@@ -33,13 +67,21 @@ pub mod rocm_self_play {
     use crate::engine::trace_buffer::{TraceBuffer, VerifiedTrace};
     use crate::eval::benchmark::{
         context_tasks_for_train_offset, exact_code_tasks_for_train_offset,
-        math_puzzles_for_train_offset, reasoning_puzzles_for_split, strip_think_block,
-        verify_math_response, EvalSplit,
+        math_puzzles_for_train_offset, perturbation_train_pairs, reasoning_puzzles_for_split,
+        strip_think_block, verify_math_response, EvalSplit,
     };
     use crate::model::tokenizer::{format_smollm3_chat, BpeTokenizer};
-    use crate::shell::eval_runner::{verify_polyglot_code_sandboxed, verify_rust_code_sandboxed};
+    use crate::shell::eval_runner::{
+        verify_mini_repo_sandboxed, verify_polyglot_code_sandboxed, verify_rust_code_sandboxed,
+    };
     use crate::verify::polyglot_code::procedural_polyglot_train_tasks;
-    use crate::verify::rust_code::{rust_tasks_for_split, train_rust_reference_solution};
+    use crate::verify::mini_repo::MiniRepoTask;
+    use crate::verify::repo_proc::procedural_repo_tasks;
+    use crate::verify::rust_code::{
+        procedural_rust_train_tasks, rust_tasks_for_split, train_rust_reference_solution,
+        OwnedRustCodeTask,
+    };
+    use super::{format_self_play_stats, SelfPlayStats};
 
     #[derive(Debug, Clone)]
     pub struct SelfPlayOptions {
@@ -48,6 +90,8 @@ pub mod rocm_self_play {
         pub train_math_offset: usize,
         pub rust_tasks: usize,
         pub polyglot_tasks: usize,
+        pub repo_tasks: usize,
+        pub perturbation_tasks: usize,
         pub exact_code_tasks: usize,
         pub context_tasks: usize,
         pub samples_per_task: usize,
@@ -66,6 +110,8 @@ pub mod rocm_self_play {
                 train_math_offset: 0,
                 rust_tasks: 8,
                 polyglot_tasks: 0,
+                repo_tasks: 0,
+                perturbation_tasks: 0,
                 exact_code_tasks: 0,
                 context_tasks: 0,
                 samples_per_task: 4,
@@ -399,6 +445,66 @@ pub mod rocm_self_play {
         Ok(results)
     }
 
+    /// Runs `worker_fn` across a work-stealing pool of `available_parallelism().clamp(4, 8)`
+    /// threads, preserving exact deterministic slot order.
+    fn verify_jobs_parallel<J, F>(jobs: Vec<J>, worker_fn: F) -> Result<Vec<bool>, String>
+    where
+        J: Send + 'static,
+        F: Fn(J) -> bool + Send + Sync + 'static,
+    {
+        let total = jobs.len();
+        if total == 0 {
+            return Ok(Vec::new());
+        }
+        let workers = std::thread::available_parallelism()
+            .map_or(4, |n| n.get().clamp(4, 8))
+            .min(total);
+        let queue = std::sync::Arc::new(std::sync::Mutex::new(
+            jobs.into_iter()
+                .enumerate()
+                .collect::<std::collections::VecDeque<_>>(),
+        ));
+        let func = std::sync::Arc::new(worker_fn);
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let q = std::sync::Arc::clone(&queue);
+            let f = std::sync::Arc::clone(&func);
+            handles.push(std::thread::spawn(move || {
+                let mut local = Vec::new();
+                loop {
+                    let next = {
+                        let mut g = q.lock().unwrap_or_else(|e| e.into_inner());
+                        g.pop_front()
+                    };
+                    let Some((slot, job)) = next else {
+                        break;
+                    };
+                    local.push((slot, f(job)));
+                }
+                local
+            }));
+        }
+        let mut out = vec![false; total];
+        let mut first_err: Option<String> = None;
+        for h in handles {
+            match h.join() {
+                Ok(items) => {
+                    for (slot, ok) in items {
+                        out[slot] = ok;
+                    }
+                }
+                Err(_) if first_err.is_none() => {
+                    first_err = Some("Self-play verifier worker thread panicked.".to_string());
+                }
+                Err(_) => {}
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(out)
+    }
+
     /// Collects verified winning traces (and optional losing attempts for CPO/SimPO) strictly from
     /// `EvalSplit::Train` (never touches `Validation` or `LockedTest`).
     pub fn collect_train_traces(
@@ -457,8 +563,11 @@ pub mod rocm_self_play {
             .unwrap_or(model.config.eos_token_id);
         let k = opts.samples_per_task.max(1);
         let mut buffer = TraceBuffer::new();
+        let collect_t0 = std::time::Instant::now();
+        let mut stats = SelfPlayStats::default();
 
         // 1. Train-split procedural math + 5-family reasoning tasks (batched B<=32 greedy Attempt 0).
+        let math_t0 = std::time::Instant::now();
         let mut train_puzzles = math_puzzles_for_train_offset(opts.train_math_offset, opts.math_tasks);
         if opts.reasoning_tasks > 0 {
             train_puzzles.extend(reasoning_puzzles_for_split(
@@ -467,6 +576,7 @@ pub mod rocm_self_play {
                 opts.reasoning_tasks,
             ));
         }
+        stats.attempts += train_puzzles.len();
         let puzzle_prompts: Vec<String> = train_puzzles
             .iter()
             .map(|p| format_smollm3_chat(None, &p.task.prompt, opts.think))
@@ -484,42 +594,54 @@ pub mod rocm_self_play {
                 puzzle_loses[ti] = Some(reply0);
             }
         }
-        for attempt in 1..k {
+        let mut attempt_base = 1usize;
+        while attempt_base < k {
+            let round_end = (attempt_base + 4).min(k);
             let pending: Vec<usize> = (0..train_puzzles.len())
                 .filter(|&ti| puzzle_wins[ti].is_none())
                 .collect();
             if pending.is_empty() {
                 break;
             }
-            let batch_items: Vec<(String, SamplingParams)> = pending
-                .iter()
-                .map(|&ti| {
+            let mut batch_meta = Vec::with_capacity(pending.len() * (round_end - attempt_base));
+            let mut batch_items = Vec::with_capacity(pending.len() * (round_end - attempt_base));
+            for &ti in &pending {
+                for attempt in attempt_base..round_end {
                     let s = opts.seed ^ ((ti as u64) << 16) ^ (attempt as u64 * 1009);
-                    (
+                    batch_meta.push(ti);
+                    batch_items.push((
                         puzzle_prompts[ti].clone(),
                         SamplingParams {
                             temperature: opts.temperature,
                             top_p: opts.top_p,
                             seed: s,
                         },
-                    )
-                })
-                .collect();
+                    ));
+                }
+            }
+            stats.attempts += batch_items.len();
             let replies = generate_sampled_batch(
                 model, gpu, tok, &mut caches, &batched_caches, &d_batch_pos, &mut ws, &mut graph,
                 &batch_items, opts.max_tokens, eos,
             )?;
-            for (ti, reply) in pending.into_iter().zip(replies) {
-                if verify_math_response(&reply, train_puzzles[ti].exact_answer).passed {
+            for (ti, reply) in batch_meta.into_iter().zip(replies) {
+                if puzzle_wins[ti].is_none()
+                    && verify_math_response(&reply, train_puzzles[ti].exact_answer).passed
+                {
                     puzzle_wins[ti] = Some(reply);
                 }
             }
+            attempt_base = round_end;
         }
+        stats.solved += puzzle_wins.iter().filter(|w| w.is_some()).count();
         for ((puzzle, formatted), (win, lose)) in train_puzzles
             .into_iter()
             .zip(puzzle_prompts)
             .zip(puzzle_wins.into_iter().zip(puzzle_loses))
         {
+            // Hard-example SFT: unsolved Train puzzles still learn the exact reference answer,
+            // with the model's wrong attempt kept as the CPO negative.
+            let win = win.or_else(|| Some(puzzle.exact_answer.to_string()));
             if let Some(winning_reply) = win {
                 buffer.push(VerifiedTrace {
                     task_id: puzzle.task.id,
@@ -530,47 +652,76 @@ pub mod rocm_self_play {
             }
         }
 
-        // 2. Train-split Rust coding tasks (batched greedy Attempt 0 + parallel rustc verify).
-        let mut train_rust = rust_tasks_for_split(EvalSplit::Train);
-        if !train_rust.is_empty() {
-            let rot = opts.train_math_offset % train_rust.len();
-            train_rust.rotate_left(rot);
+        // 1b. Train-only counterfactual math pairs: the same prompt is paired with the correct
+        // count and the boundary-flipped count, so each pair yields two hard CPO examples.
+        if opts.perturbation_tasks > 0 {
+            for (inclusive, strict) in
+                perturbation_train_pairs(opts.train_math_offset, opts.perturbation_tasks)
+            {
+                let chosen = inclusive.exact_answer.to_string();
+                let rejected = strict.exact_answer.to_string();
+                buffer.push(VerifiedTrace {
+                    task_id: inclusive.task.id,
+                    prompt: format_smollm3_chat(None, &inclusive.task.prompt, opts.think),
+                    winning_reply: chosen.clone(),
+                    losing_reply: Some(rejected.clone()),
+                });
+                buffer.push(VerifiedTrace {
+                    task_id: strict.task.id,
+                    prompt: format_smollm3_chat(None, &strict.task.prompt, opts.think),
+                    winning_reply: rejected,
+                    losing_reply: Some(chosen),
+                });
+            }
         }
-        let train_rust: Vec<_> = train_rust.into_iter().take(opts.rust_tasks).collect();
+
+        stats.math_secs = math_t0.elapsed().as_secs_f64();
+
+        // 2. Train-split Rust coding tasks (static + procedural Train Rust for unlimited diversity).
+        let rust_t0 = std::time::Instant::now();
+        let mut static_rust = rust_tasks_for_split(EvalSplit::Train);
+        if !static_rust.is_empty() {
+            let rot = opts.train_math_offset % static_rust.len();
+            static_rust.rotate_left(rot);
+        }
+        // Reserve a small rotating slice of the fixed suite, then fill the rest of the requested
+        // Rust batch from fresh procedural tasks. This keeps training anchored to the canonical
+        // task shapes while giving continuous waves unlimited, non-repeating diversity.
+        const STATIC_RUST_MAX: usize = 15;
+        let static_take = opts.rust_tasks.min(STATIC_RUST_MAX);
+        let mut train_rust: Vec<OwnedRustCodeTask> = static_rust
+            .into_iter()
+            .take(static_take)
+            .map(|t| OwnedRustCodeTask {
+                id: t.id.to_string(),
+                prompt: t.prompt.to_string(),
+                test_harness: t.test_harness.to_string(),
+                reference_solution: train_rust_reference_solution(t.id)
+                    .unwrap_or_default()
+                    .to_string(),
+            })
+            .collect();
+        if opts.rust_tasks > train_rust.len() {
+            let extra = opts.rust_tasks - train_rust.len();
+            train_rust.extend(procedural_rust_train_tasks(opts.train_math_offset, extra));
+        }
         let rust_prompts: Vec<String> = train_rust
             .iter()
-            .map(|t| format_smollm3_chat(None, t.prompt, opts.think))
+            .map(|t| format_smollm3_chat(None, &t.prompt, opts.think))
             .collect();
+        stats.attempts += rust_prompts.len();
         let rust_greedy = generate_greedy_batch(
             model, gpu, tok, &mut caches, &batched_caches, &d_batch_pos, &mut ws, &mut graph,
             &rust_prompts, opts.max_tokens, eos,
         )?;
-        let mut rust_pass0 = vec![false; train_rust.len()];
-        for chunk_start in (0..train_rust.len()).step_by(4) {
-            let chunk_end = (chunk_start + 4).min(train_rust.len());
-            let mut handles = Vec::with_capacity(chunk_end - chunk_start);
-            for idx in chunk_start..chunk_end {
-                let r = rust_greedy[idx].clone();
-                let h = train_rust[idx].test_harness;
-                handles.push(std::thread::spawn(move || {
-                    (idx, verify_rust_code_sandboxed(&r, h).passed)
-                }));
-            }
-            let mut first_err: Option<String> = None;
-            for h in handles {
-                match h.join() {
-                    Ok((idx, ok)) => rust_pass0[idx] = ok,
-                    Err(_) if first_err.is_none() => {
-                        first_err =
-                            Some("Self-play Rust verifier worker thread panicked.".to_string());
-                    }
-                    Err(_) => {}
-                }
-            }
-            if let Some(err) = first_err {
-                return Err(err);
-            }
-        }
+        let rust_pass0 = verify_jobs_parallel(
+            train_rust
+                .iter()
+                .zip(rust_greedy.iter())
+                .map(|(t, r)| (r.clone(), t.test_harness.clone()))
+                .collect(),
+            |(r, h)| verify_rust_code_sandboxed(&r, &h).passed,
+        )?;
         let mut rust_wins: Vec<Option<String>> = vec![None; train_rust.len()];
         let mut rust_loses: Vec<Option<String>> = vec![None; train_rust.len()];
         for (ti, reply0) in rust_greedy.into_iter().enumerate() {
@@ -580,72 +731,64 @@ pub mod rocm_self_play {
                 rust_loses[ti] = Some(reply0);
             }
         }
-        for attempt in 1..k {
+        let mut rust_attempt_base = 1usize;
+        while rust_attempt_base < k {
+            let round_end = (rust_attempt_base + 4).min(k);
             let pending: Vec<usize> = (0..train_rust.len())
                 .filter(|&ti| rust_wins[ti].is_none())
                 .collect();
             if pending.is_empty() {
                 break;
             }
-            let batch_items: Vec<(String, SamplingParams)> = pending
-                .iter()
-                .map(|&ti| {
+            let mut batch_meta = Vec::with_capacity(pending.len() * (round_end - rust_attempt_base));
+            let mut batch_items =
+                Vec::with_capacity(pending.len() * (round_end - rust_attempt_base));
+            for &ti in &pending {
+                for attempt in rust_attempt_base..round_end {
                     let s = opts.seed ^ 0xA5A5_0000 ^ ((ti as u64) << 16) ^ (attempt as u64 * 1009);
-                    (
+                    batch_meta.push(ti);
+                    batch_items.push((
                         rust_prompts[ti].clone(),
                         SamplingParams {
                             temperature: opts.temperature,
                             top_p: opts.top_p,
                             seed: s,
                         },
-                    )
-                })
-                .collect();
+                    ));
+                }
+            }
+            stats.attempts += batch_items.len();
             let replies = generate_sampled_batch(
                 model, gpu, tok, &mut caches, &batched_caches, &d_batch_pos, &mut ws, &mut graph,
                 &batch_items, opts.max_tokens, eos,
             )?;
-            for chunk in pending.iter().copied().zip(replies).collect::<Vec<_>>().chunks(4) {
-                let mut handles = Vec::with_capacity(chunk.len());
-                for (ti, reply) in chunk {
-                    let r = reply.clone();
-                    let h = train_rust[*ti].test_harness;
-                    let idx = *ti;
-                    handles.push(std::thread::spawn(move || {
-                        (idx, verify_rust_code_sandboxed(&r, h).passed, r)
-                    }));
-                }
-                let mut first_err: Option<String> = None;
-                for h in handles {
-                    match h.join() {
-                        Ok((idx, true, r)) => rust_wins[idx] = Some(r),
-                        Ok((_, false, _)) => {}
-                        Err(_) if first_err.is_none() => {
-                            first_err =
-                                Some("Self-play Rust verifier worker thread panicked.".to_string());
-                        }
-                        Err(_) => {}
-                    }
-                }
-                if let Some(err) = first_err {
-                    return Err(err);
+            let jobs: Vec<(String, String)> = batch_meta
+                .iter()
+                .zip(replies.iter())
+                .map(|(&ti, r)| (r.clone(), train_rust[ti].test_harness.clone()))
+                .collect();
+            let passed = verify_jobs_parallel(jobs, |(r, h)| verify_rust_code_sandboxed(&r, &h).passed)?;
+            for ((ti, reply), ok) in batch_meta.into_iter().zip(replies).zip(passed) {
+                if ok && rust_wins[ti].is_none() {
+                    rust_wins[ti] = Some(reply);
                 }
             }
+            rust_attempt_base = round_end;
         }
+        stats.solved += rust_wins.iter().filter(|w| w.is_some()).count();
         for ((task, formatted), (mut win, lose)) in train_rust
             .into_iter()
             .zip(rust_prompts)
             .zip(rust_wins.into_iter().zip(rust_loses))
         {
-            if win.is_none() {
-                if let Some(ref_sol) = train_rust_reference_solution(task.id) {
-                    let prefix = if opts.think { "<think>\n</think>\n" } else { "" };
-                    win = Some(format!("{prefix}```rust\n{ref_sol}\n```"));
-                }
+            if win.is_none() && !task.reference_solution.is_empty() {
+                let ref_sol = &task.reference_solution;
+                let prefix = if opts.think { "<think>\n</think>\n" } else { "" };
+                win = Some(format!("{prefix}```rust\n{ref_sol}\n```"));
             }
             if let Some(winning_reply) = win {
                 buffer.push(VerifiedTrace {
-                    task_id: task.id.to_string(),
+                    task_id: task.id,
                     prompt: formatted,
                     winning_reply,
                     losing_reply: lose,
@@ -653,43 +796,28 @@ pub mod rocm_self_play {
             }
         }
 
+        stats.rust_secs = rust_t0.elapsed().as_secs_f64();
+
         // 2b. Train-split procedural polyglot tasks (batched greedy Attempt 0 + parallel <=4 verify).
+        let poly_t0 = std::time::Instant::now();
         let poly_tasks = procedural_polyglot_train_tasks(opts.train_math_offset, opts.polyglot_tasks);
         let poly_prompts: Vec<String> = poly_tasks
             .iter()
             .map(|t| format_smollm3_chat(None, &t.prompt, opts.think))
             .collect();
+        stats.attempts += poly_prompts.len();
         let poly_greedy = generate_greedy_batch(
             model, gpu, tok, &mut caches, &batched_caches, &d_batch_pos, &mut ws, &mut graph,
             &poly_prompts, opts.max_tokens, eos,
         )?;
-        let mut poly_pass0 = vec![false; poly_tasks.len()];
-        for chunk_start in (0..poly_tasks.len()).step_by(4) {
-            let chunk_end = (chunk_start + 4).min(poly_tasks.len());
-            let mut handles = Vec::with_capacity(chunk_end - chunk_start);
-            for idx in chunk_start..chunk_end {
-                let r = poly_greedy[idx].clone();
-                let lang = poly_tasks[idx].lang;
-                let h = poly_tasks[idx].test_harness.clone();
-                handles.push(std::thread::spawn(move || {
-                    (idx, verify_polyglot_code_sandboxed(&r, lang, &h).passed)
-                }));
-            }
-            let mut first_err: Option<String> = None;
-            for h in handles {
-                match h.join() {
-                    Ok((idx, ok)) => poly_pass0[idx] = ok,
-                    Err(_) if first_err.is_none() => {
-                        first_err =
-                            Some("Self-play polyglot verifier worker thread panicked.".to_string());
-                    }
-                    Err(_) => {}
-                }
-            }
-            if let Some(err) = first_err {
-                return Err(err);
-            }
-        }
+        let poly_pass0 = verify_jobs_parallel(
+            poly_tasks
+                .iter()
+                .zip(poly_greedy.iter())
+                .map(|(t, r)| (r.clone(), t.lang, t.test_harness.clone()))
+                .collect(),
+            |(r, lang, h)| verify_polyglot_code_sandboxed(&r, lang, &h).passed,
+        )?;
         let mut poly_wins: Vec<Option<String>> = vec![None; poly_tasks.len()];
         let mut poly_loses: Vec<Option<String>> = vec![None; poly_tasks.len()];
         for (ti, reply0) in poly_greedy.into_iter().enumerate() {
@@ -699,60 +827,53 @@ pub mod rocm_self_play {
                 poly_loses[ti] = Some(reply0);
             }
         }
-        for attempt in 1..k {
+        let mut poly_attempt_base = 1usize;
+        while poly_attempt_base < k {
+            let round_end = (poly_attempt_base + 4).min(k);
             let pending: Vec<usize> = (0..poly_tasks.len())
                 .filter(|&ti| poly_wins[ti].is_none())
                 .collect();
             if pending.is_empty() {
                 break;
             }
-            let batch_items: Vec<(String, SamplingParams)> = pending
-                .iter()
-                .map(|&ti| {
+            let mut batch_meta = Vec::with_capacity(pending.len() * (round_end - poly_attempt_base));
+            let mut batch_items =
+                Vec::with_capacity(pending.len() * (round_end - poly_attempt_base));
+            for &ti in &pending {
+                for attempt in poly_attempt_base..round_end {
                     let s = opts.seed ^ 0x3C3C_0000 ^ ((ti as u64) << 16) ^ (attempt as u64 * 1009);
-                    (
+                    batch_meta.push(ti);
+                    batch_items.push((
                         poly_prompts[ti].clone(),
                         SamplingParams {
                             temperature: opts.temperature,
                             top_p: opts.top_p,
                             seed: s,
                         },
-                    )
-                })
-                .collect();
+                    ));
+                }
+            }
+            stats.attempts += batch_items.len();
             let replies = generate_sampled_batch(
                 model, gpu, tok, &mut caches, &batched_caches, &d_batch_pos, &mut ws, &mut graph,
                 &batch_items, opts.max_tokens, eos,
             )?;
-            for chunk in pending.iter().copied().zip(replies).collect::<Vec<_>>().chunks(4) {
-                let mut handles = Vec::with_capacity(chunk.len());
-                for (ti, reply) in chunk {
-                    let r = reply.clone();
-                    let lang = poly_tasks[*ti].lang;
-                    let h = poly_tasks[*ti].test_harness.clone();
-                    let idx = *ti;
-                    handles.push(std::thread::spawn(move || {
-                        (idx, verify_polyglot_code_sandboxed(&r, lang, &h).passed, r)
-                    }));
-                }
-                let mut first_err: Option<String> = None;
-                for h in handles {
-                    match h.join() {
-                        Ok((idx, true, r)) => poly_wins[idx] = Some(r),
-                        Ok((_, false, _)) => {}
-                        Err(_) if first_err.is_none() => {
-                            first_err = Some(
-                                "Self-play polyglot verifier worker thread panicked.".to_string(),
-                            );
-                        }
-                        Err(_) => {}
-                    }
-                }
-                if let Some(err) = first_err {
-                    return Err(err);
+            let jobs = batch_meta
+                .iter()
+                .zip(replies.iter())
+                .map(|(&ti, r)| (r.clone(), poly_tasks[ti].lang, poly_tasks[ti].test_harness.clone()))
+                .collect();
+            let passed = verify_jobs_parallel(jobs, |(r, lang, h)| {
+                verify_polyglot_code_sandboxed(&r, lang, &h).passed
+            })?;
+            for ((ti, reply), ok) in batch_meta.into_iter().zip(replies).zip(passed) {
+                if ok && poly_wins[ti].is_none() {
+                    poly_wins[ti] = Some(reply);
                 }
             }
+            poly_attempt_base = round_end;
         }
+        stats.solved += poly_wins.iter().filter(|w| w.is_some()).count();
         for ((task, formatted), (mut win, lose)) in poly_tasks
             .into_iter()
             .zip(poly_prompts)
@@ -776,13 +897,125 @@ pub mod rocm_self_play {
             }
         }
 
+        stats.poly_secs = poly_t0.elapsed().as_secs_f64();
+
+        // 2c. Train-split procedural mini-repo tasks (supplemental; not part of frozen v1).
+        let repo_t0 = std::time::Instant::now();
+        if opts.repo_tasks > 0 {
+            let owned = procedural_repo_tasks(1000 + opts.train_math_offset, opts.repo_tasks);
+            let repo_refs: Vec<String> = owned
+                .iter()
+                .map(|t| t.reference_response.clone())
+                .collect();
+            let repo_tasks: Vec<MiniRepoTask> =
+                owned.into_iter().map(|t| t.into_static()).collect();
+            let repo_prompts: Vec<String> = repo_tasks
+                .iter()
+                .map(|t| format_smollm3_chat(None, t.prompt, opts.think))
+                .collect();
+            stats.attempts += repo_prompts.len();
+            let repo_greedy = generate_greedy_batch(
+                model, gpu, tok, &mut caches, &batched_caches, &d_batch_pos, &mut ws, &mut graph,
+                &repo_prompts, opts.max_tokens, eos,
+            )?;
+            let repo_pass0 = verify_jobs_parallel(
+                repo_tasks
+                    .iter()
+                    .zip(repo_greedy.iter())
+                    .map(|(t, r)| (r.clone(), t.clone()))
+                    .collect(),
+                |(r, t)| verify_mini_repo_sandboxed(&r, &t).passed,
+            )?;
+            let mut repo_wins: Vec<Option<String>> = vec![None; repo_tasks.len()];
+            let mut repo_loses: Vec<Option<String>> = vec![None; repo_tasks.len()];
+            for (ti, reply0) in repo_greedy.into_iter().enumerate() {
+                if repo_pass0[ti] {
+                    repo_wins[ti] = Some(reply0);
+                } else {
+                    repo_loses[ti] = Some(reply0);
+                }
+            }
+            let mut repo_attempt_base = 1usize;
+            while repo_attempt_base < k {
+                let round_end = (repo_attempt_base + 4).min(k);
+                let pending: Vec<usize> = (0..repo_tasks.len())
+                    .filter(|&ti| repo_wins[ti].is_none())
+                    .collect();
+                if pending.is_empty() {
+                    break;
+                }
+                let per_task = round_end - repo_attempt_base;
+                let mut batch_meta = Vec::with_capacity(pending.len() * per_task);
+                let mut batch_items = Vec::with_capacity(pending.len() * per_task);
+                for &ti in &pending {
+                    for attempt in repo_attempt_base..round_end {
+                        let s = opts.seed
+                            ^ 0x5E90_0000
+                            ^ ((ti as u64) << 16)
+                            ^ (attempt as u64 * 1009);
+                        batch_meta.push(ti);
+                        batch_items.push((
+                            repo_prompts[ti].clone(),
+                            SamplingParams {
+                                temperature: opts.temperature,
+                                top_p: opts.top_p,
+                                seed: s,
+                            },
+                        ));
+                    }
+                }
+                stats.attempts += batch_items.len();
+                let replies = generate_sampled_batch(
+                    model, gpu, tok, &mut caches, &batched_caches, &d_batch_pos, &mut ws,
+                    &mut graph, &batch_items, opts.max_tokens, eos,
+                )?;
+                let jobs: Vec<(String, MiniRepoTask)> = batch_meta
+                    .iter()
+                    .zip(replies.iter())
+                    .map(|(&ti, r)| (r.clone(), repo_tasks[ti].clone()))
+                    .collect();
+                let passed = verify_jobs_parallel(jobs, |(r, t)| {
+                    verify_mini_repo_sandboxed(&r, &t).passed
+                })?;
+                for ((ti, reply), ok) in batch_meta.into_iter().zip(replies).zip(passed) {
+                    if ok && repo_wins[ti].is_none() {
+                        repo_wins[ti] = Some(reply);
+                    }
+                }
+                repo_attempt_base = round_end;
+            }
+            stats.solved += repo_wins.iter().filter(|w| w.is_some()).count();
+            for (ti, ((task, formatted), (mut win, lose))) in repo_tasks
+                .into_iter()
+                .zip(repo_prompts)
+                .zip(repo_wins.into_iter().zip(repo_loses))
+                .enumerate()
+            {
+                if win.is_none() && !repo_refs[ti].is_empty() {
+                    let prefix = if opts.think { "<think>\n</think>\n" } else { "" };
+                    win = Some(format!("{prefix}{}", repo_refs[ti]));
+                }
+                if let Some(winning_reply) = win {
+                    buffer.push(VerifiedTrace {
+                        task_id: task.id.to_string(),
+                        prompt: formatted,
+                        winning_reply,
+                        losing_reply: lose,
+                    });
+                }
+            }
+        }
+        stats.repo_secs = repo_t0.elapsed().as_secs_f64();
+
         // 3. Train-split exact-value code-reading tasks (1-pass batched B<=32 greedy CPO pairs).
+        let exact_t0 = std::time::Instant::now();
         let exact_tasks =
             exact_code_tasks_for_train_offset(opts.train_math_offset, opts.exact_code_tasks);
         let exact_prompts: Vec<String> = exact_tasks
             .iter()
             .map(|t| format_smollm3_chat(None, &t.prompt, opts.think))
             .collect();
+        stats.attempts += exact_prompts.len();
         let exact_max_tok = if opts.think {
             opts.max_tokens
         } else {
@@ -800,6 +1033,7 @@ pub mod rocm_self_play {
             let passed = strip_think_block(&reply)
                 .is_some_and(|b| b.trim().eq_ignore_ascii_case(task.expected.trim()));
             if passed {
+                stats.solved += 1;
                 buffer.push(VerifiedTrace {
                     task_id: task.id,
                     prompt: formatted,
@@ -817,14 +1051,22 @@ pub mod rocm_self_play {
             }
         }
 
+        stats.exact_secs = exact_t0.elapsed().as_secs_f64();
+
         // 4. Train-split procedural context tasks (KV recall, 2-hop cross-ref, state tracking).
+        let context_t0 = std::time::Instant::now();
         if opts.context_tasks > 0 {
-            let ctx_tasks =
-                context_tasks_for_train_offset(opts.train_math_offset, opts.context_tasks);
+            // Fresh Train variants: use a dedicated context offset band (seeds 12k+) so
+            // successive waves do not recycle the earliest context tasks. Still Train-only.
+            let ctx_tasks = context_tasks_for_train_offset(
+                2_000 + opts.train_math_offset,
+                opts.context_tasks,
+            );
             let ctx_prompts: Vec<String> = ctx_tasks
                 .iter()
                 .map(|t| format_smollm3_chat(None, &t.prompt, opts.think))
                 .collect();
+            stats.attempts += ctx_prompts.len();
             let ctx_replies = generate_greedy_batch(
                 model, gpu, tok, &mut caches, &batched_caches, &d_batch_pos, &mut ws, &mut graph,
                 &ctx_prompts, exact_max_tok, eos,
@@ -841,6 +1083,7 @@ pub mod rocm_self_play {
                         .eq_ignore_ascii_case(task.expected.trim())
                 });
                 if passed {
+                    stats.solved += 1;
                     buffer.push(VerifiedTrace {
                         task_id: task.id,
                         prompt: formatted,
@@ -859,6 +1102,18 @@ pub mod rocm_self_play {
             }
         }
 
+        stats.context_secs = context_t0.elapsed().as_secs_f64();
+        let batch_cap = batched_caches.first().map_or(1, |c| c.batch_size);
+        eprintln!(
+            "{}",
+            format_self_play_stats(
+                k,
+                batch_cap,
+                buffer.len(),
+                collect_t0.elapsed().as_secs_f64(),
+                &stats
+            )
+        );
         Ok(buffer)
     }
 }

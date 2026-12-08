@@ -355,3 +355,73 @@ fn rms_norm_add_into_rank65_heap_fallback_and_net_gain_gate_contracts() {
     assert!(!should_promote_net_gain(5, 0, true, Some(2)), "sig regression must never promote");
     assert!(!should_promote_net_gain(10, 0, false, None), "None disables net-gain gate");
 }
+
+#[cfg(feature = "rocm")]
+#[test]
+fn speed_floor_gate_rejects_throughput_regressions() {
+    use thinking_core::shell::gpu_lora_train::should_promote_speed;
+
+    assert!(should_promote_speed(90.0, None));
+    assert!(should_promote_speed(90.0, Some(90.0)));
+    assert!(should_promote_speed(95.0, Some(90.0)));
+    assert!(!should_promote_speed(89.99, Some(90.0)));
+    assert!(!should_promote_speed(0.0, Some(90.0)));
+    assert!(!should_promote_speed(f64::NAN, Some(90.0)));
+    assert!(!should_promote_speed(f64::INFINITY, Some(90.0)));
+}
+
+#[test]
+fn self_play_stats_line_reports_attempts_phases_and_traces() {
+    use thinking_core::shell::self_play::{format_self_play_stats, SelfPlayStats};
+
+    let stats = SelfPlayStats {
+        attempts: 84,
+        solved: 31,
+        math_secs: 1.5,
+        rust_secs: 2.25,
+        poly_secs: 0.5,
+        repo_secs: 0.5,
+        exact_secs: 0.25,
+        context_secs: 0.75,
+    };
+    let line = format_self_play_stats(6, 32, 40, 9.5, &stats);
+    for needle in [
+        "samples=6",
+        "batch_cap=32",
+        "attempts=84",
+        "solved=31",
+        "traces=40",
+        "elapsed=9.50s",
+        "math=1.50s",
+        "rust=2.25s",
+        "poly=0.50s",
+        "repo=0.50s",
+        "exact=0.25s",
+        "context=0.75s",
+    ] {
+        assert!(line.contains(needle), "missing '{needle}' in: {line}");
+    }
+}
+
+#[test]
+fn locked_test_confirmation_requires_improvement_or_net_gain() {
+    use thinking_core::engine::lora_grad::should_confirm_locked_test;
+
+    assert!(should_confirm_locked_test(5, 2, false, false));
+    assert!(should_confirm_locked_test(6, 6, false, true));
+    assert!(!should_confirm_locked_test(6, 6, false, false));
+    assert!(!should_confirm_locked_test(5, 4, false, false));
+    assert!(!should_confirm_locked_test(10, 2, true, false));
+}
+
+
+#[test]
+fn confirmation_baseline_warning_flags_non_240_sizes() {
+    use thinking_core::engine::lora_grad::confirmation_baseline_warning;
+
+    assert!(confirmation_baseline_warning(240).is_none());
+    assert!(confirmation_baseline_warning(0).is_none());
+    assert!(confirmation_baseline_warning(199).is_some());
+    assert!(confirmation_baseline_warning(261).is_some());
+}
+

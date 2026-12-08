@@ -730,3 +730,198 @@ pub fn rust_tasks_for_split(split: EvalSplit) -> Vec<RustCodeTask> {
         }
     }
 }
+
+/// Owned procedurally generated `Train`-only Rust task (never repeats across cycles - anti-overfitting).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnedRustCodeTask {
+    pub id: String,
+    pub prompt: String,
+    pub test_harness: String,
+    pub reference_solution: String,
+}
+
+/// Generates `count` fresh, parameterized `Train`-only Rust tasks starting at `offset`.
+///
+/// Eight disjoint families cover slice filtering/mapping, weighted iterator folding, `Option`
+/// parsing, string normalization, borrow-safe struct methods, checked `Result` arithmetic,
+/// chunked iteration, and exact token counting. Every seed injects fresh function/struct names,
+/// numeric thresholds, and test vectors, so continuous multi-cycle self-play never memorizes a
+/// fixed static training set. IDs are prefixed `train-proc-rust-` (always classified as `rust`)
+/// and can never collide with the fixed `Train`, `Validation`, or `LockedTest` suites.
+pub fn procedural_rust_train_tasks(offset: usize, count: usize) -> Vec<OwnedRustCodeTask> {
+    (0..count)
+        .map(|i| {
+            let seed = (offset as u64).wrapping_add(i as u64);
+            // SplitMix64: every seed gets its own parameter set, not one set per 8-seed family block.
+            let mut z = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            let q = z ^ (z >> 31);
+            let qi = (q % 3) as usize;
+            let a = ((q.wrapping_mul(17).wrapping_add(3)) % 7 + 2) as i32;
+            let b = ((q.wrapping_mul(31).wrapping_add(5)) % 9 + 1) as i32;
+            let lo = ((q.wrapping_mul(13).wrapping_add(1)) % 5) as i32;
+            let hi = lo + ((q.wrapping_mul(7).wrapping_add(4)) % 8 + 4) as i32;
+            let (prompt, test_harness, reference_solution) = match seed % 8 {
+                0 => {
+                    let f = format!("scale_above_{seed}");
+                    let xs = [lo - 2, lo, lo + 1, hi, hi + 2];
+                    let expected: Vec<String> = xs
+                        .iter()
+                        .copied()
+                        .filter(|&x| x > lo)
+                        .map(|x| (x * a + b).to_string())
+                        .collect();
+                    (
+                        format!(
+                            "Write a Rust function `pub fn {f}(nums: &[i32]) -> Vec<i32>` returning each `x * {a} + {b}` for every `x > {lo}`, preserving order. Reply with only the Rust code."
+                        ),
+                        format!(
+                            "#[cfg(test)] mod tests {{ use super::*; #[test] fn t() {{ assert_eq!({f}(&[{}, {}, {}, {}, {}]), vec![{}]); assert_eq!({f}(&[]), Vec::<i32>::new()); }} }}",
+                            xs[0], xs[1], xs[2], xs[3], xs[4], expected.join(", ")
+                        ),
+                        format!(
+                            "pub fn {f}(nums: &[i32]) -> Vec<i32> {{ nums.iter().copied().filter(|&x| x > {lo}).map(|x| x * {a} + {b}).collect() }}"
+                        ),
+                    )
+                }
+                1 => {
+                    let f = format!("weighted_sum_{seed}");
+                    let xs = [lo as i64 - 2, lo as i64 - 1, lo as i64, lo as i64 + 1, hi as i64];
+                    let expected: i64 = xs
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, &x)| x >= lo as i64)
+                        .map(|(i, &x)| (i as i64 + 1) * x)
+                        .sum();
+                    (
+                        format!(
+                            "Write a Rust function `pub fn {f}(nums: &[i64]) -> i64` returning the sum of `(i + 1) * x` for each element `x` at index `i` with `x >= {lo}`. Reply with only the Rust code."
+                        ),
+                        format!(
+                            "#[cfg(test)] mod tests {{ use super::*; #[test] fn t() {{ assert_eq!({f}(&[{}, {}, {}, {}, {}]), {expected}); assert_eq!({f}(&[]), 0); }} }}",
+                            xs[0], xs[1], xs[2], xs[3], xs[4]
+                        ),
+                        format!(
+                            "pub fn {f}(nums: &[i64]) -> i64 {{ nums.iter().enumerate().filter(|(_, &x)| x >= {lo}).map(|(i, &x)| (i as i64 + 1) * x).sum() }}"
+                        ),
+                    )
+                }
+                2 => {
+                    let f = format!("parse_span_{seed}");
+                    let sep = [":", "|", "/"][qi];
+                    (
+                        format!(
+                            "Write a Rust function `pub fn {f}(s: &str) -> Option<(i32, i32)>` that splits `s` on the first `{sep}` into two trimmed integers and returns `Some((left, right))` only when both parse and `left <= right`; otherwise return `None`. Reply with only the Rust code."
+                        ),
+                        format!(
+                            r#"#[cfg(test)] mod tests {{ use super::*; #[test] fn t() {{ assert_eq!({f}("{lo}{sep}{hi}"), Some(({lo}, {hi}))); assert_eq!({f}("{hi}{sep}{lo}"), None); assert_eq!({f}("bad"), None); assert_eq!({f}("{lo}{sep}x"), None); }} }}"#
+                        ),
+                        format!(
+                            "pub fn {f}(s: &str) -> Option<(i32, i32)> {{ let (a, b) = s.split_once('{sep}')?; let a = a.trim().parse::<i32>().ok()?; let b = b.trim().parse::<i32>().ok()?; (a <= b).then_some((a, b)) }}"
+                        ),
+                    )
+                }
+                3 => {
+                    let f = format!("normalize_{seed}");
+                    let sep = ["-", "_", "."][qi];
+                    (
+                        format!(
+                            "Write a Rust function `pub fn {f}(s: &str) -> String` that trims, lowercases each whitespace-separated word with `to_ascii_lowercase`, and joins them with `{sep}`. Reply with only the Rust code."
+                        ),
+                        format!(
+                            r#"#[cfg(test)] mod tests {{ use super::*; #[test] fn t() {{ assert_eq!({f}("  Hello   WORLD "), "hello{sep}world"); assert_eq!({f}("   "), ""); }} }}"#
+                        ),
+                        format!(
+                            r#"pub fn {f}(s: &str) -> String {{ s.split_whitespace().map(|w| w.to_ascii_lowercase()).collect::<Vec<_>>().join("{sep}") }}"#
+                        ),
+                    )
+                }
+                4 => {
+                    let name = format!("SliceStats_{seed}");
+                    let vals = [lo, hi, lo + 1];
+                    let span = hi - lo;
+                    let count_at_least = vals.iter().filter(|&&x| x > lo).count();
+                    (
+                        format!(
+                            "Define `pub struct {name}<'a> {{ data: &'a [i32] }}` with `pub fn new(data: &'a [i32]) -> Self`, `pub fn span(&self) -> Option<i32>` returning `max - min` (or `None` if empty), and `pub fn count_at_least(&self, limit: i32) -> usize` counting elements `>= limit`. Reply with only the Rust code."
+                        ),
+                        format!(
+                            r#"#[cfg(test)] mod tests {{ use super::*; #[test] fn t() {{ let s = {name}::new(&[{}, {}, {}]); assert_eq!(s.span(), Some({span})); assert_eq!(s.count_at_least({}), {count_at_least}); let e = {name}::new(&[]); assert_eq!(e.span(), None); assert_eq!(e.count_at_least(0), 0); }} }}"#,
+                            vals[0], vals[1], vals[2], lo + 1
+                        ),
+                        format!(
+                            "pub struct {name}<'a> {{ data: &'a [i32] }} impl<'a> {name}<'a> {{ pub fn new(data: &'a [i32]) -> Self {{ Self {{ data }} }} pub fn span(&self) -> Option<i32> {{ let min = *self.data.iter().min()?; let max = *self.data.iter().max()?; Some(max - min) }} pub fn count_at_least(&self, limit: i32) -> usize {{ self.data.iter().filter(|&&x| x >= limit).count() }} }}"
+                        ),
+                    )
+                }
+                5 => {
+                    let f = format!("checked_div_{seed}");
+                    let x = a * 10 + 3;
+                    let y = b + 1;
+                    (
+                        format!(
+                            r#"Write a Rust function `pub fn {f}(a: i64, b: i64) -> Result<i64, String>` returning `Ok(a / b)`; return `Err("division by zero".to_string())` when `b == 0` and `Err("division overflow".to_string())` for `i64::MIN / -1`. Reply with only the Rust code."#
+                        ),
+                        format!(
+                            r#"#[cfg(test)] mod tests {{ use super::*; #[test] fn t() {{ assert_eq!({f}({x}, {y}), Ok({})); assert_eq!({f}({x}, 0), Err("division by zero".to_string())); assert_eq!({f}(i64::MIN, -1), Err("division overflow".to_string())); }} }}"#,
+                            x / y
+                        ),
+                        format!(
+                            r#"pub fn {f}(a: i64, b: i64) -> Result<i64, String> {{ a.checked_div(b).ok_or_else(|| if b == 0 {{ "division by zero".to_string() }} else {{ "division overflow".to_string() }}) }}"#
+                        ),
+                    )
+                }
+                6 => {
+                    let f = format!("chunk_sums_{seed}");
+                    let size = (q % 3 + 2) as usize;
+                    let xs = [lo - 2, lo, lo + 1, hi, hi + 2];
+                    let expected: Vec<String> = xs
+                        .chunks(size)
+                        .map(|c| c.iter().sum::<i32>().to_string())
+                        .collect();
+                    (
+                        format!(
+                            "Write a Rust function `pub fn {f}(nums: &[i32], size: usize) -> Vec<i32>` returning the sum of each consecutive chunk of `size` elements (the last chunk may be shorter); return an empty `Vec` when `size == 0`. Reply with only the Rust code."
+                        ),
+                        format!(
+                            "#[cfg(test)] mod tests {{ use super::*; #[test] fn t() {{ assert_eq!({f}(&[{}, {}, {}, {}, {}], {size}), vec![{}]); assert_eq!({f}(&[], {size}), Vec::<i32>::new()); assert_eq!({f}(&[1, 2, 3], 0), Vec::<i32>::new()); }} }}",
+                            xs[0], xs[1], xs[2], xs[3], xs[4], expected.join(", ")
+                        ),
+                        format!(
+                            "pub fn {f}(nums: &[i32], size: usize) -> Vec<i32> {{ if size == 0 {{ return Vec::new(); }} nums.chunks(size).map(|c| c.iter().sum()).collect() }}"
+                        ),
+                    )
+                }
+                _ => {
+                    let f = format!("count_token_{seed}");
+                    let target = ["alpha", "beta", "gamma", "delta"][qi];
+                    let repeats = (q % 3 + 1) as usize;
+                    let mut words = vec!["start".to_string(), target.to_string()];
+                    for _ in 1..repeats {
+                        words.push(target.to_string());
+                    }
+                    words.push("end".to_string());
+                    let sentence = words.join(" ");
+                    (
+                        format!(
+                            "Write a Rust function `pub fn {f}(s: &str, word: &str) -> usize` counting whitespace-separated tokens in `s` that equal `word` exactly. Reply with only the Rust code."
+                        ),
+                        format!(
+                            r#"#[cfg(test)] mod tests {{ use super::*; #[test] fn t() {{ assert_eq!({f}("{sentence}", "{target}"), {repeats}); assert_eq!({f}("", "{target}"), 0); }} }}"#
+                        ),
+                        format!(
+                            "pub fn {f}(s: &str, word: &str) -> usize {{ s.split_whitespace().filter(|t| *t == word).count() }}"
+                        ),
+                    )
+                }
+            };
+            OwnedRustCodeTask {
+                id: format!("train-proc-rust-{seed}"),
+                prompt,
+                test_harness,
+                reference_solution,
+            }
+        })
+        .collect()
+}

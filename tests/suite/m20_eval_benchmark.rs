@@ -543,6 +543,436 @@ fn audit_regressions_mcnemar_benchmark_and_rust_extraction() {
     let wrapped = parse_file_patches("```python\n=== FILE: a.py ===\ndef g(): return 2\n```")
         .expect("should strip trailing outer fence");
     assert_eq!(wrapped[0].1, "def g(): return 2");
+    let prose = parse_file_patches(
+        "=== FILE: q.py ===\nHere is the fix:\n```python\nclass Fifo:\n    pass\n```\n",
+    )
+    .expect("should extract code after prose");
+    assert_eq!(prose[0].0, "q.py");
+    assert_eq!(prose[0].1, "class Fifo:\n    pass");
     let mt = format_smollm3_multiturn_chat(None, &[("user", "u1"), ("assistant", "a1"), ("user", "u2")], true);
     assert!(mt.contains("<|im_start|>user\nu1<|im_end|>") && mt.contains("<|im_start|>user\nu2<|im_end|>"));
 }
+
+#[test]
+fn pillar_summary_and_procedural_train_rust_work_cleanly() {
+    use thinking_core::eval::benchmark::{
+        classify_outcome_pillar, format_pillar_breakdown_line, summarize_outcomes_by_pillar,
+        summarize_outcomes_by_subskill,
+    };
+    use thinking_core::verify::rust_code::procedural_rust_train_tasks;
+
+    assert_eq!(classify_outcome_pillar("anvil-code-01"), ("Coding & SWE", "code-trace"));
+    assert_eq!(
+        classify_outcome_pillar("train-proc-rust-7"),
+        ("Coding & SWE", "code-gen")
+    );
+    assert_eq!(classify_outcome_pillar("rust-foo"), ("Coding & SWE", "code-gen"));
+    assert_eq!(classify_outcome_pillar("repo-val-1"), ("Coding & SWE", "repo-patch"));
+    assert_eq!(classify_outcome_pillar("proc-math-1"), ("Reasoning & Math", "math"));
+    assert_eq!(classify_outcome_pillar("pair:proc-math-1+2"), ("Reasoning & Math", "counterfactual"));
+    assert_eq!(classify_outcome_pillar("ctx-val-1"), ("Context & Recall", "long-context"));
+    assert_eq!(classify_outcome_pillar("anvil-recall-1"), ("Context & Recall", "recall"));
+
+    let outcomes = vec![
+        ("anvil-code-01".to_string(), true),
+        ("rust-foo".to_string(), false),
+        ("proc-math-1".to_string(), true),
+        ("ctx-val-1".to_string(), true),
+    ];
+    let pillars = summarize_outcomes_by_pillar(&outcomes);
+    assert_eq!(
+        pillars,
+        vec![
+            ("Coding & SWE", 1, 2),
+            ("Reasoning & Math", 1, 1),
+            ("Context & Recall", 1, 1),
+        ]
+    );
+    let line = format_pillar_breakdown_line(&pillars);
+    assert!(line.contains("Coding & SWE=1/2") && line.contains("Reasoning & Math=1/1"));
+    let pillars_json = thinking_core::eval::benchmark::format_category_breakdown_json(&pillars);
+    assert!(pillars_json.contains("\"Coding & SWE\":[1,2]"));
+    assert!(pillars_json.contains("\"Reasoning & Math\":[1,1]"));
+    let subs = summarize_outcomes_by_subskill(&outcomes);
+    assert!(subs.contains(&("code-trace", 1, 1)));
+
+    let proc_rust = procedural_rust_train_tasks(100, 10);
+    assert_eq!(proc_rust.len(), 10);
+    for t in &proc_rust {
+        assert!(t.id.starts_with("train-proc-rust-"));
+        assert!(!t.reference_solution.is_empty());
+        assert!(t.test_harness.contains("#[cfg(test)]"));
+    }
+    let more = procedural_rust_train_tasks(110, 10);
+    assert!(proc_rust.iter().all(|a| more.iter().all(|b| a.id != b.id)));
+}
+
+fn full_profile_validation_ids() -> Vec<String> {
+    use thinking_core::eval::benchmark::{
+        anvil_tasks_for_split, context_tasks_for_split, math_puzzles_for_split,
+        perturbation_pairs_for_split, reasoning_puzzles_for_split, EvalSplit,
+    };
+    use thinking_core::eval::profile::{profile_preset, FULL_EVAL_TASKS};
+    use thinking_core::verify::mini_repo::mini_repo_tasks_for_split;
+    use thinking_core::verify::polyglot_code::polyglot_tasks_for_split;
+    use thinking_core::verify::rust_code::rust_tasks_for_split;
+
+    let full = profile_preset("full").expect("full profile").eval;
+    assert_eq!(
+        full.math
+            + full.reasoning
+            + full.pairs
+            + full.code
+            + full.polyglot
+            + full.repo
+            + full.context
+            + full.anvil,
+        FULL_EVAL_TASKS
+    );
+    let mut ids: Vec<String> = Vec::new();
+    ids.extend(
+        math_puzzles_for_split(EvalSplit::Validation, full.math)
+            .into_iter()
+            .map(|p| p.task.id),
+    );
+    ids.extend(
+        reasoning_puzzles_for_split(EvalSplit::Validation, 0, full.reasoning)
+            .into_iter()
+            .map(|p| p.task.id),
+    );
+    ids.extend(
+        perturbation_pairs_for_split(EvalSplit::Validation, full.pairs)
+            .into_iter()
+            .map(|(a, b)| format!("{}+{}", a.task.id, b.task.id)),
+    );
+    ids.extend(
+        rust_tasks_for_split(EvalSplit::Validation)
+            .into_iter()
+            .take(full.code)
+            .map(|t| t.id.to_string()),
+    );
+    ids.extend(
+        polyglot_tasks_for_split(EvalSplit::Validation)
+            .into_iter()
+            .take(full.polyglot)
+            .map(|t| t.id.to_string()),
+    );
+    ids.extend(
+        mini_repo_tasks_for_split(EvalSplit::Validation)
+            .into_iter()
+            .take(full.repo)
+            .map(|t| t.id.to_string()),
+    );
+    ids.extend(
+        context_tasks_for_split(EvalSplit::Validation, full.context)
+            .into_iter()
+            .map(|t| t.id),
+    );
+    ids.extend(
+        anvil_tasks_for_split(EvalSplit::Validation)
+            .into_iter()
+            .take(full.anvil)
+            .map(|t| t.id),
+    );
+
+    ids
+}
+
+#[test]
+fn full_profile_validation_mix_is_241_and_maps_to_balanced_pillars() {
+    use thinking_core::eval::benchmark::classify_outcome_pillar;
+    use thinking_core::eval::profile::FULL_EVAL_TASKS;
+
+    let ids = full_profile_validation_ids();
+    assert_eq!(ids.len(), FULL_EVAL_TASKS);
+    let unique: std::collections::HashSet<&String> = ids.iter().collect();
+    assert_eq!(unique.len(), ids.len(), "duplicate task IDs in full profile");
+
+    let mut coding = 0usize;
+    let mut reasoning = 0usize;
+    let mut context = 0usize;
+    for id in &ids {
+        match classify_outcome_pillar(id).0 {
+            "Coding & SWE" => coding += 1,
+            "Reasoning & Math" => reasoning += 1,
+            "Context & Recall" => context += 1,
+            other => panic!("unclassified pillar '{other}' for task '{id}'"),
+        }
+    }
+    assert_eq!((coding, reasoning, context), (92, 82, 67));
+}
+
+#[test]
+fn benchmark_v1_manifest_matches_generated_tasks() {
+    use std::collections::HashMap;
+    use thinking_core::eval::manifest::{
+        benchmark_block, BENCHMARK_V1_BLOCKS, BENCHMARK_V1_TASKS,
+    };
+
+    let ids = full_profile_validation_ids();
+    assert_eq!(ids.len(), BENCHMARK_V1_TASKS);
+
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    for id in &ids {
+        let block = benchmark_block(id).unwrap_or_else(|| panic!("unmapped task ID '{id}'"));
+        *counts.entry(block).or_default() += 1;
+    }
+    for block in BENCHMARK_V1_BLOCKS {
+        assert_eq!(
+            counts.get(block.id).copied().unwrap_or(0),
+            block.count,
+            "manifest block '{}' count mismatch",
+            block.id
+        );
+    }
+    assert_eq!(counts.len(), BENCHMARK_V1_BLOCKS.len());
+    assert_eq!(
+        BENCHMARK_V1_BLOCKS.iter().map(|b| b.count).sum::<usize>(),
+        BENCHMARK_V1_TASKS
+    );
+}
+
+#[test]
+fn procedural_repo_suite_has_24_unique_4_family_tasks() {
+    use std::collections::HashSet;
+    use thinking_core::verify::mini_repo::MiniRepoKind;
+    use thinking_core::verify::repo_proc::procedural_repo_tasks;
+
+    let tasks = procedural_repo_tasks(0, 24);
+    assert_eq!(tasks.len(), 24);
+    let ids: HashSet<_> = tasks.iter().map(|t| t.id.as_str()).collect();
+    assert_eq!(ids.len(), 24, "duplicate procedural repo IDs");
+    let prompts: HashSet<_> = tasks.iter().map(|t| t.prompt.as_str()).collect();
+    assert_eq!(prompts.len(), 24, "duplicate procedural repo prompts");
+    assert_eq!(
+        tasks
+            .iter()
+            .filter(|t| matches!(t.kind, MiniRepoKind::FaultLocalization))
+            .count(),
+        6
+    );
+    assert_eq!(
+        tasks
+            .iter()
+            .filter(|t| matches!(t.kind, MiniRepoKind::MultiFilePatch))
+            .count(),
+        18
+    );
+    for prefix in [
+        "repo-proc-loc-",
+        "repo-proc-merge-",
+        "repo-proc-queue-",
+        "repo-proc-norm-",
+    ] {
+        assert_eq!(
+            tasks.iter().filter(|t| t.id.starts_with(prefix)).count(),
+            6,
+            "family {prefix}"
+        );
+    }
+    assert!(tasks
+        .iter()
+        .all(|t| !t.id.starts_with("repo-val-") && !t.id.starts_with("repo-test-")));
+}
+
+#[test]
+#[ignore = "runs 24 generated Python repos through the sandbox; run manually"]
+fn procedural_repo_reference_solutions_pass() {
+    use thinking_core::shell::eval_runner::verify_mini_repo_sandboxed;
+    use thinking_core::verify::repo_proc::procedural_repo_tasks;
+
+    for task in procedural_repo_tasks(0, 24) {
+        let response = task.reference_response.clone();
+        let static_task = task.into_static();
+        let result = verify_mini_repo_sandboxed(&response, &static_task);
+        assert!(result.passed, "{} failed: {}", static_task.id, result.diagnostics);
+    }
+}
+
+#[test]
+fn manifest_block_and_source_summaries_aggregate_outcomes() {
+    use thinking_core::eval::manifest::{summarize_outcomes_by_block, summarize_outcomes_by_source};
+
+    let outcomes = vec![
+        ("anvil-code-x".to_string(), true),
+        ("anvil-recall-x".to_string(), false),
+        ("val-py-x".to_string(), true),
+        ("ctx-val-x".to_string(), true),
+        ("proc-math-1".to_string(), true),
+        ("pair:proc-math-1+2".to_string(), false),
+    ];
+    let blocks = summarize_outcomes_by_block(&outcomes);
+    assert!(blocks.contains(&("anvil-code", 1, 1)));
+    assert!(blocks.contains(&("anvil-recall", 0, 1)));
+    assert!(blocks.contains(&("python", 1, 1)));
+    assert!(blocks.contains(&("context", 1, 1)));
+    assert!(blocks.contains(&("math", 1, 1)));
+    assert!(blocks.contains(&("counterfactual", 0, 1)));
+
+    let sources = summarize_outcomes_by_source(&outcomes);
+    assert_eq!(
+        sources,
+        vec![("custom-procedural", 3, 4), ("custom-anvil", 1, 2)]
+    );
+}
+
+#[test]
+fn full_profile_locked_test_is_240_with_67_anvil() {
+    use thinking_core::eval::benchmark::{
+        anvil_tasks_for_split, context_tasks_for_split, math_puzzles_for_split,
+        perturbation_pairs_for_split, reasoning_puzzles_for_split, EvalSplit,
+    };
+    use thinking_core::eval::profile::profile_preset;
+    use thinking_core::verify::mini_repo::mini_repo_tasks_for_split;
+    use thinking_core::verify::polyglot_code::polyglot_tasks_for_split;
+    use thinking_core::verify::rust_code::rust_tasks_for_split;
+
+    let full = profile_preset("full").expect("full profile").eval;
+    let mut ids: Vec<String> = Vec::new();
+    ids.extend(
+        math_puzzles_for_split(EvalSplit::LockedTest, full.math)
+            .into_iter()
+            .map(|p| p.task.id),
+    );
+    ids.extend(
+        reasoning_puzzles_for_split(EvalSplit::LockedTest, 0, full.reasoning)
+            .into_iter()
+            .map(|p| p.task.id),
+    );
+    ids.extend(
+        perturbation_pairs_for_split(EvalSplit::LockedTest, full.pairs)
+            .into_iter()
+            .map(|(a, b)| format!("{}+{}", a.task.id, b.task.id)),
+    );
+    ids.extend(
+        rust_tasks_for_split(EvalSplit::LockedTest)
+            .into_iter()
+            .take(full.code)
+            .map(|t| t.id.to_string()),
+    );
+    ids.extend(
+        polyglot_tasks_for_split(EvalSplit::LockedTest)
+            .into_iter()
+            .take(full.polyglot)
+            .map(|t| t.id.to_string()),
+    );
+    ids.extend(
+        mini_repo_tasks_for_split(EvalSplit::LockedTest)
+            .into_iter()
+            .take(full.repo)
+            .map(|t| t.id.to_string()),
+    );
+    ids.extend(
+        context_tasks_for_split(EvalSplit::LockedTest, full.context)
+            .into_iter()
+            .map(|t| t.id),
+    );
+    ids.extend(
+        anvil_tasks_for_split(EvalSplit::LockedTest)
+            .into_iter()
+            .take(full.anvil)
+            .map(|t| t.id),
+    );
+
+    assert_eq!(ids.len(), 240);
+    assert_eq!(
+        ids.iter().filter(|id| id.starts_with("anvil-")).count(),
+        67
+    );
+    let unique: std::collections::HashSet<&String> = ids.iter().collect();
+    assert_eq!(unique.len(), ids.len(), "duplicate LockedTest task IDs");
+}
+
+#[test]
+fn profile_table_pins_full_and_fast_counts() {
+    use thinking_core::eval::profile::{profile_preset, FULL_EVAL_TASKS};
+
+    let full = profile_preset("full").expect("full profile");
+    assert_eq!((full.eval.math, full.eval.reasoning, full.eval.pairs), (30, 30, 20));
+    assert_eq!((full.eval.code, full.eval.polyglot, full.eval.repo), (15, 36, 6));
+    assert_eq!((full.eval.context, full.eval.anvil, full.eval.max_tokens), (36, 68, 256));
+    assert_eq!(
+        full.eval.math
+            + full.eval.reasoning
+            + full.eval.pairs
+            + full.eval.code
+            + full.eval.polyglot
+            + full.eval.repo
+            + full.eval.context
+            + full.eval.anvil,
+        FULL_EVAL_TASKS
+    );
+    assert_eq!(
+        (
+            full.train.math,
+            full.train.reasoning,
+            full.train.code,
+            full.train.polyglot,
+            full.train.perturb,
+            full.train.repo,
+            full.train.exact,
+            full.train.context,
+            full.train.samples,
+        ),
+        (14, 16, 24, 16, 8, 6, 8, 16, 6)
+    );
+
+    let fast = profile_preset("fast").expect("fast profile");
+    assert_eq!((fast.eval.math, fast.eval.pairs, fast.eval.repo), (10, 0, 0));
+    assert_eq!((fast.eval.max_tokens, fast.train.samples), (128, 4));
+    assert!(profile_preset("bogus").is_none());
+}
+
+#[test]
+#[ignore = "compiles 32 procedural reference solutions with rustc; run manually"]
+fn procedural_rust_reference_solutions_compile() {
+    use thinking_core::shell::eval_runner::verify_rust_code_sandboxed;
+    use thinking_core::verify::rust_code::procedural_rust_train_tasks;
+
+    for offset in [0usize, 8, 100, 500] {
+        for task in procedural_rust_train_tasks(offset, 8) {
+            let result = verify_rust_code_sandboxed(&task.reference_solution, &task.test_harness);
+            assert!(
+                result.passed,
+                "{} reference failed (offset {offset}): {}",
+                task.id, result.diagnostics
+            );
+        }
+    }
+}
+
+#[test]
+fn context_train_offset_band_is_fresh_and_train_only() {
+    use thinking_core::eval::benchmark::context_tasks_for_train_offset;
+
+    let base = context_tasks_for_train_offset(0, 3);
+    let fresh = context_tasks_for_train_offset(2_000, 3);
+    assert_eq!(base.len(), 3);
+    assert_eq!(fresh.len(), 3);
+    assert_ne!(base[0].id, fresh[0].id);
+    for task in &fresh {
+        assert!(task.id.starts_with("ctx-train-"), "unexpected id {}", task.id);
+        let seed: u64 = task.id.rsplit('-').next().unwrap().parse().unwrap();
+        assert!((10_000..50_000).contains(&seed), "seed {seed} escapes Train band");
+    }
+}
+
+
+#[test]
+fn perturbation_train_pairs_are_train_only_and_off_by_one() {
+    use thinking_core::eval::benchmark::perturbation_train_pairs;
+
+    let a = perturbation_train_pairs(0, 3);
+    assert_eq!(a.len(), 3);
+    for (inc, strict) in &a {
+        assert!(inc.task.id.starts_with("proc-math-"));
+        assert_ne!(inc.task.prompt, strict.task.prompt);
+        assert_eq!((inc.exact_answer - strict.exact_answer).abs(), 1);
+        let seed: u64 = inc.task.id.rsplit('-').next().unwrap().parse().unwrap();
+        assert!((10_000..50_000).contains(&seed), "seed {seed} escapes Train band");
+    }
+    let b = perturbation_train_pairs(0, 3);
+    assert_eq!(a[0].0.task.id, b[0].0.task.id);
+    assert_ne!(a[0].0.task.id, perturbation_train_pairs(1, 1)[0].0.task.id);
+}
+

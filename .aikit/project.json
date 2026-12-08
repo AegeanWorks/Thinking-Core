@@ -1,7 +1,9 @@
 {
   "created": "2026-12-03",
   "gate_outputs": [],
-  "gates": {},
+  "gates": {
+    "features": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/check-rocm.ps1"
+  },
   "has_ui": false,
   "map_coverage": "skip",
   "mechanics_required": false,

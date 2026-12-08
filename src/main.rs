@@ -235,8 +235,8 @@ fn print_help() {
     println!("  reset [port]                    Clear the daemon multi-turn conversation history");
     println!("  train [waves] [port]            Run verified-task expert micro-waves on a running daemon");
     println!("  inspect-model <dir> [--json]    Inspect downloaded HF safetensors model directory");
-    println!("  eval <dir> [opts]               Run held-out math + Rust + KL + tok/s scorecard (--quant q4|bf16 --experts P --think --json)");
-    println!("  self-improve <dir> [opts]       Run Train self-play + GPU LoRA + Validation McNemar gate (--baseline P --steps N --lr F --json)");
+    println!("  eval <dir> [opts]               Run held-out math + Rust + KL + tok/s scorecard (--profile full|fast --quant q4|bf16 --experts P --think --json)");
+    println!("  self-improve <dir> [opts]       Run Train self-play + GPU LoRA + Validation McNemar gate (--profile full|fast --baseline P --steps N --lr F --min-tps F --confirm-baseline FILE --json)");
     println!("  generate <dir> <prompt> [opts]  Run live KV-cached generation (--max-tokens N --think --temp F --top-p F --seed U --json)");
     println!("  config [--json]                 Print active Wave 0 trunk config and VRAM KV budget");
     println!("  bench-base                      Print Wave 0 KV/VRAM comparison (SmolLM3-3B vs Qwen3-1.7B)");
@@ -1438,12 +1438,40 @@ fn main() -> ExitCode {
             let mut polyglot_set = false;
             let mut repo_count: usize = 6;
             let mut repo_set = false;
+            let mut repo_proc_count: usize = 0;
             let mut context_count: usize = 24;
             let mut context_set = false;
             let mut anvil_count: usize = 68;
             let mut repair_turns: usize = 0;
             let mut max_tokens: usize = 256;
             let mut max_tokens_set = false;
+            // Apply the preset before parsing so any explicit flag, wherever it appears,
+            // overrides the selected profile.
+            let mut profile_set = false;
+            if let Some(p) = args.iter().rposition(|a| a == "--profile") {
+                let Some(prof) = args.get(p + 1).map(String::as_str) else {
+                    eprintln!("Error: '--profile' requires 'full' or 'fast'.\nWhy: missing profile name.\nFix: pass '--profile full' or '--profile fast'.");
+                    return ExitCode::from(2);
+                };
+                let Some(preset) = thinking_core::eval::profile::profile_preset(prof) else {
+                    eprintln!("Error: unknown '--profile' value '{prof}'.\nWhy: expected 'full' or 'fast'.\nFix: pass '--profile full' or '--profile fast'.");
+                    return ExitCode::from(2);
+                };
+                math_count = preset.eval.math;
+                reasoning_count = preset.eval.reasoning;
+                pair_count = preset.eval.pairs;
+                code_count = preset.eval.code;
+                code_set = true;
+                polyglot_count = preset.eval.polyglot;
+                polyglot_set = true;
+                repo_count = preset.eval.repo;
+                repo_set = true;
+                context_count = preset.eval.context;
+                context_set = true;
+                anvil_count = preset.eval.anvil;
+                max_tokens = preset.eval.max_tokens;
+                profile_set = true;
+            }
             let mut i = 1;
             while i < args.len() {
                 match args[i].as_str() {
@@ -1593,6 +1621,14 @@ fn main() -> ExitCode {
                         repo_set = true;
                         i += 1;
                     }
+                    "--repo-proc" => {
+                        let Some(n) = args.get(i + 1).and_then(|s| s.parse::<usize>().ok()) else {
+                            eprintln!("Error: '--repo-proc' requires an integer.\nWhy: invalid procedural repo task count.\nFix: pass e.g. '--repo-proc 24'.");
+                            return ExitCode::from(2);
+                        };
+                        repo_proc_count = n.min(240);
+                        i += 1;
+                    }
                     "--repair-turns" => {
                         let Some(n) = args.get(i + 1).and_then(|s| s.parse::<usize>().ok()) else {
                             eprintln!("Error: '--repair-turns' requires an integer (0 or 1).\nWhy: invalid repair turn count.\nFix: pass '--repair-turns 1'.");
@@ -1610,12 +1646,16 @@ fn main() -> ExitCode {
                         context_set = true;
                         i += 1;
                     }
-                    "--anvil" => {
+                    "--anvil" | "--ood" => {
                         let Some(n) = args.get(i + 1).and_then(|s| s.parse::<usize>().ok()) else {
-                            eprintln!("Error: '--anvil' requires an integer.\nWhy: invalid Anvil task count.\nFix: pass e.g. '--anvil 68'.");
+                            eprintln!("Error: '--anvil'/'--ood' requires an integer.\nWhy: invalid OOD task count.\nFix: pass e.g. '--anvil 68' or '--ood 68'.");
                             return ExitCode::from(2);
                         };
                         anvil_count = n.min(135);
+                        i += 1;
+                    }
+                    "--profile" => {
+                        // Validated and applied in the prescan above.
                         i += 1;
                     }
                     "--max-tokens" => {
@@ -1628,12 +1668,15 @@ fn main() -> ExitCode {
                         i += 1;
                     }
                     other if other.starts_with("--") => {
-                        eprintln!("Error: unknown flag '{other}' for 'eval'.\nWhy: unrecognized option.\nFix: valid flags are --quant, --experts, --split, --suite, --think, --math, --reasoning, --pairs, --code, --polyglot, --repo, --context, --anvil, --repair-turns, --max-tokens, --save-outcomes, --audit-log, --compare, --compare-files, --alpha, --comparisons, --json.");
+                        eprintln!("Error: unknown flag '{other}' for 'eval'.\nWhy: unrecognized option.\nFix: valid flags are --quant, --experts, --split, --suite, --think, --profile, --math, --reasoning, --pairs, --code, --polyglot, --repo, --repo-proc, --context, --anvil, --ood, --repair-turns, --max-tokens, --save-outcomes, --audit-log, --compare, --compare-files, --alpha, --comparisons, --json.");
                         return ExitCode::from(2);
                     }
                     other => dir_arg = Some(other.to_string()),
                 }
                 i += 1;
+            }
+            if profile_set && split == thinking_core::eval::benchmark::EvalSplit::AllHeldOut {
+                eprintln!("[eval] note: --profile pins the Validation task counts; --split all keeps those counts instead of doubling them per split.");
             }
             if split == thinking_core::eval::benchmark::EvalSplit::AllHeldOut {
                 if !code_set {
@@ -1717,6 +1760,7 @@ fn main() -> ExitCode {
                     code_count,
                     polyglot_count,
                     repo_count,
+                    repo_proc_count,
                     context_count,
                     anvil_count,
                     repair_turns,
@@ -1749,6 +1793,21 @@ fn main() -> ExitCode {
                         let cats = thinking_core::eval::benchmark::summarize_outcomes_by_category(
                             &out.outcomes,
                         );
+                        let pillars = thinking_core::eval::benchmark::summarize_outcomes_by_pillar(
+                            &out.outcomes,
+                        );
+                        let subskills =
+                            thinking_core::eval::benchmark::summarize_outcomes_by_subskill(
+                                &out.outcomes,
+                            );
+                        let blocks =
+                            thinking_core::eval::manifest::summarize_outcomes_by_block(
+                                &out.outcomes,
+                            );
+                        let sources =
+                            thinking_core::eval::manifest::summarize_outcomes_by_source(
+                                &out.outcomes,
+                            );
                         let audit_k = if let Some(log_p) = audit_log_path.as_deref() {
                             let total_ok = out.outcomes.iter().filter(|(_, ok)| *ok).count();
                             let split_name = match split {
@@ -1791,13 +1850,31 @@ fn main() -> ExitCode {
                             } else {
                                 String::new()
                             };
+                            let pillars_json =
+                                thinking_core::eval::benchmark::format_category_breakdown_json(
+                                    &pillars,
+                                );
+                            let subskills_json =
+                                thinking_core::eval::benchmark::format_category_breakdown_json(
+                                    &subskills,
+                                );
+                            let blocks_json =
+                                thinking_core::eval::benchmark::format_category_breakdown_json(
+                                    &blocks,
+                                );
+                            let sources_json =
+                                thinking_core::eval::benchmark::format_category_breakdown_json(
+                                    &sources,
+                                );
                             if let Some(rep) = mcnemar_rep {
                                 println!(
-                                    "{trimmed},\"categories\":{cats_json}{repair_json},\"mcnemar\":{}}}",
+                                    "{trimmed},\"categories\":{cats_json},\"pillars\":{pillars_json},\"subskills\":{subskills_json},\"blocks\":{blocks_json},\"sources\":{sources_json}{repair_json},\"mcnemar\":{}}}",
                                     rep.to_json()
                                 );
                             } else {
-                                println!("{trimmed},\"categories\":{cats_json}{repair_json}}}");
+                                println!(
+                                    "{trimmed},\"categories\":{cats_json},\"pillars\":{pillars_json},\"subskills\":{subskills_json},\"blocks\":{blocks_json},\"sources\":{sources_json}{repair_json}}}"
+                                );
                             }
                         } else {
                             let anvil_part = if card.anvil_total > 0 {
@@ -1820,6 +1897,46 @@ fn main() -> ExitCode {
                                 card.truncated_thoughts, card.canary_kl,
                                 card.pure_no_pld_tok_per_sec, card.avg_decode_tok_per_sec
                             );
+                            if !pillars.is_empty() {
+                                let total_ok = out.outcomes.iter().filter(|(_, ok)| *ok).count();
+                                let total_n = out.outcomes.len().max(1);
+                                println!(
+                                    "Pillars ({total_ok}/{total_n} = {:.1}%): {}",
+                                    (total_ok as f64 / total_n as f64) * 100.0,
+                                    thinking_core::eval::benchmark::format_pillar_breakdown_line(
+                                        &pillars
+                                    )
+                                );
+                            }
+                            if !subskills.is_empty() {
+                                println!(
+                                    "Subskills: {}",
+                                    thinking_core::eval::benchmark::format_category_breakdown_line(
+                                        &subskills
+                                    )
+                                );
+                            }
+                            let anvil_blocks: Vec<(&'static str, usize, usize)> = blocks
+                                .iter()
+                                .filter(|(id, _, _)| id.starts_with("anvil-"))
+                                .copied()
+                                .collect();
+                            if !anvil_blocks.is_empty() {
+                                println!(
+                                    "Anvil: {}",
+                                    thinking_core::eval::benchmark::format_category_breakdown_line(
+                                        &anvil_blocks
+                                    )
+                                );
+                            }
+                            if !sources.is_empty() {
+                                println!(
+                                    "Sources: {}",
+                                    thinking_core::eval::benchmark::format_category_breakdown_line(
+                                        &sources
+                                    )
+                                );
+                            }
                             if !cats.is_empty() {
                                 println!(
                                     "Categories: {}",
@@ -1864,7 +1981,7 @@ fn main() -> ExitCode {
             }
             #[cfg(not(feature = "rocm"))]
             {
-                let _ = (dir_str, quant_str, experts_path, suite_path, split, save_outcomes, audit_log_path, compare_path, alpha, comparisons, think, math_count, reasoning_count, pair_count, code_count, polyglot_count, repo_count, context_count, anvil_count, repair_turns, max_tokens);
+                let _ = (dir_str, quant_str, experts_path, suite_path, split, save_outcomes, audit_log_path, compare_path, alpha, comparisons, think, math_count, reasoning_count, pair_count, code_count, polyglot_count, repo_count, repo_proc_count, context_count, anvil_count, repair_turns, max_tokens);
                 eprintln!("Error: 'eval' requires a ROCm-enabled build.\nWhy: live 3B held-out evaluation runs on GPU (use '--compare-files <base.tsv> <cand.tsv>' for offline McNemar tests).\nFix: build and run in WSL2 Ubuntu 24.04 with 'cargo build --release --features rocm'.");
                 ExitCode::from(2)
             }
@@ -1878,12 +1995,15 @@ fn main() -> ExitCode {
             let mut load_traces_path: Option<PathBuf> = None;
             let mut save_traces_path: Option<PathBuf> = None;
             let mut save_cand_path: Option<PathBuf> = None;
+            let mut confirm_baseline: Option<PathBuf> = None;
             let mut cycles = 1usize;
             let mut train_math = 8usize;
             let mut train_reasoning = 0usize;
             let mut train_offset = 0usize;
             let mut train_code = 4usize;
             let mut train_polyglot = 0usize;
+            let mut train_repo = 0usize;
+            let mut train_perturb = 0usize;
             let mut train_exact = 0usize;
             let mut train_context = 0usize;
             let mut samples = 2usize;
@@ -1907,7 +2027,38 @@ fn main() -> ExitCode {
             let mut comparisons = 1usize;
             let mut promote_net_gain: Option<usize> = None;
             let mut kl_budget = 0.05f32;
+            let mut min_tps: Option<f64> = None;
             let mut think = false;
+            // Apply the preset before parsing so any explicit flag, wherever it appears,
+            // overrides the selected profile.
+            if let Some(p) = args.iter().rposition(|a| a == "--profile") {
+                let Some(prof) = args.get(p + 1).map(String::as_str) else {
+                    eprintln!("Error: '--profile' requires 'full' or 'fast'.\nWhy: missing profile name.\nFix: pass '--profile full' or '--profile fast'.");
+                    return ExitCode::from(2);
+                };
+                let Some(preset) = thinking_core::eval::profile::profile_preset(prof) else {
+                    eprintln!("Error: unknown '--profile' value '{prof}'.\nWhy: expected 'full' or 'fast'.\nFix: pass '--profile full' or '--profile fast'.");
+                    return ExitCode::from(2);
+                };
+                train_math = preset.train.math;
+                train_reasoning = preset.train.reasoning;
+                train_code = preset.train.code;
+                train_polyglot = preset.train.polyglot;
+                train_perturb = preset.train.perturb;
+                train_repo = preset.train.repo;
+                train_exact = preset.train.exact;
+                train_context = preset.train.context;
+                samples = preset.train.samples;
+                eval_math = preset.eval.math;
+                eval_reasoning = preset.eval.reasoning;
+                eval_pairs = preset.eval.pairs;
+                eval_code = preset.eval.code;
+                eval_polyglot = preset.eval.polyglot;
+                eval_repo = preset.eval.repo;
+                eval_context = preset.eval.context;
+                eval_anvil = preset.eval.anvil;
+                max_tokens = preset.eval.max_tokens;
+            }
             let mut i = 1;
             let parse_usize = |flag: &str, val: Option<&String>, min: usize| -> Result<usize, String> {
                 let raw = val.ok_or_else(|| format!("missing value for '{flag}'."))?;
@@ -1944,7 +2095,7 @@ fn main() -> ExitCode {
                         i += 2;
                     }
                     "--experts" | "--baseline" | "--suite" | "--load-traces" | "--save-traces"
-                    | "--save-candidate" => {
+                    | "--save-candidate" | "--confirm-baseline" => {
                         let Some(v) = args.get(i + 1) else {
                             eprintln!("Error: missing path for '{flag}'.\nWhy: '{flag}' requires a file path argument.\nFix: pass '{flag} <path>'.");
                             return ExitCode::from(2);
@@ -1957,12 +2108,14 @@ fn main() -> ExitCode {
                             "--load-traces" => load_traces_path = Some(p),
                             "--save-traces" => save_traces_path = Some(p),
                             "--save-candidate" => save_cand_path = Some(p),
+                            "--confirm-baseline" => confirm_baseline = Some(p),
                             _ => {}
                         }
                         i += 2;
                     }
                     "--cycles" | "--train-math" | "--train-reasoning" | "--train-offset"
-                    | "--train-code" | "--train-polyglot" | "--train-exact" | "--train-context"
+                    | "--train-code" | "--train-polyglot" | "--train-repo" | "--train-perturb"
+                    | "--train-exact" | "--train-context"
                     | "--samples"
                     | "--steps" | "--train-layers" | "--rank" | "--eval-math"
                     | "--eval-reasoning" | "--eval-pairs" | "--eval-code" | "--eval-polyglot"
@@ -1987,6 +2140,8 @@ fn main() -> ExitCode {
                             "--train-offset" => train_offset = val,
                             "--train-code" => train_code = val,
                             "--train-polyglot" => train_polyglot = val,
+                            "--train-repo" => train_repo = val,
+                            "--train-perturb" => train_perturb = val,
                             "--train-exact" => train_exact = val,
                             "--train-context" => train_context = val,
                             "--samples" => samples = val,
@@ -2032,6 +2187,26 @@ fn main() -> ExitCode {
                         }
                         i += 2;
                     }
+                    "--min-tps" => {
+                        let Some(raw) = args.get(i + 1) else {
+                            eprintln!("Error: missing value for '--min-tps'.\nWhy: expected a positive pure no-PLD tok/s floor.\nFix: pass e.g. '--min-tps 90'.");
+                            return ExitCode::from(2);
+                        };
+                        let parsed = raw
+                            .parse::<f64>()
+                            .ok()
+                            .filter(|v| v.is_finite() && *v > 0.0);
+                        let Some(v) = parsed else {
+                            eprintln!("Error: invalid '--min-tps' value '{raw}'.\nWhy: expected a finite positive float.\nFix: pass e.g. '--min-tps 90'.");
+                            return ExitCode::from(2);
+                        };
+                        min_tps = Some(v);
+                        i += 2;
+                    }
+                    "--profile" => {
+                        // Validated and applied in the prescan above.
+                        i += 2;
+                    }
                     "--alpha" => {
                         let Some(raw) = args.get(i + 1) else {
                             eprintln!("Error: missing value for '--alpha'.\nWhy: expected a float in (0, 1).\nFix: pass '--alpha 0.05'.");
@@ -2053,7 +2228,7 @@ fn main() -> ExitCode {
                         i += 1;
                     }
                     other => {
-                        eprintln!("Error: unrecognized or unexpected argument '{other}'.\nWhy: 'self-improve' rejects unknown flags and extra positional args.\nFix: valid flags are --cycles, --quant, --think, --no-think, --experts, --baseline, --suite, --load-traces, --save-traces, --save-candidate, --train-math, --train-reasoning, --train-offset, --train-code, --train-polyglot, --train-exact, --train-context, --samples, --steps, --train-layers, --rank, --lr, --cpo-beta, --cpo-gamma, --sft-weight, --eval-math, --eval-reasoning, --eval-pairs, --eval-code, --eval-polyglot, --eval-repo, --eval-context, --eval-anvil, --max-tokens, --alpha, --comparisons, --promote-net-gain, --kl-budget, --json.");
+                        eprintln!("Error: unrecognized or unexpected argument '{other}'.\nWhy: 'self-improve' rejects unknown flags and extra positional args.\nFix: valid flags are --cycles, --quant, --think, --no-think, --experts, --baseline, --suite, --load-traces, --save-traces, --save-candidate, --profile, --train-math, --train-reasoning, --train-offset, --train-code, --train-polyglot, --train-repo, --train-perturb, --train-exact, --train-context, --samples, --steps, --train-layers, --rank, --lr, --cpo-beta, --cpo-gamma, --sft-weight, --eval-math, --eval-reasoning, --eval-pairs, --eval-code, --eval-polyglot, --eval-repo, --eval-context, --eval-anvil, --max-tokens, --alpha, --comparisons, --promote-net-gain, --kl-budget, --min-tps, --confirm-baseline FILE, --json.");
                         return ExitCode::from(2);
                     }
                 }
@@ -2093,6 +2268,8 @@ fn main() -> ExitCode {
                             train_math_offset: train_offset,
                             rust_tasks: train_code,
                             polyglot_tasks: train_polyglot,
+                            repo_tasks: train_repo,
+                            perturbation_tasks: train_perturb,
                             exact_code_tasks: train_exact,
                             context_tasks: train_context,
                             samples_per_task: samples,
@@ -2123,7 +2300,9 @@ fn main() -> ExitCode {
                         alpha,
                         num_comparisons: comparisons,
                         kl_budget,
+                        min_tps,
                         promote_min_net_gain: promote_net_gain,
+                        confirm_baseline,
                         ..SelfImproveCycleOptions::default()
                     };
                     run_continuous_self_improve(
@@ -2161,8 +2340,12 @@ fn main() -> ExitCode {
                                 .mcnemar
                                 .as_ref()
                                 .map_or_else(|| "null".to_string(), |m| m.to_json());
+                            let confirm_json = rep
+                                .confirmation
+                                .as_ref()
+                                .map_or_else(|| "null".to_string(), |m| m.to_json());
                             println!(
-                                "{{\"cycles_run\":{},\"promotions\":{},\"final_lr\":{:.6},\"replay_traces\":{},\"promoted\":{},\"traces_collected\":{},\"paired_traces\":{},\"train_layers\":{},\"answer_tokens\":{},\"initial_nll\":{:.6},\"final_nll\":{:.6},\"initial_margin\":{:.6},\"final_margin\":{:.6},\"canary_kl\":{:.6},\"mcnemar\":{},\"reason\":\"{}\"}}",
+                                "{{\"cycles_run\":{},\"promotions\":{},\"final_lr\":{:.6},\"replay_traces\":{},\"promoted\":{},\"traces_collected\":{},\"paired_traces\":{},\"train_layers\":{},\"answer_tokens\":{},\"initial_nll\":{:.6},\"final_nll\":{:.6},\"initial_margin\":{:.6},\"final_margin\":{:.6},\"canary_kl\":{:.6},\"mcnemar\":{},\"confirmation\":{},\"reason\":\"{}\"}}",
                                 cont.cycles_run,
                                 cont.promotions,
                                 cont.final_lr,
@@ -2178,12 +2361,13 @@ fn main() -> ExitCode {
                                 fin_m,
                                 rep.canary_kl,
                                 mc_json,
+                                confirm_json,
                                 json_escape(&rep.reason)
                             );
                         } else {
                             println!(
-                                "SelfImprove cycles={} promotions={} replay={} final_lr={:.5} last_promoted={} layers={} nll={:.4}->{:.4} margin={:.4}->{:.4} canary_kl={:.6} reason={}",
-                                cont.cycles_run, cont.promotions, cont.replay_traces, cont.final_lr, rep.promoted, layers_used, init_nll, fin_nll, init_m, fin_m, rep.canary_kl, rep.reason
+                                "SelfImprove cycles={} promotions={} replay={} final_lr={:.5} last_promoted={} layers={} nll={:.4}->{:.4} margin={:.4}->{:.4} canary_kl={:.6} test_confirm={} reason={}",
+                                cont.cycles_run, cont.promotions, cont.replay_traces, cont.final_lr, rep.promoted, layers_used, init_nll, fin_nll, init_m, fin_m, rep.canary_kl, rep.confirmation.as_ref().map_or_else(|| "n/a".to_string(), |m| format!("{}(+{} -{})", m.verdict.as_str(), m.counts.improvements, m.counts.regressions)), rep.reason
                             );
                         }
                         ExitCode::SUCCESS
@@ -2199,9 +2383,9 @@ fn main() -> ExitCode {
                 let _ = (
                     dir_str, quant_str, experts_path, baseline_path, suite_path, load_traces_path,
                     save_traces_path, save_cand_path, cycles, train_math, train_reasoning,
-                    train_offset, train_code, train_polyglot, train_exact, train_context, samples, steps,
+                    train_offset, train_code, train_polyglot, train_repo, train_perturb, train_exact, train_context, samples, steps,
                     train_layers, rank, lr, cpo_beta, cpo_gamma, sft_weight, eval_math,
-                    eval_reasoning, eval_pairs, eval_code, eval_polyglot, eval_repo, eval_context, eval_anvil, max_tokens, alpha, comparisons, promote_net_gain, kl_budget, think,
+                    eval_reasoning, eval_pairs, eval_code, eval_polyglot, eval_repo, eval_context, eval_anvil, max_tokens, alpha, comparisons, promote_net_gain, kl_budget, min_tps, confirm_baseline, think,
                 );
                 eprintln!("Error: 'self-improve' requires a ROCm-enabled build.\nWhy: self-play trace collection and GPU LoRA training run on AMD ROCm.\nFix: build and run in WSL2 Ubuntu 24.04 with 'cargo build --release --features rocm'.");
                 ExitCode::from(2)

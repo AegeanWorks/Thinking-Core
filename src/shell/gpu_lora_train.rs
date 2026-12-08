@@ -17,7 +17,8 @@ use crate::backend_rocm::{
 };
 use crate::engine::cpo_simpo::cpo_simpo_grad_scales;
 use crate::engine::lora_grad::{
-    adamw_step_clipped, next_cycle_lr, should_promote_net_gain,
+    adamw_step_clipped, confirmation_baseline_warning, next_cycle_lr, should_confirm_locked_test,
+    should_promote_net_gain,
 };
 use crate::engine::self_improve::kl_divergence_logits;
 use crate::engine::trace_buffer::{TraceBuffer, VerifiedTrace};
@@ -883,10 +884,16 @@ pub struct SelfImproveCycleOptions {
     pub num_comparisons: usize,
     pub kl_budget: f32,
     pub max_replay_traces: usize,
+    /// Optional absolute floor for the candidate's pure no-PLD single-stream tok/s.
+    /// `None` keeps the historical accuracy/KL-only gate and skips the speed probe.
+    pub min_tps: Option<f64>,
     /// Optional inner-loop hill-climbing promotion threshold (`improve - regress >= N` within
     /// `kl_budget`), intended for multi-cycle accumulation followed by outer McNemar + LockedTest
     /// verification. `None` (default) enforces exact Bonferroni-adjusted McNemar per cycle.
     pub promote_min_net_gain: Option<usize>,
+    /// When `Some`, a dev-gate pass is confirmed on LockedTest against this baseline TSV
+    /// before the checkpoint is persisted; a failed confirmation rolls back.
+    pub confirm_baseline: Option<std::path::PathBuf>,
 }
 
 impl Default for SelfImproveCycleOptions {
@@ -909,7 +916,9 @@ impl Default for SelfImproveCycleOptions {
             num_comparisons: 1,
             kl_budget: 0.05,
             max_replay_traces: 128,
+            min_tps: None,
             promote_min_net_gain: None,
+            confirm_baseline: None,
         }
     }
 }
@@ -920,6 +929,7 @@ pub struct SelfImproveCycleReport {
     pub train_report: Option<LoraTrainReport>,
     pub canary_kl: f32,
     pub mcnemar: Option<McNemarReport>,
+    pub confirmation: Option<McNemarReport>,
     pub promoted: bool,
     pub reason: String,
 }
@@ -961,6 +971,61 @@ fn wave0_anchor_logits_gpu(
     res
 }
 
+/// Returns true when the candidate meets the optional pure no-PLD single-stream throughput floor.
+///
+/// `None` disables the gate; a non-finite or below-floor candidate fails it.
+pub fn should_promote_speed(candidate_tps: f64, min_tps: Option<f64>) -> bool {
+    match min_tps {
+        None => true,
+        Some(floor) => candidate_tps.is_finite() && candidate_tps >= floor,
+    }
+}
+
+/// Builds eval options for a split, sharing the configured task counts.
+fn eval_options_for_split(opts: &SelfImproveCycleOptions, split: EvalSplit) -> EvalOptions {
+    EvalOptions {
+        quant: opts.quant,
+        experts_path: None,
+        suite_path: opts.suite_path.clone(),
+        split,
+        think: opts.self_play.think,
+        math_count: opts.eval_math,
+        reasoning_count: opts.eval_reasoning,
+        pair_count: opts.eval_pairs,
+        code_count: opts.eval_code,
+        polyglot_count: opts.eval_polyglot,
+        repo_count: opts.eval_repo,
+        repo_proc_count: 0,
+        context_count: opts.eval_context,
+        anvil_count: opts.eval_anvil,
+        repair_turns: 0,
+        max_anvil_prompt_chars: None,
+        max_tokens: opts.eval_max_tokens,
+        skip_probes: !matches!(split, EvalSplit::Validation) || opts.min_tps.is_none(),
+    }
+}
+
+/// Evaluates the candidate on LockedTest and compares it with the fixed confirmation baseline.
+fn confirm_on_locked_test(
+    model: &mut GpuResidentModel,
+    gpu: &RocmBackend,
+    tok: &BpeTokenizer,
+    opts: &SelfImproveCycleOptions,
+    baseline: &[(String, bool)],
+    comparisons: usize,
+) -> Result<McNemarReport, String> {
+    if let Some(w) = confirmation_baseline_warning(baseline.len()) {
+        eprintln!("[self-improve] warning: {w}");
+    }
+    let eval = run_gpu_eval_on_loaded(
+        model,
+        gpu,
+        tok,
+        &eval_options_for_split(opts, EvalSplit::LockedTest),
+    )?;
+    mcnemar_by_task_id_adjusted(baseline, &eval.outcomes, opts.alpha, comparisons)
+}
+
 /// Runs a complete, statistically gated self-improvement cycle:
 /// 1. Baseline `Validation` outcomes (loaded from `baseline_tsv` or evaluated live).
 /// 2. Verified `Train` traces (loaded from `load_traces_path` or collected live via self-play).
@@ -992,18 +1057,23 @@ pub fn run_self_improve_cycle(
         code_count: opts.eval_code,
         polyglot_count: opts.eval_polyglot,
         repo_count: opts.eval_repo,
+        repo_proc_count: 0,
         context_count: opts.eval_context,
         anvil_count: opts.eval_anvil,
         repair_turns: 0,
         max_anvil_prompt_chars: None,
         max_tokens: opts.eval_max_tokens,
-        skip_probes: true,
+        skip_probes: opts.min_tps.is_none(),
     };
 
     let baseline_outcomes = if let Some(path) = baseline_tsv {
         load_eval_outcomes(path)?
     } else {
         run_gpu_eval_on_loaded(model, gpu, tok, &val_eval_opts)?.outcomes
+    };
+    let confirm_baseline = match opts.confirm_baseline.as_deref() {
+        Some(path) => Some(load_eval_outcomes(path)?),
+        None => None,
     };
 
     let wave0_anchor = wave0_anchor_logits_gpu(model, gpu, tok)?;
@@ -1024,6 +1094,7 @@ pub fn run_self_improve_cycle(
             canary_kl: 0.0,
             mcnemar: None,
             promoted: false,
+            confirmation: None,
             reason: "No verified Train traces available; weights unchanged.".to_string(),
         });
     }
@@ -1073,6 +1144,7 @@ pub fn run_self_improve_cycle(
                 canary_kl,
                 mcnemar: None,
                 promoted: false,
+                confirmation: None,
                 reason: format!(
                     "Fast-fail rolled back before Validation: canary KL {:.6} exceeded budget {:.6}.",
                     canary_kl, opts.kl_budget
@@ -1099,6 +1171,23 @@ pub fn run_self_improve_cycle(
             opts.num_comparisons.max(1),
         )?;
 
+        if !should_promote_speed(cand_eval.scorecard.pure_no_pld_tok_per_sec, opts.min_tps) {
+            rollback(model, &snapshot_ab)?;
+            let floor = opts.min_tps.unwrap_or(0.0);
+            return Ok(SelfImproveCycleReport {
+                traces_collected: traces.len(),
+                train_report: Some(train_report),
+                canary_kl,
+                mcnemar: Some(mc),
+                promoted: false,
+                confirmation: None,
+                reason: format!(
+                    "Rolled back: pure no-PLD {:.2} tok/s below floor {:.2} tok/s.",
+                    cand_eval.scorecard.pure_no_pld_tok_per_sec, floor
+                ),
+            });
+        }
+
         let net_gain_ok = should_promote_net_gain(
             mc.counts.improvements,
             mc.counts.regressions,
@@ -1106,6 +1195,42 @@ pub fn run_self_improve_cycle(
             opts.promote_min_net_gain,
         );
         if mc.verdict == McNemarVerdict::SignificantImprovement || net_gain_ok {
+            let confirmation = if let Some(base) = confirm_baseline.as_deref() {
+                let cmc = confirm_on_locked_test(
+                    model,
+                    gpu,
+                    tok,
+                    opts,
+                    base,
+                    opts.num_comparisons.max(1),
+                )?;
+                if !should_confirm_locked_test(
+                    cmc.counts.improvements,
+                    cmc.counts.regressions,
+                    cmc.verdict == McNemarVerdict::SignificantRegression,
+                    cmc.verdict == McNemarVerdict::SignificantImprovement,
+                ) {
+                    rollback(model, &snapshot_ab)?;
+                    return Ok(SelfImproveCycleReport {
+                        traces_collected: traces.len(),
+                        train_report: Some(train_report),
+                        canary_kl,
+                        mcnemar: Some(mc),
+                        confirmation: Some(cmc),
+                        promoted: false,
+                        reason: format!(
+                            "Rolled back: dev gate passed but LockedTest confirmation {} (improve={}, regress={}, p_one={:.4}).",
+                            cmc.verdict.as_str(),
+                            cmc.counts.improvements,
+                            cmc.counts.regressions,
+                            cmc.p_one_sided_improve
+                        ),
+                    });
+                }
+                Some(cmc)
+            } else {
+                None
+            };
             if let Some(p) = experts_path {
                 let ckpt = model.export_top_half_expert_banks(1, 1);
                 save_expert_checkpoint(p, &ckpt)?;
@@ -1127,6 +1252,7 @@ pub fn run_self_improve_cycle(
                 train_report: Some(train_report),
                 canary_kl,
                 mcnemar: Some(mc),
+                confirmation,
                 promoted: true,
                 reason,
             })
@@ -1142,6 +1268,7 @@ pub fn run_self_improve_cycle(
                 canary_kl,
                 mcnemar: Some(mc),
                 promoted: false,
+                confirmation: None,
                 reason: format!(
                     "Rolled back: Validation McNemar {} (improve={}, regress={}, p_one={:.4}, alpha_adj={:.4}{gate_note}).",
                     mc.verdict.as_str(),
@@ -1191,6 +1318,7 @@ pub fn run_continuous_self_improve(
                 canary_kl: 0.0,
                 mcnemar: None,
                 promoted: false,
+                confirmation: None,
                 reason: "No cycles requested (cycles=0).".to_string(),
             },
         });
@@ -1235,18 +1363,23 @@ pub fn run_continuous_self_improve(
         code_count: opts.eval_code,
         polyglot_count: opts.eval_polyglot,
         repo_count: opts.eval_repo,
+        repo_proc_count: 0,
         context_count: opts.eval_context,
         anvil_count: opts.eval_anvil,
         repair_turns: 0,
         max_anvil_prompt_chars: None,
         max_tokens: opts.eval_max_tokens,
-        skip_probes: true,
+        skip_probes: opts.min_tps.is_none(),
     };
 
     let mut baseline_outcomes = if let Some(path) = baseline_tsv {
         load_eval_outcomes(path)?
     } else {
         run_gpu_eval_on_loaded(model, gpu, tok, &val_eval_opts)?.outcomes
+    };
+    let confirm_baseline = match opts.confirm_baseline.as_deref() {
+        Some(path) => Some(load_eval_outcomes(path)?),
+        None => None,
     };
 
     let wave0_anchor = wave0_anchor_logits_gpu(model, gpu, tok)?;
@@ -1267,6 +1400,7 @@ pub fn run_continuous_self_improve(
         canary_kl: 0.0,
         mcnemar: None,
         promoted: false,
+        confirmation: None,
         reason: "No cycles executed.".to_string(),
     };
 
@@ -1314,6 +1448,7 @@ pub fn run_continuous_self_improve(
                 canary_kl: 0.0,
                 mcnemar: None,
                 promoted: false,
+                confirmation: None,
                 reason: format!("Cycle {cycle}/{total_cycles}: replay buffer empty; skipped."),
             };
             eprintln!("[cycle {cycle}/{total_cycles}] skipped (0 traces)");
@@ -1365,6 +1500,7 @@ pub fn run_continuous_self_improve(
                     canary_kl,
                     mcnemar: None,
                     promoted: false,
+                    confirmation: None,
                     reason: format!(
                         "Fast-fail rolled back: canary KL {:.6} > {:.6}.",
                         canary_kl, opts.kl_budget
@@ -1391,6 +1527,43 @@ pub fn run_continuous_self_improve(
                 if let Some(p) = save_candidate_tsv {
                     save_eval_outcomes(p, &cand_eval.outcomes)?;
                 }
+                let confirmation = if let Some(base) = confirm_baseline.as_deref() {
+                    let cmc = confirm_on_locked_test(
+                        model,
+                        gpu,
+                        tok,
+                        opts,
+                        base,
+                        eff_comparisons,
+                    )?;
+                    if !should_confirm_locked_test(
+                        cmc.counts.improvements,
+                        cmc.counts.regressions,
+                        cmc.verdict == McNemarVerdict::SignificantRegression,
+                        cmc.verdict == McNemarVerdict::SignificantImprovement,
+                    ) {
+                        rollback(model, &snapshot_ab)?;
+                        let rep = SelfImproveCycleReport {
+                            traces_collected: replay_buffer.len(),
+                            train_report: Some(train_report),
+                            canary_kl,
+                            mcnemar: Some(mc),
+                            confirmation: Some(cmc),
+                            promoted: false,
+                            reason: format!(
+                                "Rolled back: dev gate passed but LockedTest confirmation {} (improve={}, regress={}, p_one={:.4}).",
+                                cmc.verdict.as_str(),
+                                cmc.counts.improvements,
+                                cmc.counts.regressions,
+                                cmc.p_one_sided_improve
+                            ),
+                        };
+                        return Ok((rep, false, true, Some(cand_eval.outcomes)));
+                    }
+                    Some(cmc)
+                } else {
+                    None
+                };
                 if let Some(p) = experts_path {
                     let ckpt = model.export_top_half_expert_banks(cycle as u64, next_promos as u64);
                     save_expert_checkpoint(p, &ckpt)?;
@@ -1405,6 +1578,7 @@ pub fn run_continuous_self_improve(
                     train_report: Some(train_report),
                     canary_kl,
                     mcnemar: Some(mc),
+                    confirmation,
                     promoted: true,
                     reason: format!(
                         "Promoted wave {next_promos} ({gate_tag}): improve={}, regress={}, p_one={:.4}.",
@@ -1431,6 +1605,7 @@ pub fn run_continuous_self_improve(
                     canary_kl,
                     mcnemar: Some(mc),
                     promoted: false,
+                    confirmation: None,
                     reason: format!(
                         "Rolled back: Validation McNemar {} (improve={}, regress={}, p_one={:.4}, alpha_adj={:.4}{gate_note}).",
                         mc.verdict.as_str(),
@@ -1482,3 +1657,5 @@ pub fn run_continuous_self_improve(
         last_cycle,
     })
 }
+
+
