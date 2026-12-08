@@ -1,70 +1,19 @@
 {
   "active_task": {
     "active_phase": 5,
-    "completed_at": 1796759160.73473,
-    "completed_head": "7a90d06a8998728cad23177ad5937015f4bf42c3",
-    "completed_tree": "ec4d826aebc5eaa817678dbab0cbaa5f8bee41e6",
+    "completed_at": 1796759995.3063,
+    "completed_head": "2d5938fe7578b558defed45073e845fb4569942c",
+    "completed_tree": "d03593d9090690a077d24fcb097eb3fa5398aebe",
     "continuations": [],
     "last_phase": "delivery",
-    "lease_until": 1796766350.64002,
+    "lease_until": 1796767189.92862,
     "owner": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
     "started_by": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
     "status": "completed",
-    "task_id": "thinking-core-localization-graded-2026-12-08",
-    "updated_at": 1796759150.64002
+    "task_id": "thinking-core-localization-ws-2026-12-08",
+    "updated_at": 1796759989.92862
   },
   "checkpoints": [
-    {
-      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
-      "description": "[2/6] M1 complete: manifest.rs now carries the six v2 categories (nl-math 100, repo-patch 40, refactor 20, test-author 20, long-doc 30, schema 20), each with train/validation/locked split targets (92/69/69 = 230), a prefix-to-category mapper, a registry validator and an 8-gram contamination audit (shared_ngram_hits + contamination_hits). Tests prove v1 ids never map to v2, splits sum correctly, and near-duplicate prompts are detected while disjoint prompts are not. 156 tests, clippy clean, 6/6 gates",
-      "files_affected": [],
-      "handoff": {
-        "evidence": "src/eval/manifest.rs, tests/suite/m20_eval_benchmark.rs",
-        "next": "M2 natural-language math generator (100 tasks, five unseen templates, exact integers, three splits)",
-        "open": "M2-M6",
-        "state": "v2 registry and audit in place, no tasks yet"
-      },
-      "phase": "implementation",
-      "phase_num": 3,
-      "status": "in_progress",
-      "task_id": "thinking-core-bench-v2-2026-12-08",
-      "timestamp": 1796747972.40056,
-      "timestamp_str": "2026-12-08 19:39:32"
-    },
-    {
-      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
-      "description": "[3/6] M2 complete: natural-language math category with five unseen templates (rate x time, square-yard conversion, percentage discount, multi-step totals, trip minutes), exact integer answers, SplitMix64 parameters, disjoint 50k/60k/70k seed bands for Train/Validation/LockedTest, and an 8-gram cross-generator audit proving no parity-template overlap. Wired into the eval pool via --nlmath N (nlm-* ids, exact final integer) and measured on the 30-task Validation split: base 13/30 (43.3%), wave14 12/30, wave33 13/30, i.e. neutral on this unseen distribution. 158 tests, clippy clean, 6/6 gates",
-      "files_affected": [],
-      "handoff": {
-        "evidence": "v4/nl_base|wave14|wave33 logs and TSVs, src/verify/nl_math.rs, docs/self_improve_plateau.md",
-        "next": "M3 multi-file refactor and mutation-scored test authoring (40 tasks)",
-        "open": "M3-M6",
-        "state": "NL math live and neutral for the expert delta"
-      },
-      "phase": "implementation",
-      "phase_num": 3,
-      "status": "in_progress",
-      "task_id": "thinking-core-bench-v2-2026-12-08",
-      "timestamp": 1796748676.2078,
-      "timestamp_str": "2026-12-08 19:51:16"
-    },
-    {
-      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
-      "description": "[4/6] M3 complete: 20 multi-file Rust refactor tasks (full-file rename, stale-symbol/API check, compile+canonical tests) and 20 mutation-scored test-authoring tasks, wired via --refactor/--testauthor. Measured at 384 tokens: refactor base 9/20, wave14 12/20, wave33 12/20 (+3 for both expert states, first real-work transfer); test-author 0/20 for all states after prompt/scoping/extraction hardening. 161 tests, clippy clean, 6/6 gates. Harness fix proves the delta transfers to Rust code edits but not to general math.",
-      "files_affected": [],
-      "handoff": {
-        "evidence": "v4/m3h_base|wave14|wave33 TSVs and logs, src/verify/refactor_tasks.rs, src/verify/test_author.rs, docs/self_improve_plateau.md",
-        "next": "M4 repo-patch v2 (vendored MIT/Apache snapshots, injected bugs, unified-diff apply, hidden tests, 40 tasks)",
-        "open": "test-author scaffold, M4-M6",
-        "state": "refactor category discriminates and favors experts"
-      },
-      "phase": "implementation",
-      "phase_num": 3,
-      "status": "in_progress",
-      "task_id": "thinking-core-bench-v2-2026-12-08",
-      "timestamp": 1796751320.45478,
-      "timestamp_str": "2026-12-08 20:35:20"
-    },
     {
       "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
       "checklists": "passed",
@@ -388,6 +337,65 @@
       "task_id": "thinking-core-localization-graded-2026-12-08",
       "timestamp": 1796759160.73473,
       "timestamp_str": "2026-12-08 22:46:00"
+    },
+    {
+      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
+      "description": "[1/2] Plan: make localization matching whitespace-insensitive. Trim both sides in localization_distance and same_function so re-indented quotes match, add tests for the observed 4-space vs 8-space case and for a unique far line, then re-measure base/wave14/wave33 to record the same-function rate.",
+      "files_affected": [],
+      "handoff": {
+        "evidence": "v4/fn_base.log",
+        "next": "trim matching and re-measure",
+        "open": "how many quotes are real lines",
+        "state": "plan created"
+      },
+      "impact_assessment": {
+        "benefits": "Non-zero localization signal without GPU retraining, and exact selection still requires the right line content.",
+        "mitigation": "Trimming ignores only leading/trailing whitespace; line content must still match, and far/negative tests guard against false positives.",
+        "risks": "contract: localization grades only; dependency: none; concurrency: serial GPU; state: no adopted checkpoint changes",
+        "why": "All localization grades are zero only because the model re-indents lines it quotes; trimming converts existing capability into a measurable signal."
+      },
+      "phase": "planning",
+      "phase_num": 2,
+      "plan_digest": "ef0ea917b2c82be293606e2e37dde83159de8986531f47df41443c7a3b55953b",
+      "status": "in_progress",
+      "task_id": "thinking-core-localization-ws-2026-12-08",
+      "timestamp": 1796759190.98639,
+      "timestamp_str": "2026-12-08 22:46:30"
+    },
+    {
+      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
+      "checklists": "passed",
+      "description": "[2/2] Delivered and measured. localization_distance and same_function now compare trimmed lines, so re-indented quotes match by content; tests cover the 4-space-vs-8-space case, exact, near and a far other-function line. Re-measured 40 tasks per state: base exact 0, near 3/40, band 0, same-function 6/40; wave14 and wave33 are 0/40 on every grade. The raw model has a weak same-function localization signal that the expert delta removes entirely. 170 tests, clippy clean, 6/6 gates.",
+      "files_affected": [],
+      "handoff": {
+        "evidence": "v4/ws_*.tsv, docs/BENCHMARK_CARD.md",
+        "next": "use same-function localization as a training target or preserve it during expert search",
+        "open": "expert search may reward away localization",
+        "state": "non-zero base signal, experts zero"
+      },
+      "phase": "delivery",
+      "phase_num": 4,
+      "status": "in_progress",
+      "task_id": "thinking-core-localization-ws-2026-12-08",
+      "timestamp": 1796759989.92862,
+      "timestamp_str": "2026-12-08 22:59:49"
+    },
+    {
+      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
+      "delivery": {
+        "forced": false,
+        "roots": [
+          ""
+        ]
+      },
+      "description": "Task 'thinking-core-localization-ws-2026-12-08' completed successfully.",
+      "head": "2d5938fe7578b558defed45073e845fb4569942c",
+      "phase": "completed",
+      "phase_num": 5,
+      "status": "completed",
+      "task_id": "thinking-core-localization-ws-2026-12-08",
+      "timestamp": 1796759995.3063,
+      "timestamp_str": "2026-12-08 22:59:55"
     }
   ],
   "version": 1
