@@ -1728,6 +1728,7 @@ fn main() -> ExitCode {
             let mut nl_math_count: usize = 0;
             let mut refactor_count: usize = 0;
             let mut test_author_count: usize = 0;
+            let mut repo_patch_count: usize = 0;
             let mut reasoning_count: usize = 20;
             let mut pair_count: usize = 20;
             let mut code_count: usize = 15;
@@ -1898,6 +1899,14 @@ fn main() -> ExitCode {
                             return ExitCode::from(2);
                         };
                         test_author_count = n.min(20);
+                        i += 1;
+                    }
+                    "--repopatch" => {
+                        let Some(n) = args.get(i + 1).and_then(|s| s.parse::<usize>().ok()) else {
+                            eprintln!("Error: '--repopatch' requires an integer.\nWhy: invalid repo-patch task count.\nFix: pass e.g. '--repopatch 40'.");
+                            return ExitCode::from(2);
+                        };
+                        repo_patch_count = n.min(40);
                         i += 1;
                     }
                     "--reasoning" => {
@@ -2080,6 +2089,7 @@ fn main() -> ExitCode {
                     nl_math_count,
                     refactor_count,
                     test_author_count,
+                    repo_patch_count,
                     reasoning_count,
                     pair_count,
                     code_count,
@@ -2306,7 +2316,7 @@ fn main() -> ExitCode {
             }
             #[cfg(not(feature = "rocm"))]
             {
-                let _ = (dir_str, quant_str, experts_path, suite_path, split, save_outcomes, audit_log_path, compare_path, alpha, comparisons, think, math_count, nl_math_count, refactor_count, test_author_count, reasoning_count, pair_count, code_count, polyglot_count, repo_count, repo_proc_count, context_count, anvil_count, repair_turns, max_tokens);
+                let _ = (dir_str, quant_str, experts_path, suite_path, split, save_outcomes, audit_log_path, compare_path, alpha, comparisons, think, math_count, nl_math_count, refactor_count, test_author_count, repo_patch_count, reasoning_count, pair_count, code_count, polyglot_count, repo_count, repo_proc_count, context_count, anvil_count, repair_turns, max_tokens);
                 eprintln!("Error: 'eval' requires a ROCm-enabled build.\nWhy: live 3B held-out evaluation runs on GPU (use '--compare-files <base.tsv> <cand.tsv>' for offline McNemar tests).\nFix: build and run in WSL2 Ubuntu 24.04 with 'cargo build --release --features rocm'.");
                 ExitCode::from(2)
             }

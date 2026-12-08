@@ -10,6 +10,41 @@ use thinking_core::verify::rust_code::{
 };
 
 #[test]
+fn repo_patch_tasks_are_forty_with_ten_per_bug_and_valid_apis() {
+    use thinking_core::verify::repo_patch_tasks::{api_method, repo_patch_tasks};
+    let tasks = repo_patch_tasks();
+    assert_eq!(tasks.len(), 40);
+    for bug in ["b1", "b2", "b3", "b4"] {
+        assert_eq!(tasks.iter().filter(|t| t.bug == bug).count(), 10, "{bug}");
+    }
+    for task in &tasks {
+        assert!(api_method(task.api).is_some(), "{}", task.api);
+        assert_ne!(task.visible_input, task.hidden_input);
+        assert!(!task.prompt().is_empty());
+    }
+}
+
+#[test]
+fn repo_patch_verifier_accepts_the_reference_fix_and_rejects_a_missing_diff() {
+    use thinking_core::shell::eval_runner::verify_repo_patch_sandboxed;
+    use thinking_core::verify::repo_patch_tasks::{
+        bug_mutations, heck_snapshot, inject_bug, repo_patch_tasks,
+    };
+    let task = &repo_patch_tasks()[0];
+    let mut files = heck_snapshot();
+    assert!(inject_bug(&mut files, task.bug));
+    let lib = &files.iter().find(|(p, _)| p == "src/lib.rs").unwrap().1;
+    let (_, from, to) = bug_mutations().into_iter().find(|(id, _, _)| *id == task.bug).unwrap();
+    let line_no = lib.lines().position(|l| l.contains(to)).expect("buggy line") + 1;
+    let buggy = lib.lines().nth(line_no - 1).unwrap();
+    let fixed = buggy.replace(to, from);
+    let diff = format!("--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -{line_no},1 +{line_no},1 @@\n-{buggy}\n+{fixed}\n");
+    let ok = verify_repo_patch_sandboxed(&diff, task);
+    assert!(ok.passed, "reference fix must pass: {}", ok.diagnostics);
+    let empty = verify_repo_patch_sandboxed("I could not fix it.", task);
+    assert!(!empty.passed);
+}
+#[test]
 fn first_test_module_keeps_the_complete_module_and_drops_trailing_junk() {
     use thinking_core::verify::test_author::first_test_module;
     let text = "```rust\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn ok() { assert_eq!(target(1), 2); }\n}\nscéi broken\n```";

@@ -209,6 +209,28 @@ needs a stronger scaffold or a larger model. The contrast with
 GSM8K/HumanEval (slight loss) supports the specialisation story: the delta transfers to
 Rust code edits, not to general math or Python algorithms.
 
+## Benchmark v2 M4: repo patches on a vendored crate
+
+A real third-party crate is now vendored at a pinned commit: `heck` 0.5.0
+(withoutboats/heck, MIT OR Apache-2.0), with `PIN`, `SHA256SUMS` and both license texts.
+Forty tasks inject one of four single-line word-segmentation regressions and ship a visible
+failing test; the verifier applies the model's unified diff to the snapshot, appends a hidden
+case, compiles with `rustc --test` and runs the crate's own suite. The reference patch
+reproduces failing -> passing (covered by an integration test, 1.0 s).
+
+| state | repo-patch 40 |
+|---|---|
+| raw SmolLM3-3B Q4 | 0/40 |
+| wave14 experts | 0/40 |
+| adopted wave33 | 0/40 |
+
+Every miss is a diff that parses but does not apply: the model quotes hallucinated context
+lines ("// Update the mode") instead of lines from the file, so strict application rejects
+it. None reached compilation or the hidden test. The category is therefore at the floor for
+this 3B zero-shot setting, and the diff-context contract itself, not the bug reasoning, is
+the blocker. It stays in the suite as a realistic baseline and a target for a stronger model
+or a scaffold that anchors context lines.
+
 ## Fresh self-play sweep from wave33
 
 Four independent on-policy candidates were trained from the adopted 123 state with distinct

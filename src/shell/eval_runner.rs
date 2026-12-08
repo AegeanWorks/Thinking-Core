@@ -351,6 +351,116 @@ pub fn verify_test_author_sandboxed(
     }
 }
 
+
+/// Verifies a repo-patch task: apply the model's unified diff to a vendored snapshot, append
+/// the hidden case, then compile and run the crate's tests plus that case.
+pub fn verify_repo_patch_sandboxed(
+    response: &str,
+    task: &crate::verify::repo_patch_tasks::RepoPatchTask,
+) -> VerificationResult {
+    use crate::verify::repo_patch_tasks::{
+        heck_snapshot, hidden_test_source, inject_bug, visible_test_source,
+    };
+    use crate::verify::unified_diff::{apply_unified_diff, extract_diff_text, parse_unified_diff};
+    let t0 = Instant::now();
+    let fail = |msg: String| VerificationResult {
+        passed: false,
+        score: 0.0,
+        elapsed_ms: t0.elapsed().as_millis() as u64,
+        diagnostics: msg,
+    };
+    let diff_text = extract_diff_text(response);
+    let diffs = match parse_unified_diff(&diff_text) {
+        Ok(d) if !d.is_empty() => d,
+        Ok(_) => return fail("no unified diff found".to_string()),
+        Err(e) => return fail(format!("diff parse failed: {e}")),
+    };
+    if diffs.len() != 1 || diffs[0].path != "src/lib.rs" {
+        return fail(format!(
+            "diff must touch only src/lib.rs, got {:?}",
+            diffs.iter().map(|d| d.path.as_str()).collect::<Vec<_>>()
+        ));
+    }
+    for hunk in &diffs[0].hunks {
+        for line in &hunk.lines {
+            let touched = line.starts_with('+') || line.starts_with('-');
+            if touched && (line.contains("#[test]") || line.contains("assert") || line.contains("mod tests")) {
+                return fail("diff may not modify test code".to_string());
+            }
+        }
+    }
+    let mut files = heck_snapshot();
+    if !inject_bug(&mut files, task.bug) {
+        return fail(format!("unknown bug id {}", task.bug));
+    }
+    let patched = match apply_unified_diff(&files, &diffs) {
+        Ok(f) => f,
+        Err(e) => return fail(format!("diff apply failed: {e}")),
+    };
+    let tmp = match TempEvalDir::create() {
+        Ok(d) => d,
+        Err(e) => return fail(e),
+    };
+    let tmp_dir = &tmp.0;
+    for (path, content) in &patched {
+        if let Some(dir) = std::path::Path::new(path).parent() {
+            if let Err(e) = fs::create_dir_all(tmp_dir.join(dir)) {
+                return fail(format!("repo temp dir failed: {e}"));
+            }
+        }
+        if let Err(e) = fs::write(tmp_dir.join(path), content) {
+            return fail(format!("repo write {path} failed: {e}"));
+        }
+    }
+    if let Err(e) = fs::create_dir_all(tmp_dir.join("tests")) {
+        return fail(format!("repo tests dir failed: {e}"));
+    }
+    if let Err(e) = fs::write(tmp_dir.join("tests/report.rs"), visible_test_source(task)) {
+        return fail(format!("repo visible test write failed: {e}"));
+    }
+    let Some((_, lib)) = patched.iter().find(|(p, _)| p == "src/lib.rs") else {
+        return fail("snapshot missing src/lib.rs".to_string());
+    };
+    if let Err(e) = fs::write(tmp_dir.join("src/lib.rs"), format!("{lib}\n{}", hidden_test_source(task))) {
+        return fail(format!("repo hidden test write failed: {e}"));
+    }
+    let bin = tmp_dir.join(if cfg!(windows) { "repotest.exe" } else { "repotest" });
+    let mut compile = Command::new("rustc");
+    compile
+        .arg("--edition")
+        .arg("2021")
+        .arg("--test")
+        .arg("src/lib.rs")
+        .arg("-o")
+        .arg(&bin)
+        .current_dir(tmp_dir);
+    match run_command_with_timeout(&mut compile, Duration::from_secs(30)) {
+        Ok(out) if out.status.success() => {}
+        Ok(out) => {
+            let err = String::from_utf8_lossy(&out.stderr);
+            let brief = err.lines().take(2).collect::<Vec<_>>().join(" | ");
+            return fail(format!("repo compile failed: {brief}"));
+        }
+        Err(e) => return fail(format!("repo compile error: {e}")),
+    }
+    let mut test = Command::new(&bin);
+    test.current_dir(tmp_dir);
+    match run_command_with_timeout(&mut test, Duration::from_secs(10)) {
+        Ok(out) if out.status.success() => VerificationResult {
+            passed: true,
+            score: 1.0,
+            elapsed_ms: t0.elapsed().as_millis() as u64,
+            diagnostics: "repo tests and hidden case passed".to_string(),
+        },
+        Ok(out) => {
+            let msg = String::from_utf8_lossy(&out.stdout);
+            let brief = msg.lines().filter(|l| l.contains("FAILED") || l.contains("panicked")).take(2).collect::<Vec<_>>().join(" | ");
+            fail(format!("repo tests failed: {brief}"))
+        }
+        Err(e) => fail(format!("repo test execution failed: {e}")),
+    }
+}
+
 /// Verifies model-generated Python, C++20, or structural HTML in an isolated temp directory
 /// with hard subprocess timeouts (3s execution, 20s C++ compilation).
 pub fn verify_polyglot_code_sandboxed(
@@ -755,7 +865,8 @@ pub mod rocm_eval {
 
     use super::{
         verify_mini_repo_sandboxed, verify_polyglot_code_sandboxed, verify_refactor_sandboxed,
-        verify_rust_code_sandboxed, verify_test_author_sandboxed, EvalFailure,
+        verify_repo_patch_sandboxed, verify_rust_code_sandboxed, verify_test_author_sandboxed,
+        EvalFailure,
     };
 
     #[derive(Debug, Clone)]
@@ -772,6 +883,8 @@ pub mod rocm_eval {
         pub refactor_count: usize,
         /// Benchmark-v2 test-authoring tasks (tsta-* ids, mutation kill score).
         pub test_author_count: usize,
+        /// Benchmark-v2 repo-patch tasks (repo-* ids, vendored crate + unified diff).
+        pub repo_patch_count: usize,
         pub reasoning_count: usize,
         pub pair_count: usize,
         pub code_count: usize,
@@ -1117,7 +1230,29 @@ pub mod rocm_eval {
         } else {
             1024
         };
+        // Long std prompts (vendored repo patches can be ~1.7k tokens) must fit the exact
+        // sequential cache, otherwise the batch fallback truncates the prompt.
+        let max_std_prompt = crate::verify::refactor_tasks::refactor_tasks()
+            .into_iter()
+            .take(opts.refactor_count)
+            .map(|t| t.prompt())
+            .chain(
+                crate::verify::test_author::test_author_tasks()
+                    .into_iter()
+                    .take(opts.test_author_count)
+                    .map(|t| t.prompt()),
+            )
+            .chain(
+                crate::verify::repo_patch_tasks::repo_patch_tasks()
+                    .into_iter()
+                    .take(opts.repo_patch_count)
+                    .map(|t| t.prompt()),
+            )
+            .map(|p| tok.encode(&format_smollm3_chat(None, &p, opts.think)).len())
+            .max()
+            .unwrap_or(0);
         let max_seq = (max_ext_prompt + opts.max_tokens + 64)
+            .max(max_std_prompt + opts.max_tokens + 64)
             .max(opts.max_tokens + 512)
             .max(repair_floor);
         gpu.release_scratch();
@@ -1144,6 +1279,12 @@ pub mod rocm_eval {
             refactor_tasks.iter().map(|t| t.prompt()).collect();
         let test_author_prompts: Vec<String> =
             test_author_tasks.iter().map(|t| t.prompt()).collect();
+        let repo_patch_tasks: Vec<_> = crate::verify::repo_patch_tasks::repo_patch_tasks()
+            .into_iter()
+            .take(opts.repo_patch_count)
+            .collect();
+        let repo_patch_prompts: Vec<String> =
+            repo_patch_tasks.iter().map(|t| t.prompt()).collect();
         let std_pool_len = opts
             .math_count
             .saturating_add(opts.reasoning_count)
@@ -1154,7 +1295,8 @@ pub mod rocm_eval {
             .saturating_add(opts.repo_proc_count)
             .saturating_add(nlmath.len())
             .saturating_add(refactor_tasks.len())
-            .saturating_add(test_author_tasks.len());
+            .saturating_add(test_author_tasks.len())
+            .saturating_add(repo_patch_tasks.len());
         let short_pool_len = opts.context_count.saturating_add(anvil_tasks.len());
         let mut puzzles = math_puzzles_for_split(opts.split, opts.math_count);
         if opts.reasoning_count > 0 {
@@ -1204,6 +1346,7 @@ pub mod rocm_eval {
             .chain(nlmath.iter().map(|t| t.prompt.as_str()))
             .chain(refactor_prompts.iter().map(|p| p.as_str()))
             .chain(test_author_prompts.iter().map(|p| p.as_str()))
+            .chain(repo_patch_prompts.iter().map(|p| p.as_str()))
             .map(|p| tok.encode(&format_smollm3_chat(None, p, opts.think)).len())
             .filter(|&len| len + opts.max_tokens + 16 <= 1536)
             .max()
@@ -1323,7 +1466,8 @@ pub mod rocm_eval {
                         + n_repo
                         + nlmath.len()
                         + refactor_tasks.len()
-                        + test_author_tasks.len(),
+                        + test_author_tasks.len()
+                        + repo_patch_tasks.len(),
                 );
             for p in &puzzles {
                 std_prompts.push(format_smollm3_chat(None, &p.task.prompt, opts.think));
@@ -1335,6 +1479,9 @@ pub mod rocm_eval {
                 std_prompts.push(format_smollm3_chat(None, prompt, opts.think));
             }
             for prompt in &test_author_prompts {
+                std_prompts.push(format_smollm3_chat(None, prompt, opts.think));
+            }
+            for prompt in &repo_patch_prompts {
                 std_prompts.push(format_smollm3_chat(None, prompt, opts.think));
             }
             for (a, b) in &pairs {
@@ -1421,6 +1568,22 @@ pub mod rocm_eval {
                     failures.push(EvalFailure {
                         task_id: task.id.clone(),
                         category: "test_author",
+                        diagnostics: ver.diagnostics,
+                    });
+                }
+            }
+
+            // 2e. Benchmark-v2 repo-patch tasks (vendored crate, unified diff, hidden test).
+            let repo_res: Vec<_> = std_res.by_ref().take(repo_patch_tasks.len()).collect();
+            for (task, (resp, n, s)) in repo_patch_tasks.iter().zip(repo_res) {
+                total_toks += n;
+                total_secs += s;
+                let ver = verify_repo_patch_sandboxed(&resp, task);
+                outcomes.push((task.id.clone(), ver.passed));
+                if !ver.passed {
+                    failures.push(EvalFailure {
+                        task_id: task.id.clone(),
+                        category: "repo_patch",
                         diagnostics: ver.diagnostics,
                     });
                 }
