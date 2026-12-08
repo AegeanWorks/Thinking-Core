@@ -1,57 +1,19 @@
 {
   "active_task": {
-    "active_phase": 2,
+    "active_phase": 5,
+    "completed_at": 1796759160.73473,
+    "completed_head": "7a90d06a8998728cad23177ad5937015f4bf42c3",
+    "completed_tree": "ec4d826aebc5eaa817678dbab0cbaa5f8bee41e6",
     "continuations": [],
-    "impact_assessment": {
-      "benefits": "Produces a non-zero, deterministic localization measure from existing generations and isolates whether the model is close or lost.",
-      "mitigation": "Near requires the quoted line to exist verbatim (modulo trailing spaces) and lie within three physical lines of the mutated line; everything else stays a miss.",
-      "risks": "contract: outcomes gain locnear-* ids; dependency: none new; concurrency: GPU serial; state: new outcomes only",
-      "why": "Exact localization is 0/40 and gives no gradient; a three-line proximity grade turns near-miss quoting into a measurable signal while keeping exact selection separate."
-    },
-    "last_phase": "planning",
-    "lease_until": 1796764938.24433,
+    "last_phase": "delivery",
+    "lease_until": 1796766350.64002,
     "owner": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
     "started_by": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
-    "status": "in_progress",
+    "status": "completed",
     "task_id": "thinking-core-localization-graded-2026-12-08",
-    "updated_at": 1796757738.24433
+    "updated_at": 1796759150.64002
   },
   "checkpoints": [
-    {
-      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
-      "delivery": {
-        "forced": false,
-        "roots": [
-          ""
-        ]
-      },
-      "description": "Task 'thinking-core-external-gate-2026-12-08' completed successfully.",
-      "head": "6c91a4211ec07eb4f26ccdfc2305b6cb3981eeeb",
-      "phase": "completed",
-      "phase_num": 5,
-      "status": "completed",
-      "task_id": "thinking-core-external-gate-2026-12-08",
-      "timestamp": 1796747685.57185,
-      "timestamp_str": "2026-12-08 19:34:45"
-    },
-    {
-      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
-      "description": "[1/6] Benchmark v2 per docs/benchmark_v2_plan.md: M1 taxonomy/manifest/contamination audit; M2 100 natural-language math tasks with unseen templates; M3 20 multi-file refactor + 20 test-authoring tasks scored by mutation kill; M4 40 real repo issue-to-patch tasks on pinned MIT/Apache snapshots; M5 30 long-document retrieval + 20 instruction/schema tasks; M6 category-aware scorecard, external+new-category promotion rules, re-baseline of base/wave14/wave33 and docs. Each milestone passes the full CPU suite and 6/6 gates alone",
-      "files_affected": [],
-      "impact_assessment": {
-        "benefits": "Executable real-work signal (repo patches, refactors, mutation-tested tests), honest splits and CIs, and a promotion gate that cannot trade public capability",
-        "mitigation": "Per-category manifests with hashes, contamination audit, pinned toolchains and geometry, budgets, incremental M1-M3 first, and the external gate already in place",
-        "risks": "contract: new external kinds, manifest categories and scorecard fields; dependency: none in Cargo.toml (vendored data only); concurrency: sandbox workers stay bounded and timed out; state: vendored repositories/documents need licenses, hashes and a size cap",
-        "why": "The internal suite measures seed generalization and selects against GSM8K/HumanEval; real-work categories and mandatory external anchors are needed for the loop to optimise actual capability"
-      },
-      "phase": "planning",
-      "phase_num": 2,
-      "plan_digest": "b94e291a07c2efe6bbffd62f9748167ec454991bf148bf3363a7f0258a467f5a",
-      "status": "in_progress",
-      "task_id": "thinking-core-bench-v2-2026-12-08",
-      "timestamp": 1796747697.98619,
-      "timestamp_str": "2026-12-08 19:34:57"
-    },
     {
       "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
       "description": "[2/6] M1 complete: manifest.rs now carries the six v2 categories (nl-math 100, repo-patch 40, refactor 20, test-author 20, long-doc 30, schema 20), each with train/validation/locked split targets (92/69/69 = 230), a prefix-to-category mapper, a registry validator and an 8-gram contamination audit (shared_ngram_hits + contamination_hits). Tests prove v1 ids never map to v2, splits sum correctly, and near-duplicate prompts are detected while disjoint prompts are not. 156 tests, clippy clean, 6/6 gates",
@@ -391,6 +353,41 @@
       "task_id": "thinking-core-localization-graded-2026-12-08",
       "timestamp": 1796757738.24433,
       "timestamp_str": "2026-12-08 22:22:18"
+    },
+    {
+      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
+      "checklists": "passed",
+      "description": "[3/3] Delivered and measured. Repo-patch now records exact (loc-*), within-3-lines (locnear-*), 4-10-lines (locband-*) and same-function (locfunc-*) grades per task, with tests for exact, near, far and function boundaries. Re-measured 40 tasks per state: every grade is 0/40 for base, wave14 and wave33. Inspection found the cause: the model quotes real lines from the correct function but re-indents them (4 spaces vs 8 in the source), so whitespace-sensitive matching fails at every grade. 170 tests, clippy clean, 6/6 gates.",
+      "files_affected": [],
+      "handoff": {
+        "evidence": "v4/fn_*.tsv and fn_base.log, docs/self_improve_plateau.md",
+        "next": "make localization matching whitespace-insensitive (trim both sides) and re-measure",
+        "open": "re-indentation defeats line identity",
+        "state": "four grades at 0/40, cause identified"
+      },
+      "phase": "delivery",
+      "phase_num": 4,
+      "status": "in_progress",
+      "task_id": "thinking-core-localization-graded-2026-12-08",
+      "timestamp": 1796759150.64002,
+      "timestamp_str": "2026-12-08 22:45:50"
+    },
+    {
+      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
+      "delivery": {
+        "forced": false,
+        "roots": [
+          ""
+        ]
+      },
+      "description": "Task 'thinking-core-localization-graded-2026-12-08' completed successfully.",
+      "head": "7a90d06a8998728cad23177ad5937015f4bf42c3",
+      "phase": "completed",
+      "phase_num": 5,
+      "status": "completed",
+      "task_id": "thinking-core-localization-graded-2026-12-08",
+      "timestamp": 1796759160.73473,
+      "timestamp_str": "2026-12-08 22:46:00"
     }
   ],
   "version": 1
