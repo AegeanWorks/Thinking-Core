@@ -1,33 +1,16 @@
 {
   "active_task": {
-    "active_phase": 2,
+    "active_phase": 4,
     "continuations": [],
-    "impact_assessment": {
-      "benefits": "Exact best-rank-k approximation without external dependencies, rank headroom restored, and the adopted 123 state stays untouched unless a new state is confirmed",
-      "mitigation": "Rank-2 preservation and same-rank clone tests, full CPU suite, clippy, 6/6 gates, then a measured Validation and LockedTest gate before any adoption",
-      "risks": "contract: additive compact-experts command only; dependency: none (std only); concurrency: compaction is CPU-only and serial; state: output is a normal checksummed checkpoint, wave33 remains the adopted best",
-      "why": "Fusion gains are real but rank 32/64 hits the 64 ceiling after one step; compacting back to 16 lets another fusion stack and restarts the only measured-positive mechanism"
-    },
-    "last_phase": "planning",
-    "lease_until": 1796740246.1778,
+    "last_phase": "verification",
+    "lease_until": 1796742938.32202,
     "owner": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
     "started_by": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
     "status": "in_progress",
     "task_id": "thinking-core-compact-2026-12-08",
-    "updated_at": 1796733046.1778
+    "updated_at": 1796735738.32202
   },
   "checkpoints": [
-    {
-      "agent": "opencode",
-      "chore": true,
-      "description": "record strength-curve, pooled-replay and focused-batch results in the plateau diagnosis",
-      "phase": "chore",
-      "phase_num": 1,
-      "status": "completed",
-      "task_id": "chore-1796721290",
-      "timestamp": 1796721290.08221,
-      "timestamp_str": "2026-12-08 12:14:50"
-    },
     {
       "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
       "description": "[1/3] Instrument and fix the post-training eval batch collapse: self-improve Validation decode drops from b=32 to b=2..13 after a 1-4 layer training call, tripling wave time; print free VRAM and per-slot bytes at batch selection, reproduce with tiny evals at 1 vs 4 layers, then release or reuse the retained allocation",
@@ -361,6 +344,24 @@
       "task_id": "thinking-core-compact-2026-12-08",
       "timestamp": 1796733046.1778,
       "timestamp_str": "2026-12-08 15:30:46"
+    },
+    {
+      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
+      "checklists": "passed",
+      "description": "[2/2] Rank compaction delivered and measured: compact-experts uses QR(A) plus a one-sided Jacobi SVD of R*B with B derived as M^T U / sqrt(S) and no n x n V matrix, covered by a low-rank preservation test and a rank r-1 approximation test. Compacting the adopted rank-32 123 state to ranks 16, 24, 28, 30 and 31 all score 120/241 and lose exactly the same three tasks (proc-math-50002, proc-reason-250021, val-cpp-count-vowels), so the gains ride in the single weakest singular direction. Cross-base small weights of d1 into wave33 at 0.10 and 0.15 score 122 and 121. No state beats the adopted 123/241 Validation and 109/240 LockedTest. 150 tests, clippy clean, 6/6 gates",
+      "files_affected": [],
+      "handoff": {
+        "evidence": "v4/wave33_r16..31 logs, v4/w33_d1 logs, docs/self_improve_plateau.md",
+        "next": "search new independent candidates with different data and supervision, or add router-aware additive capacity, rather than refining the sharp optimum",
+        "open": "rank and weight perturbations around it all regress",
+        "state": "best confirmed 123/241 and 109/240 unchanged"
+      },
+      "phase": "verification",
+      "phase_num": 4,
+      "status": "in_progress",
+      "task_id": "thinking-core-compact-2026-12-08",
+      "timestamp": 1796735738.32202,
+      "timestamp_str": "2026-12-08 16:15:38"
     }
   ],
   "version": 1
