@@ -1,5 +1,9 @@
 # Benchmark v2 Plan: From Seed Generalization to Real Work
 
+Status: **M1-M6 complete (2026-12-08)**. Six categories, 160 tasks, measured on three
+states; promotion now requires external no-regression and no category drop beyond its
+baseline 95% CI. See [`BENCHMARK_CARD.md`](BENCHMARK_CARD.md) and ADR-005.
+
 ## Goal
 
 The current 241-task suite measures generalization across seeds of the project's own

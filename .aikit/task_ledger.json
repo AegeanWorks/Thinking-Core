@@ -1,34 +1,16 @@
 {
   "active_task": {
-    "active_phase": 3,
+    "active_phase": 4,
     "continuations": [],
-    "last_phase": "implementation",
-    "lease_until": 1796761079.84259,
+    "last_phase": "delivery",
+    "lease_until": 1796761435.04641,
     "owner": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
     "started_by": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
     "status": "in_progress",
     "task_id": "thinking-core-bench-v2-2026-12-08",
-    "updated_at": 1796753879.84259
+    "updated_at": 1796754235.04641
   },
   "checkpoints": [
-    {
-      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
-      "description": "[1/2] Second gated growth search from the 2-slot additive wave33 state: deep12 (12 steps, lr 3e-5, mixed wave26+29 pool), slot3 (a 3-slot additive checkpoint, 6 steps, 2 layers, lr 4e-5, same mixed pool) and deepslow (12 steps, lr 2e-5, wave32 traces). Every run is evaluated on the 241 Validation suite against baseline_123.tsv and any state above 123 is LockedTest-confirmed against baseline_109_locked.tsv before adoption",
-      "files_affected": [],
-      "impact_assessment": {
-        "benefits": "Explores the remaining growth dimensions at bounded cost, with the existing strict gate and no risk to the adopted state",
-        "mitigation": "Mixed-pool dedupe, one run per configuration, Validation net-gain plus LockedTest confirmation, docs and 6/6 gates",
-        "risks": "contract: none (existing flags and v2 checkpoints); dependency: none; concurrency: GPU serial; state: wave33 stays adopted unless a run is confirmed above it",
-        "why": "Growth infrastructure is complete but three gentle runs landed at 121-122; larger step budgets, more slots and a mixed older pool are the untested corners of the same search"
-      },
-      "phase": "planning",
-      "phase_num": 2,
-      "plan_digest": "9b48a92574b22f5d242c4f3e13e8ef5cd2af3882d5e081361c694b3c1ee6853e",
-      "status": "in_progress",
-      "task_id": "thinking-core-growth-search2-2026-12-08",
-      "timestamp": 1796738643.38546,
-      "timestamp_str": "2026-12-08 17:04:03"
-    },
     {
       "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
       "checklists": "passed",
@@ -362,6 +344,23 @@
       "task_id": "thinking-core-bench-v2-2026-12-08",
       "timestamp": 1796753879.84259,
       "timestamp_str": "2026-12-08 21:17:59"
+    },
+    {
+      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
+      "checklists": "passed",
+      "description": "[M6 complete] Category-aware scorecard with per-category 95% Wilson intervals, new id classification (nl_math/refactor/test_author/repo_patch/long_doc/schema; repo-patch renamed patch-* to avoid the legacy repo-* collision), and an offline promotion gate --compare-categories BASE.tsv CAND.tsv that rejects any category below its baseline lower CI bound. Re-baselined all six v2 categories: base 58/160, wave14 60/160, wave33 61/160 (+3 net, inside noise). BENCHMARK_CARD.md records composition, provenance (heck 0.5.0 pinned MIT/Apache, authored AL-1.1 docs), splits, measured tables, limitations and the promotion rule. 168 tests, clippy clean, 6/6 gates. Plan marked complete.",
+      "files_affected": [],
+      "handoff": {
+        "evidence": "docs/BENCHMARK_CARD.md, v4/m2-m5 TSVs, src/eval/benchmark.rs",
+        "next": "use docs/BENCHMARK_CARD.md promotion rule for the next candidate",
+        "open": "test-author and repo-patch at floor for the 3B zero-shot setting, per-category n small"
+      },
+      "phase": "delivery",
+      "phase_num": 4,
+      "status": "in_progress",
+      "task_id": "thinking-core-bench-v2-2026-12-08",
+      "timestamp": 1796754235.04641,
+      "timestamp_str": "2026-12-08 21:23:55"
     }
   ],
   "version": 1
