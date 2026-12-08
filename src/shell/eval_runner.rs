@@ -461,6 +461,66 @@ pub fn verify_repo_patch_sandboxed(
     }
 }
 
+
+/// Verifies a long-document answer: the two-line contract, the answer, and a verbatim quote.
+pub fn verify_long_doc_sandboxed(
+    response: &str,
+    task: &crate::verify::long_doc::LongDocTask,
+) -> VerificationResult {
+    let t0 = Instant::now();
+    match crate::verify::long_doc::check_long_doc(response, task) {
+        Ok(()) => VerificationResult {
+            passed: true,
+            score: 1.0,
+            elapsed_ms: t0.elapsed().as_millis() as u64,
+            diagnostics: "answer and citation verified".to_string(),
+        },
+        Err(e) => VerificationResult {
+            passed: false,
+            score: 0.0,
+            elapsed_ms: t0.elapsed().as_millis() as u64,
+            diagnostics: format!("long-doc check failed: {e}"),
+        },
+    }
+}
+
+/// Verifies a schema task: parse the model JSON and apply every type/range/value rule.
+pub fn verify_schema_sandboxed(
+    response: &str,
+    task: &crate::verify::schema_tasks::SchemaTask,
+) -> VerificationResult {
+    use crate::verify::json_value::parse;
+    let t0 = Instant::now();
+    let fail = |msg: String| VerificationResult {
+        passed: false,
+        score: 0.0,
+        elapsed_ms: t0.elapsed().as_millis() as u64,
+        diagnostics: msg,
+    };
+    let text = response.replace("```json", "").replace("```", "");
+    let (Some(open), Some(close)) = (text.find('{'), text.rfind('}')) else {
+        return fail("no JSON object found".to_string());
+    };
+    if close <= open {
+        return fail("malformed JSON object span".to_string());
+    }
+    let value = match parse(&text[open..=close]) {
+        Ok(v) => v,
+        Err(e) => return fail(format!("JSON parse failed: {e}")),
+    };
+    for (path, rule) in &task.checks {
+        if let Err(e) = crate::verify::schema_tasks::check_rule(*rule, value.get_path(path)) {
+            return fail(format!("{path}: {e}"));
+        }
+    }
+    VerificationResult {
+        passed: true,
+        score: 1.0,
+        elapsed_ms: t0.elapsed().as_millis() as u64,
+        diagnostics: format!("{} rules passed", task.checks.len()),
+    }
+}
+
 /// Verifies model-generated Python, C++20, or structural HTML in an isolated temp directory
 /// with hard subprocess timeouts (3s execution, 20s C++ compilation).
 pub fn verify_polyglot_code_sandboxed(
@@ -864,7 +924,8 @@ pub mod rocm_eval {
     use crate::verify::rust_code::rust_tasks_for_split;
 
     use super::{
-        verify_mini_repo_sandboxed, verify_polyglot_code_sandboxed, verify_refactor_sandboxed,
+        verify_long_doc_sandboxed, verify_mini_repo_sandboxed, verify_polyglot_code_sandboxed,
+        verify_refactor_sandboxed, verify_schema_sandboxed,
         verify_repo_patch_sandboxed, verify_rust_code_sandboxed, verify_test_author_sandboxed,
         EvalFailure,
     };
@@ -885,6 +946,10 @@ pub mod rocm_eval {
         pub test_author_count: usize,
         /// Benchmark-v2 repo-patch tasks (repo-* ids, vendored crate + unified diff).
         pub repo_patch_count: usize,
+        /// Benchmark-v2 long-document tasks (doc-* ids, answer + citation span).
+        pub long_doc_count: usize,
+        /// Benchmark-v2 schema tasks (schema-* ids, parsed JSON + rule checks).
+        pub schema_count: usize,
         pub reasoning_count: usize,
         pub pair_count: usize,
         pub code_count: usize,
@@ -1285,6 +1350,19 @@ pub mod rocm_eval {
             .collect();
         let repo_patch_prompts: Vec<String> =
             repo_patch_tasks.iter().map(|t| t.prompt()).collect();
+        let long_doc_tasks: Vec<_> = crate::verify::long_doc::long_doc_tasks()
+            .into_iter()
+            .take(opts.long_doc_count)
+            .collect();
+        let long_doc_prompts: Vec<String> = long_doc_tasks
+            .iter()
+            .map(crate::verify::long_doc::long_doc_prompt)
+            .collect();
+        let schema_tasks: Vec<_> = crate::verify::schema_tasks::schema_tasks()
+            .into_iter()
+            .take(opts.schema_count)
+            .collect();
+        let schema_prompts: Vec<String> = schema_tasks.iter().map(|t| t.prompt()).collect();
         let std_pool_len = opts
             .math_count
             .saturating_add(opts.reasoning_count)
@@ -1296,7 +1374,9 @@ pub mod rocm_eval {
             .saturating_add(nlmath.len())
             .saturating_add(refactor_tasks.len())
             .saturating_add(test_author_tasks.len())
-            .saturating_add(repo_patch_tasks.len());
+            .saturating_add(repo_patch_tasks.len())
+            .saturating_add(long_doc_tasks.len())
+            .saturating_add(schema_tasks.len());
         let short_pool_len = opts.context_count.saturating_add(anvil_tasks.len());
         let mut puzzles = math_puzzles_for_split(opts.split, opts.math_count);
         if opts.reasoning_count > 0 {
@@ -1347,6 +1427,8 @@ pub mod rocm_eval {
             .chain(refactor_prompts.iter().map(|p| p.as_str()))
             .chain(test_author_prompts.iter().map(|p| p.as_str()))
             .chain(repo_patch_prompts.iter().map(|p| p.as_str()))
+            .chain(long_doc_prompts.iter().map(|p| p.as_str()))
+            .chain(schema_prompts.iter().map(|p| p.as_str()))
             .map(|p| tok.encode(&format_smollm3_chat(None, p, opts.think)).len())
             .filter(|&len| len + opts.max_tokens + 16 <= 1536)
             .max()
@@ -1467,7 +1549,9 @@ pub mod rocm_eval {
                         + nlmath.len()
                         + refactor_tasks.len()
                         + test_author_tasks.len()
-                        + repo_patch_tasks.len(),
+                        + repo_patch_tasks.len()
+                        + long_doc_tasks.len()
+                        + schema_tasks.len(),
                 );
             for p in &puzzles {
                 std_prompts.push(format_smollm3_chat(None, &p.task.prompt, opts.think));
@@ -1482,6 +1566,12 @@ pub mod rocm_eval {
                 std_prompts.push(format_smollm3_chat(None, prompt, opts.think));
             }
             for prompt in &repo_patch_prompts {
+                std_prompts.push(format_smollm3_chat(None, prompt, opts.think));
+            }
+            for prompt in &long_doc_prompts {
+                std_prompts.push(format_smollm3_chat(None, prompt, opts.think));
+            }
+            for prompt in &schema_prompts {
                 std_prompts.push(format_smollm3_chat(None, prompt, opts.think));
             }
             for (a, b) in &pairs {
@@ -1584,6 +1674,38 @@ pub mod rocm_eval {
                     failures.push(EvalFailure {
                         task_id: task.id.clone(),
                         category: "repo_patch",
+                        diagnostics: ver.diagnostics,
+                    });
+                }
+            }
+
+            // 2f. Benchmark-v2 long-document answers (answer + verbatim citation).
+            let doc_res: Vec<_> = std_res.by_ref().take(long_doc_tasks.len()).collect();
+            for (task, (resp, n, s)) in long_doc_tasks.iter().zip(doc_res) {
+                total_toks += n;
+                total_secs += s;
+                let ver = verify_long_doc_sandboxed(&resp, task);
+                outcomes.push((task.id.to_string(), ver.passed));
+                if !ver.passed {
+                    failures.push(EvalFailure {
+                        task_id: task.id.to_string(),
+                        category: "long_doc",
+                        diagnostics: ver.diagnostics,
+                    });
+                }
+            }
+
+            // 2g. Benchmark-v2 schema tasks (parsed JSON + rule checks).
+            let schema_res: Vec<_> = std_res.by_ref().take(schema_tasks.len()).collect();
+            for (task, (resp, n, s)) in schema_tasks.iter().zip(schema_res) {
+                total_toks += n;
+                total_secs += s;
+                let ver = verify_schema_sandboxed(&resp, task);
+                outcomes.push((task.id.clone(), ver.passed));
+                if !ver.passed {
+                    failures.push(EvalFailure {
+                        task_id: task.id.clone(),
+                        category: "schema",
                         diagnostics: ver.diagnostics,
                     });
                 }

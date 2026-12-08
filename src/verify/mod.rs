@@ -1,7 +1,9 @@
 pub mod actions;
 pub mod curriculum;
+pub mod json_value;
 pub mod math_logic;
 pub mod nl_math;
+pub mod long_doc;
 pub mod mini_repo;
 pub mod patcher;
 pub mod polyglot_code;
@@ -9,5 +11,6 @@ pub mod refactor_tasks;
 pub mod repo_patch_tasks;
 pub mod repo_proc;
 pub mod rust_code;
+pub mod schema_tasks;
 pub mod test_author;
 pub mod unified_diff;

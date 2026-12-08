@@ -10,6 +10,34 @@ use thinking_core::verify::rust_code::{
 };
 
 #[test]
+fn schema_tasks_are_twenty_five_and_accept_valid_json_reject_invalid() {
+    use thinking_core::shell::eval_runner::verify_schema_sandboxed;
+    use thinking_core::verify::schema_tasks::schema_tasks;
+    let all = schema_tasks();
+    assert_eq!(all.len(), 25);
+    assert_eq!(all.iter().filter(|t| t.schema.contains("user")).count(), 5);
+    let ok = verify_schema_sandboxed(r#"{"user":{"name":"Ada","age":37,"email":"ada@example.com","tags":["rust","ml"]}}"#, &all[0]);
+    assert!(ok.passed, "{}", ok.diagnostics);
+    let order = verify_schema_sandboxed(r#"{"order":{"id":"ORD-102938","items":[{"sku":"SKU-4411","qty":2}],"total":3999,"currency":"USD"}}"#, &all[5]);
+    assert!(order.passed, "{}", order.diagnostics);
+    let bad_age = verify_schema_sandboxed(r#"{"user":{"name":"Ada","age":200,"email":"ada@example.com","tags":["rust"]}}"#, &all[0]);
+    assert!(!bad_age.passed);
+    let bad_digits = verify_schema_sandboxed(r#"{"order":{"id":"ORD-12","items":[{"sku":"SKU-4411","qty":2}],"total":3999,"currency":"USD"}}"#, &all[5]);
+    assert!(!bad_digits.passed);
+}
+
+#[test]
+fn long_doc_verifier_requires_answer_and_verbatim_quote() {
+    use thinking_core::shell::eval_runner::verify_long_doc_sandboxed;
+    use thinking_core::verify::long_doc::long_doc_tasks;
+    let task = &long_doc_tasks()[0];
+    let good = "ANSWER: 14:05 UTC\nQUOTE: On 2026-02-11 at 14:05 UTC the recommendation service stalled for nine minutes.";
+    assert!(verify_long_doc_sandboxed(good, task).passed);
+    let wrong_quote = "ANSWER: 14:05 UTC\nQUOTE: The cache was warm and healthy.";
+    assert!(!verify_long_doc_sandboxed(wrong_quote, task).passed);
+    assert!(!verify_long_doc_sandboxed("ANSWER: 14:05 UTC", task).passed);
+}
+#[test]
 fn repo_patch_tasks_are_forty_with_ten_per_bug_and_valid_apis() {
     use thinking_core::verify::repo_patch_tasks::{api_method, repo_patch_tasks};
     let tasks = repo_patch_tasks();

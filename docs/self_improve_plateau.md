@@ -231,6 +231,25 @@ this 3B zero-shot setting, and the diff-context contract itself, not the bug rea
 the blocker. It stays in the suite as a realistic baseline and a target for a stronger model
 or a scaffold that anchors context lines.
 
+## Benchmark v2 M5: long documents and schema
+
+Fifty exact-verification tasks. Long-doc gives five SHA-256-pinned license-safe documents,
+each with five factual questions requiring an answer and a verbatim supporting quote; the
+quote must be a real span of the document. Schema gives five JSON schemas with five value
+sets each; the verifier parses the reply with a dependency-free JSON parser and checks
+types, ranges, enumerations, prefixes, emails, HTTPS URLs and ISO-8601 timestamps.
+
+| state | long-doc 25 | schema 25 |
+|---|---|---|
+| raw SmolLM3-3B Q4 | 16/25 (64%) | 20/25 (80%) |
+| wave14 experts | 17/25 (68%) | 19/25 (76%) |
+| adopted wave33 | 17/25 (68%) | 19/25 (76%) |
+
+Both categories are usable and near-neutral for the expert delta: +1 long-doc, -1 schema.
+The 3B model can copy a supporting sentence and emit mostly valid JSON zero-shot, so these
+measure format and grounding fidelity rather than deep reasoning, which is what makes them
+stable regression shields for real work.
+
 ## Fresh self-play sweep from wave33
 
 Four independent on-policy candidates were trained from the adopted 123 state with distinct
