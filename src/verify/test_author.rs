@@ -1,0 +1,117 @@
+//! Test-authoring tasks for benchmark v2 (category test-author).
+//!
+//! The model receives a small Rust function and a spec and must write a test module. The
+//! verifier compiles the function plus the tests (the tests must pass), then compiles the
+//! same tests against deterministic mutants; the score is the fraction of mutants killed.
+//! A test module that does not compile, fails on the original, or kills too few mutants fails.
+
+/// One test-authoring task with its canonical source and deterministic mutants.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TestAuthorTask {
+    pub id: String,
+    pub spec: String,
+    /// Canonical source the tests must pass against.
+    pub source: String,
+    /// Mutant sources the tests should reject.
+    pub mutants: Vec<String>,
+}
+
+fn add_const(c: i64, delta: i64) -> String {
+    format!("pub fn target(x: i64) -> i64 {{ x + {} }}\n", c + delta)
+}
+
+fn mul_const(k: i64, delta: i64) -> String {
+    format!("pub fn target(x: i64) -> i64 {{ x * {} }}\n", k + delta)
+}
+
+fn affine(k: i64, c: i64, dk: i64, dc: i64) -> String {
+    format!("pub fn target(x: i64) -> i64 {{ x * {} + {} }}\n", k + dk, c + dc)
+}
+
+fn abs_scaled(k: i64, dk: i64) -> String {
+    format!(
+        "pub fn target(a: i64, b: i64) -> i64 {{ (a - b).abs() * {} }}\n",
+        k + dk
+    )
+}
+
+fn clamp_shift(s: i64, ds: i64) -> String {
+    format!(
+        "pub fn target(v: i64, lo: i64, hi: i64) -> i64 {{ (v + {}).clamp(lo, hi) }}\n",
+        s + ds
+    )
+}
+
+impl TestAuthorTask {
+    /// Prompt shown to the model: spec plus source; tests must be a single Rust block.
+    pub fn prompt(&self) -> String {
+        format!(
+            "Write Rust tests for the function below. {}\nReply with only a ```rust block containing `#[cfg(test)] mod tests`; do NOT repeat the function itself.\n\nSource:\n{}\n",
+            self.spec, self.source
+        )
+    }
+}
+
+/// Builds all 20 test-authoring tasks (5 families x 4 parameters).
+pub fn test_author_tasks() -> Vec<TestAuthorTask> {
+    let mut out = Vec::with_capacity(20);
+    let mut push = |id: String, spec: String, source: String, mutants: Vec<String>| {
+        out.push(TestAuthorTask { id, spec, source, mutants });
+    };
+    for (i, c) in [1i64, 7, -3, 42].into_iter().enumerate() {
+        let src = add_const(c, 0);
+        push(
+            format!("tsta-0{i}"),
+            format!("target(x) must return x plus {c}."),
+            src,
+            vec![add_const(c, 1), add_const(c, -1), add_const(-c, 0), format!("pub fn target(x: i64) -> i64 {{ {c} }}\n")],
+        );
+    }
+    for (i, k) in [2i64, 5, -2, 10].into_iter().enumerate() {
+        let src = mul_const(k, 0);
+        push(
+            format!("tsta-1{i}"),
+            format!("target(x) must return x times {k}."),
+            src,
+            vec![mul_const(k, 1), mul_const(-k, 0), mul_const(1, 0), format!("pub fn target(x: i64) -> i64 {{ x + {k} }}\n")],
+        );
+    }
+    for (i, (k, c)) in [(2i64, 3i64), (3, -1), (-2, 5), (7, 0)].into_iter().enumerate() {
+        let src = affine(k, c, 0, 0);
+        push(
+            format!("tsta-2{i}"),
+            format!("target(x) must return x times {k} plus {c}."),
+            src,
+            vec![affine(k, c, 1, 0), affine(k, c, 0, 1), affine(k, -c, 0, 0), format!("pub fn target(x: i64) -> i64 {{ x * {k} }}\n")],
+        );
+    }
+    for (i, k) in [2i64, 3, 5, 10].into_iter().enumerate() {
+        let src = abs_scaled(k, 0);
+        push(
+            format!("tsta-3{i}"),
+            format!("target(a, b) must return the absolute difference of a and b times {k}."),
+            src,
+            vec![
+                abs_scaled(k, 1),
+                format!("pub fn target(a: i64, b: i64) -> i64 {{ (a - b) * {k} }}\n"),
+                format!("pub fn target(a: i64, b: i64) -> i64 {{ (a + b).abs() * {k} }}\n"),
+                "pub fn target(a: i64, b: i64) -> i64 { a.abs() - b.abs() }\n".to_string(),
+            ],
+        );
+    }
+    for (i, s) in [0i64, 1, -1, 5].into_iter().enumerate() {
+        let src = clamp_shift(s, 0);
+        push(
+            format!("tsta-4{i}"),
+            format!("target(v, lo, hi) must add {s} to v and clamp the result into [lo, hi]."),
+            src,
+            vec![
+                clamp_shift(s, 1),
+                "pub fn target(v: i64, lo: i64, hi: i64) -> i64 { v.clamp(lo, hi) }\n".to_string(),
+                format!("pub fn target(v: i64, lo: i64, hi: i64) -> i64 {{ (v + {s}).max(lo) }}\n"),
+                format!("pub fn target(v: i64, lo: i64, hi: i64) -> i64 {{ (v + {s}).min(hi) }}\n"),
+            ],
+        );
+    }
+    out
+}

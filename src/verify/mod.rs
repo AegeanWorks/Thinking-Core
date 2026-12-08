@@ -5,5 +5,7 @@ pub mod nl_math;
 pub mod mini_repo;
 pub mod patcher;
 pub mod polyglot_code;
+pub mod refactor_tasks;
 pub mod repo_proc;
 pub mod rust_code;
+pub mod test_author;

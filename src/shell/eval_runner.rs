@@ -170,6 +170,183 @@ pub fn verify_rust_code_sandboxed(response: &str, harness: &str) -> Verification
     }
 }
 
+
+/// Verifies a multi-file refactor patch: apply it, require the old identifier to vanish and
+/// the new one to appear, then compile and run the canonical tests.
+pub fn verify_refactor_sandboxed(
+    response: &str,
+    task: &crate::verify::refactor_tasks::RefactorTask,
+) -> VerificationResult {
+    use crate::verify::patcher::{apply_patch_in_memory, parse_multi_file_patch};
+    use std::collections::HashMap;
+    let t0 = Instant::now();
+    let fail = |msg: String| VerificationResult {
+        passed: false,
+        score: 0.0,
+        elapsed_ms: t0.elapsed().as_millis() as u64,
+        diagnostics: msg,
+    };
+    let files: HashMap<String, String> = task.files.iter().cloned().collect();
+    let patched = if let Some(sections) = task.extract_files(response) {
+        sections.into_iter().collect::<HashMap<_, _>>()
+    } else {
+        let patch = match parse_multi_file_patch(response) {
+            Ok(p) => p,
+            Err(e) => return fail(format!("refactor files/patch parse failed: {e}")),
+        };
+        match apply_patch_in_memory(&files, &patch) {
+            Ok(p) => p,
+            Err(e) => return fail(format!("refactor patch apply failed: {e}")),
+        }
+    };
+    for (path, content) in &patched {
+        if crate::verify::refactor_tasks::contains_word(content, &task.old_symbol) {
+            return fail(format!("stale symbol '{}' remains in {path}", task.old_symbol));
+        }
+        if !crate::verify::refactor_tasks::contains_word(content, &task.new_symbol) {
+            return fail(format!("new symbol '{}' missing in {path}", task.new_symbol));
+        }
+    }
+    let tmp = match TempEvalDir::create() {
+        Ok(d) => d,
+        Err(e) => return fail(e),
+    };
+    let tmp_dir = &tmp.0;
+    if let Err(e) = fs::create_dir_all(tmp_dir.join("src")) {
+        return fail(format!("refactor temp dir failed: {e}"));
+    }
+    for (path, content) in &patched {
+        if let Err(e) = fs::write(tmp_dir.join(path), content) {
+            return fail(format!("refactor write {path} failed: {e}"));
+        }
+    }
+    if let Err(e) = fs::write(tmp_dir.join("src/lib.rs"), &task.test_lib) {
+        return fail(format!("refactor write lib.rs failed: {e}"));
+    }
+    let bin = tmp_dir.join(if cfg!(windows) { "refac.exe" } else { "refac" });
+    let mut compile = Command::new("rustc");
+    compile
+        .arg("--edition");
+    compile.arg("2021").arg("--test").arg("src/lib.rs").arg("-o").arg(&bin);
+    compile.current_dir(tmp_dir);
+    match run_command_with_timeout(&mut compile, Duration::from_secs(20)) {
+        Ok(out) if out.status.success() => {}
+        Ok(out) => {
+            let err = String::from_utf8_lossy(&out.stderr);
+            let brief = err.lines().take(3).collect::<Vec<_>>().join(" | ");
+            return fail(format!("refactor compile failed: {brief}"));
+        }
+        Err(e) => return fail(format!("refactor compile error: {e}")),
+    }
+    let mut test_cmd = Command::new(&bin);
+    test_cmd.current_dir(tmp_dir);
+    match run_command_with_timeout(&mut test_cmd, Duration::from_secs(3)) {
+        Ok(out) if out.status.success() => VerificationResult {
+            passed: true,
+            score: 1.0,
+            elapsed_ms: t0.elapsed().as_millis() as u64,
+            diagnostics: "refactor tests passed".to_string(),
+        },
+        Ok(out) => {
+            let msg = String::from_utf8_lossy(&out.stdout);
+            let brief = msg.lines().take(3).collect::<Vec<_>>().join(" | ");
+            fail(format!("refactor tests failed: {brief}"))
+        }
+        Err(e) => fail(format!("refactor test execution failed: {e}")),
+    }
+}
+
+/// Verifies model-authored tests by mutation kill: the tests must pass on the canonical
+/// source and fail on at least half of the mutants.
+pub fn verify_test_author_sandboxed(
+    response: &str,
+    source: &str,
+    mutants: &[String],
+) -> VerificationResult {
+    let t0 = Instant::now();
+    let fail = |msg: String| VerificationResult {
+        passed: false,
+        score: 0.0,
+        elapsed_ms: t0.elapsed().as_millis() as u64,
+        diagnostics: msg,
+    };
+    let Some(tests) = crate::verify::rust_code::extract_rust_code(response) else {
+        return fail("no Rust test code extracted".to_string());
+    };
+    // Some models emit a stray `mod tests;` declaration before the inline module, which
+    // cannot compile. Drop only that whole-line declaration (and its now-dangling attribute)
+    // so the benchmark measures the tests, not a one-line syntax artifact.
+    let mut cleaned: Vec<&str> = Vec::new();
+    for line in tests.lines() {
+        if line.trim() == "mod tests;" {
+            if cleaned.last().is_some_and(|l| l.trim() == "#[cfg(test)]") {
+                cleaned.pop();
+            }
+            continue;
+        }
+        cleaned.push(line);
+    }
+    let tests = cleaned.join("\n");
+    let tmp = match TempEvalDir::create() {
+        Ok(d) => d,
+        Err(e) => return fail(e),
+    };
+    let tmp_dir = &tmp.0;
+    let run_case = |body: &str| -> Result<bool, String> {
+        let path = tmp_dir.join("case.rs");
+        let bin = tmp_dir.join(if cfg!(windows) { "case.exe" } else { "case" });
+        fs::write(&path, format!("{body}\n{tests}\n"))
+            .map_err(|e| format!("write test case failed: {e}"))?;
+        let mut compile = Command::new("rustc");
+        compile
+            .arg("--edition")
+            .arg("2021")
+            .arg("--test")
+            .arg(&path)
+            .arg("-o")
+            .arg(&bin)
+            .current_dir(tmp_dir);
+        match run_command_with_timeout(&mut compile, Duration::from_secs(20)) {
+            Ok(out) if out.status.success() => {}
+            Ok(out) => {
+                let err = String::from_utf8_lossy(&out.stderr);
+                let brief = err.lines().take(2).collect::<Vec<_>>().join(" | ");
+                return Err(format!("test compile failed: {brief}"));
+            }
+            Err(e) => return Err(format!("test compile error: {e}")),
+        }
+        let mut run = Command::new(&bin);
+        run.current_dir(tmp_dir);
+        match run_command_with_timeout(&mut run, Duration::from_secs(3)) {
+            Ok(out) => Ok(out.status.success()),
+            Err(e) => Err(format!("test execution error: {e}")),
+        }
+    };
+    match run_case(source) {
+        Ok(true) => {}
+        Ok(false) => return fail("tests fail on the canonical source".to_string()),
+        Err(e) => return fail(e),
+    }
+    let mut killed = 0usize;
+    for mutant in mutants {
+        match run_case(mutant) {
+            Ok(true) => {}
+            Ok(false) => killed += 1,
+            Err(e) => return fail(e),
+        }
+    }
+    let needed = mutants.len().div_ceil(2);
+    if killed < needed {
+        return fail(format!("tests killed {killed}/{} mutants; need {needed}", mutants.len()));
+    }
+    VerificationResult {
+        passed: true,
+        score: killed as f32 / mutants.len().max(1) as f32,
+        elapsed_ms: t0.elapsed().as_millis() as u64,
+        diagnostics: format!("killed {killed}/{} mutants", mutants.len()),
+    }
+}
+
 /// Verifies model-generated Python, C++20, or structural HTML in an isolated temp directory
 /// with hard subprocess timeouts (3s execution, 20s C++ compilation).
 pub fn verify_polyglot_code_sandboxed(
@@ -573,8 +750,8 @@ pub mod rocm_eval {
     use crate::verify::rust_code::rust_tasks_for_split;
 
     use super::{
-        verify_mini_repo_sandboxed, verify_polyglot_code_sandboxed, verify_rust_code_sandboxed,
-        EvalFailure,
+        verify_mini_repo_sandboxed, verify_polyglot_code_sandboxed, verify_refactor_sandboxed,
+        verify_rust_code_sandboxed, verify_test_author_sandboxed, EvalFailure,
     };
 
     #[derive(Debug, Clone)]
@@ -587,6 +764,10 @@ pub mod rocm_eval {
         pub math_count: usize,
         /// Benchmark-v2 natural-language math tasks (separate ids nlm-*, exact integers).
         pub nl_math_count: usize,
+        /// Benchmark-v2 multi-file refactor tasks (refac-* ids, patch + tests).
+        pub refactor_count: usize,
+        /// Benchmark-v2 test-authoring tasks (tsta-* ids, mutation kill score).
+        pub test_author_count: usize,
         pub reasoning_count: usize,
         pub pair_count: usize,
         pub code_count: usize,
@@ -947,6 +1128,18 @@ pub mod rocm_eval {
                 EvalSplit::AllHeldOut => 60_000,
             },
         );
+        let refactor_tasks: Vec<_> = crate::verify::refactor_tasks::refactor_tasks()
+            .into_iter()
+            .take(opts.refactor_count)
+            .collect();
+        let test_author_tasks: Vec<_> = crate::verify::test_author::test_author_tasks()
+            .into_iter()
+            .take(opts.test_author_count)
+            .collect();
+        let refactor_prompts: Vec<String> =
+            refactor_tasks.iter().map(|t| t.prompt()).collect();
+        let test_author_prompts: Vec<String> =
+            test_author_tasks.iter().map(|t| t.prompt()).collect();
         let std_pool_len = opts
             .math_count
             .saturating_add(opts.reasoning_count)
@@ -955,7 +1148,9 @@ pub mod rocm_eval {
             .saturating_add(opts.polyglot_count)
             .saturating_add(opts.repo_count)
             .saturating_add(opts.repo_proc_count)
-            .saturating_add(nlmath.len());
+            .saturating_add(nlmath.len())
+            .saturating_add(refactor_tasks.len())
+            .saturating_add(test_author_tasks.len());
         let short_pool_len = opts.context_count.saturating_add(anvil_tasks.len());
         let mut puzzles = math_puzzles_for_split(opts.split, opts.math_count);
         if opts.reasoning_count > 0 {
@@ -1003,6 +1198,8 @@ pub mod rocm_eval {
             .chain(context_tasks.iter().map(|t| t.prompt.as_str()))
             .chain(anvil_tasks.iter().map(|t| t.prompt.as_str()))
             .chain(nlmath.iter().map(|t| t.prompt.as_str()))
+            .chain(refactor_prompts.iter().map(|p| p.as_str()))
+            .chain(test_author_prompts.iter().map(|p| p.as_str()))
             .map(|p| tok.encode(&format_smollm3_chat(None, p, opts.think)).len())
             .filter(|&len| len + opts.max_tokens + 16 <= 1536)
             .max()
@@ -1114,12 +1311,27 @@ pub mod rocm_eval {
             let n_poly = polyglot_tasks.len();
             let n_repo = repo_tasks.len();
             let mut std_prompts =
-                Vec::with_capacity(n_math + n_pair_prompts + n_rust + n_poly + n_repo + nlmath.len());
+                Vec::with_capacity(
+                    n_math
+                        + n_pair_prompts
+                        + n_rust
+                        + n_poly
+                        + n_repo
+                        + nlmath.len()
+                        + refactor_tasks.len()
+                        + test_author_tasks.len(),
+                );
             for p in &puzzles {
                 std_prompts.push(format_smollm3_chat(None, &p.task.prompt, opts.think));
             }
             for task in &nlmath {
                 std_prompts.push(format_smollm3_chat(None, &task.prompt, opts.think));
+            }
+            for prompt in &refactor_prompts {
+                std_prompts.push(format_smollm3_chat(None, prompt, opts.think));
+            }
+            for prompt in &test_author_prompts {
+                std_prompts.push(format_smollm3_chat(None, prompt, opts.think));
             }
             for (a, b) in &pairs {
                 std_prompts.push(format_smollm3_chat(None, &a.task.prompt, opts.think));
@@ -1173,6 +1385,38 @@ pub mod rocm_eval {
                     failures.push(EvalFailure {
                         task_id: task.id.clone(),
                         category: "nl_math",
+                        diagnostics: ver.diagnostics,
+                    });
+                }
+            }
+
+            // 2c. Benchmark-v2 refactor tasks (patch + compile + tests).
+            let refactor_res: Vec<_> = std_res.by_ref().take(refactor_tasks.len()).collect();
+            for (task, (resp, n, s)) in refactor_tasks.iter().zip(refactor_res) {
+                total_toks += n;
+                total_secs += s;
+                let ver = verify_refactor_sandboxed(&resp, task);
+                outcomes.push((task.id.clone(), ver.passed));
+                if !ver.passed {
+                    failures.push(EvalFailure {
+                        task_id: task.id.clone(),
+                        category: "refactor",
+                        diagnostics: ver.diagnostics,
+                    });
+                }
+            }
+
+            // 2d. Benchmark-v2 test-authoring tasks (mutation kill score).
+            let tsta_res: Vec<_> = std_res.by_ref().take(test_author_tasks.len()).collect();
+            for (task, (resp, n, s)) in test_author_tasks.iter().zip(tsta_res) {
+                total_toks += n;
+                total_secs += s;
+                let ver = verify_test_author_sandboxed(&resp, &task.source, &task.mutants);
+                outcomes.push((task.id.clone(), ver.passed));
+                if !ver.passed {
+                    failures.push(EvalFailure {
+                        task_id: task.id.clone(),
+                        category: "test_author",
                         diagnostics: ver.diagnostics,
                     });
                 }

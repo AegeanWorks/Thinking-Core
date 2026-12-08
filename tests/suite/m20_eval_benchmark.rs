@@ -10,6 +10,43 @@ use thinking_core::verify::rust_code::{
 };
 
 #[test]
+fn refactor_verifier_accepts_full_rename_and_rejects_stale_symbols() {
+    use thinking_core::shell::eval_runner::verify_refactor_sandboxed;
+    use thinking_core::verify::refactor_tasks::refactor_tasks;
+    let task = &refactor_tasks()[0];
+    let old = &task.old_symbol;
+    let new = &task.new_symbol;
+    let mut patch = String::new();
+    for (path, content) in &task.files {
+        let replaced = content.replace(old.as_str(), new.as_str());
+        patch.push_str(&format!(
+            "FILE: {path}\n<<<<<<< SEARCH\n{content}=======\n{replaced}>>>>>>> REPLACE\n"
+        ));
+    }
+    let ok = verify_refactor_sandboxed(&patch, task);
+    assert!(ok.passed, "correct rename must pass: {}", ok.diagnostics);
+    let stale = format!("FILE: src/api.rs\n<<<<<<< SEARCH\npub use crate::math::{{assist, {old}}};\n=======\npub use crate::math::{{assist, {old}}};\n>>>>>>> REPLACE\n");
+    let bad = verify_refactor_sandboxed(&stale, task);
+    assert!(!bad.passed, "a stale symbol must be rejected");
+}
+
+#[test]
+fn mutation_verifier_scores_killing_tests_and_rejects_weak_ones() {
+    use thinking_core::shell::eval_runner::verify_test_author_sandboxed;
+    let source = "pub fn target(x: i64) -> i64 { x + 3 }\n";
+    let mutants = vec![
+        "pub fn target(x: i64) -> i64 { x + 4 }\n".to_string(),
+        "pub fn target(x: i64) -> i64 { x - 3 }\n".to_string(),
+    ];
+    let good = "```rust\n#[cfg(test)]\nmod tests { use super::*; #[test] fn a(){ assert_eq!(target(1), 4); } #[test] fn b(){ assert_eq!(target(-2), 1); } }\n```";
+    let pass = verify_test_author_sandboxed(good, source, &mutants);
+    assert!(pass.passed, "killing tests must pass: {}", pass.diagnostics);
+    let weak = "```rust\n#[cfg(test)]\nmod tests { use super::*; #[test] fn ok(){ let _ = target(1); } }\n```";
+    let fail = verify_test_author_sandboxed(weak, source, &mutants);
+    assert!(!fail.passed, "a test that kills nothing must fail");
+}
+
+#[test]
 fn nl_math_generator_has_five_deterministic_templates_with_exact_answers() {
     use thinking_core::verify::nl_math::{nl_math_task, nl_math_tasks};
     let a = nl_math_task(123);

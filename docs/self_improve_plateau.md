@@ -185,6 +185,28 @@ wave14), natural-language math is hard for the 3B Q4 model and the internal delt
 helps nor hurts it. That is the expected shape for a category that is genuinely out of the
 training distribution.
 
+## Benchmark v2 M3: refactor and test authoring
+
+Two executable categories are live. Refactor tasks give a two-file Rust crate and ask for
+a full-file rename; the verifier parses the returned files, rejects stale identifiers,
+compiles and runs canonical tests. Test-authoring gives a function and spec and scores the
+model's tests by mutation kill (tests must pass on the original and fail on at least half
+of four mutants).
+
+| state | refactor 20 | test-author 20 |
+|---|---|---|
+| raw SmolLM3-3B Q4 | 9/20 (45%) | 0/20 |
+| wave14 experts | 12/20 (60%) | 0/20 |
+| adopted wave33 | 12/20 (60%) | 0/20 |
+
+**This is the first new category where the expert delta improves a real-work task**: +3
+tasks (15 pp, n=20, wide CI) on multi-file Rust refactoring, which is close to the Rust
+code-editing distribution the experts were trained on. Test authoring is at the floor: the
+3B model emits unstable or malformed test modules zero-shot, so the category currently
+discriminates nothing and needs few-shot exemplars or an easier format. The contrast with
+GSM8K/HumanEval (slight loss) supports the specialisation story: the delta transfers to
+Rust code edits, not to general math or Python algorithms.
+
 ## Fresh self-play sweep from wave33
 
 Four independent on-policy candidates were trained from the adopted 123 state with distinct
