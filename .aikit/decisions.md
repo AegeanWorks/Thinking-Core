@@ -18,3 +18,10 @@ contract, a dependency, a data format or the architecture; IDs are consecutive a
 - **Context**: Need a fast, high-context (64K-128K), infinitely expandable pure-weight thinking core for coding, surgical editing, and reasoning on AMD RX 9060 XT 16 GB (WSL2 ROCm 7.2+).
 - **Decision**: Single-crate Rust with --features rocm gating tch-rs (libtorch ROCm), SmolLM3-3B native bf16 trunk, Sparse Gated Expandable Experts on MLP+q/o_proj, Zero-Copy Split-KV LSE attention, 4 static HIP graphs, pre-warmed git-worktree verifiers, and 3-tier anti-gaming eval gates.
 - **Consequences**: Default cargo test and aikit check run in <100ms on Windows and WSL2 without libtorch; live GPU execution uses --features rocm in WSL2.
+
+### ADR-002: Verifier-checked process supervision for unsolved Train math traces
+- **Date**: 2026-12-08
+- **Status**: Accepted
+- **Context**: Waves 17-32 never promoted: candidates changed only 1-31 of 241 Validation tasks with net -11..+0. A controlled 12-step, 4-layer run improved train NLL 2.2614->2.2033 inside the KL budget but regressed Validation math 21->16, because 32 of the 128 wave-32 math traces taught a bare reference integer (34 of 95 pooled) with no derivation, so stronger optimization learned to guess numbers.
+- **Decision**: `math_logic::procedural_reference_solution` generates a parity derivation for the procedural parity-counting family, re-counts it locally, and is used as the winning reply for unsolved Train math puzzles; other families keep the bare exact answer. The trace TSV format and expert checkpoint format are unchanged.
+- **Consequences**: Hard-example supervision teaches the derivable step instead of only the answer, and every generated solution is re-verified before it can enter the replay buffer. Longer training no longer sees a "blurt the integer" target; the A/B against the unfixed traces is the acceptance evidence.

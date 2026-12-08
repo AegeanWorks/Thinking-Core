@@ -1,9 +1,11 @@
 use std::collections::HashMap;
 
 use thinking_core::engine::kv_cache::{PromptLookupDrafter, RadixKvCache};
+use thinking_core::types::{Task, TaskKind};
 use thinking_core::verify::curriculum::{is_in_zpd_frontier, structural_fingerprint, CurriculumFilter};
 use thinking_core::verify::math_logic::{
-    generate_perturbation_pair, generate_procedural_puzzle, verify_integer_answer,
+    generate_perturbation_pair, generate_procedural_puzzle, procedural_reference_solution,
+    verify_integer_answer, ProceduralPuzzle,
 };
 use thinking_core::verify::patcher::{apply_patch_in_memory, parse_multi_file_patch, patch_diff_ratio};
 
@@ -22,6 +24,42 @@ fn radix_kv_reuses_unchanged_prefix_pages_across_turns() {
     assert_eq!(m2.matched_tokens, 8);
     assert_eq!(m2.delta_start, 8);
     assert_eq!(m2.page_ids.len(), 2);
+}
+
+#[test]
+fn procedural_parity_reference_solution_is_verified_and_derived() {
+    for seed in 0..300u64 {
+        let puzzle = generate_procedural_puzzle(seed);
+        let solution = procedural_reference_solution(&puzzle)
+            .unwrap_or_else(|| panic!("seed {seed}: parity puzzle must have a worked solution"));
+        assert!(
+            verify_integer_answer(&solution, puzzle.exact_answer).passed,
+            "seed {seed}: solution must verify against {}; got {solution}",
+            puzzle.exact_answer
+        );
+        assert!(
+            solution.ends_with(&format!("The answer is {}.", puzzle.exact_answer)),
+            "seed {seed}: solution must end with the exact canonical answer"
+        );
+        assert!(
+            solution.contains("parity") && solution.len() > 80,
+            "seed {seed}: solution must explain the parity derivation, not just the number"
+        );
+    }
+
+    let other = ProceduralPuzzle {
+        task: Task {
+            id: "non-parity".to_string(),
+            kind: TaskKind::MathLogic,
+            prompt: "What is 2+2? Reply with the integer.".to_string(),
+            expected_signal: Some("4".to_string()),
+        },
+        exact_answer: 4,
+    };
+    assert!(
+        procedural_reference_solution(&other).is_none(),
+        "non-parity families must fall back to the bare canonical answer"
+    );
 }
 
 #[test]

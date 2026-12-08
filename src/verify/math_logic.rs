@@ -84,6 +84,69 @@ pub fn generate_perturbation_pair(seed: u64) -> (ProceduralPuzzle, ProceduralPuz
     )
 }
 
+/// Parses the canonical parity-counting prompt emitted by `generate_procedural_puzzle`.
+fn parse_parity_prompt(prompt: &str) -> Option<(i64, i64, i64, bool)> {
+    let rest = prompt.strip_prefix("Count positive integers x with 1 <= x ")?;
+    let (op, rest) = rest.split_once(' ')?;
+    let strict = match op {
+        "<" => true,
+        "<=" => false,
+        _ => return None,
+    };
+    let (limit, rest) = rest.split_once(" such that (")?;
+    let (expr, rest) = rest.split_once(") is even")?;
+    if !rest.starts_with('.') {
+        return None;
+    }
+    let (a, b) = expr.split_once("*x + ")?;
+    let a: i64 = a.parse().ok()?;
+    let b: i64 = b.parse().ok()?;
+    let limit: i64 = limit.parse().ok()?;
+    if a <= 0 || b < 0 || limit <= 1 {
+        return None;
+    }
+    Some((a, b, limit, strict))
+}
+
+/// Builds a verifier-checked worked solution for a procedural parity-counting puzzle.
+///
+/// `generate_procedural_puzzle` asks how many `x` in `[1, limit]` (or `[1, limit)`) make
+/// `a*x + b` even. The answer follows from the parities of `a` and `b` alone, so the
+/// derivation is generated locally and re-counted against `exact_answer`. Teaching the
+/// derivation (instead of only the bare integer) keeps hard-example supervision process
+/// aligned. Any other puzzle family returns `None` so callers fall back to the canonical
+/// integer answer.
+pub fn procedural_reference_solution(puzzle: &ProceduralPuzzle) -> Option<String> {
+    let (a, b, limit, strict) = parse_parity_prompt(&puzzle.task.prompt)?;
+    let upper = if strict { limit - 1 } else { limit };
+    let count = (1..=upper).filter(|x| (a * x + b) % 2 == 0).count() as i64;
+    if count != puzzle.exact_answer {
+        return None;
+    }
+    let op = if strict { "<" } else { "<=" };
+    let body = if a % 2 == 0 {
+        let parity = if b % 2 == 0 { "even" } else { "odd" };
+        let quantifier = if b % 2 == 0 {
+            format!("every one of the {upper} integers 1 <= x {op} {limit} qualifies")
+        } else {
+            format!("none of the {upper} integers 1 <= x {op} {limit} qualifies")
+        };
+        format!(
+            "Since {a} is even, {a}*x is even for every positive integer x. \
+             Adding {b} therefore makes {a}*x + {b} always {parity}, so {quantifier}."
+        )
+    } else {
+        format!(
+            "Since {a} is odd, {a}*x has the same parity as x. Adding {b} makes {a}*x + {b} \
+             even exactly when x has the same parity as {b}. Among the {upper} integers \
+             1 <= x {op} {limit}, {count} have that parity."
+        )
+    };
+    Some(format!(
+        "Work through the parity consequences first.\n\n{body}\n\nThe answer is {count}."
+    ))
+}
+
 /// Verifies an integer answer extracted from the final line of a model response.
 pub fn verify_integer_answer(response: &str, expected: i64) -> VerificationResult {
     let trimmed = response.trim();

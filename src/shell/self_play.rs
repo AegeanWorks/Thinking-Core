@@ -639,9 +639,15 @@ pub mod rocm_self_play {
             .zip(puzzle_prompts)
             .zip(puzzle_wins.into_iter().zip(puzzle_loses))
         {
-            // Hard-example SFT: unsolved Train puzzles still learn the exact reference answer,
-            // with the model's wrong attempt kept as the CPO negative.
-            let win = win.or_else(|| Some(puzzle.exact_answer.to_string()));
+            // Hard-example SFT: unsolved Train puzzles still learn a verifier-checked worked
+            // solution when the family supports one (parity counting), with the model's wrong
+            // attempt kept as the CPO negative. Other families fall back to the bare answer.
+            let win = win.or_else(|| {
+                Some(
+                    crate::verify::math_logic::procedural_reference_solution(&puzzle)
+                        .unwrap_or_else(|| puzzle.exact_answer.to_string()),
+                )
+            });
             if let Some(winning_reply) = win {
                 buffer.push(VerifiedTrace {
                     task_id: puzzle.task.id,
