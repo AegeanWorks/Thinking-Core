@@ -92,6 +92,14 @@ The first wave (initial radius 0.01, 441 s) scored **120/241 on both sides** wit
 follows KL headroom (`next_search_scale`): a rejection under half the budget doubles it,
 a rejection near the budget halves it, an acceptance grows it 1.5x.
 
+A three-wave run starting at 0.04 (1048 s) accepted **0/3**: waves 1-2 tied 120/241,
+the auto-grown 0.08 radius breached KL (`kl=0.3419`, 92/241), the radius halved back to
+0.02, and no state was persisted. Combined with the gradient results, the active-slot
+`B` subspace has no accuracy direction the loop can find: small radii are inert and the
+KL-stable radius is flat. The search mode remains useful infrastructure (in-process
+baseline, strict accuracy acceptance, cumulative KL, LockedTest confirmation), but it
+does not break the plateau on its own.
+
 ## Open levers
 
 1. **Accuracy-aligned search.** Accept expert deltas by verified accuracy (the daemon

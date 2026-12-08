@@ -1549,9 +1549,11 @@ pub fn run_accuracy_search(
     let final_scale = ev.scale;
     if accepted > 0 {
         if let Some(p) = experts_path {
-            let ckpt = ev
+            let mut ckpt = ev
                 .model
                 .export_top_half_expert_banks(waves as u64, accepted as u64);
+            // Persist the search radius so a daemon resume continues from the same step size.
+            ckpt.scale = final_scale;
             save_expert_checkpoint(p, &ckpt)?;
             persisted = true;
         }
