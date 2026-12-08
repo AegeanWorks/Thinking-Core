@@ -276,7 +276,7 @@ pub fn train_top_k_lora_pairs(
         return Err("No valid (prompt, answer) sequences within max_seq_len.".to_string());
     }
 
-    // Enforce single unmasked expert slot across all trainable top-K layers.
+    // Train the active (last) slot; older slots stay frozen and contribute additively.
     if model.top_half_expert_slots() == 0 {
         model.spawn_zero_init_expert_slot_top_half("self_improve_lora", opts.rank.clamp(1, 64))?;
     }
@@ -285,20 +285,28 @@ pub fn train_top_k_lora_pairs(
     let rank = model.blocks[start_layer].mlp_experts.rank;
     let o_rank = model.blocks[start_layer].o_experts.rank;
     for block in &model.blocks[start_layer..] {
-        if block.mlp_experts.experts.len() != 1
+        if block.mlp_experts.experts.is_empty()
             || block.mlp_experts.masked_slot.is_some()
-            || block.o_experts.experts.len() != 1
+            || block.o_experts.experts.is_empty()
             || block.o_experts.masked_slot.is_some()
         {
             return Err(format!(
-                "Analytical top-K LoRA training requires 1 unmasked mlp & o expert slot at layer {} (mlp={}, o={}).",
+                "Top-K LoRA training needs an unmasked active mlp & o slot at layer {} (mlp={}, o={}).",
                 block.layer_idx,
                 block.mlp_experts.experts.len(),
                 block.o_experts.experts.len()
             ));
         }
-        let m_exp = &block.mlp_experts.experts[0];
-        let o_exp = &block.o_experts.experts[0];
+        if (block.mlp_experts.experts.len() > 1 || block.o_experts.experts.len() > 1)
+            && !(block.mlp_experts.additive && block.o_experts.additive)
+        {
+            return Err(format!(
+                "Multi-slot training at layer {} requires additive banks so the active slot is not routed out.",
+                block.layer_idx
+            ));
+        }
+        let m_exp = block.mlp_experts.experts.last().expect("non-empty checked");
+        let o_exp = block.o_experts.experts.last().expect("non-empty checked");
         if block.mlp_experts.rank != rank
             || block.mlp_experts.in_dim != d
             || block.mlp_experts.out_dim != d

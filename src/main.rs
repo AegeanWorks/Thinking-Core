@@ -999,6 +999,73 @@ fn main() -> ExitCode {
                 }
             }
         }
+        "grow-experts" => {
+            use thinking_core::model::expert_merge::grow_expert_checkpoint;
+            use thinking_core::shell::expert_store::{load_expert_checkpoint, save_expert_checkpoint};
+            let mut input: Option<PathBuf> = None;
+            let mut out: Option<PathBuf> = None;
+            let mut slots = 1usize;
+            let mut additive = false;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--json" => i += 1,
+                    "--additive" => {
+                        additive = true;
+                        i += 1;
+                    }
+                    "--in" | "--out" => {
+                        let Some(v) = args.get(i + 1) else {
+                            eprintln!("Error: missing path for '{}'.\nWhy: 'grow-experts' needs --in and --out.\nFix: pass '--in <file> --out <file> --slots 1 --additive'.", args[i]);
+                            return ExitCode::from(2);
+                        };
+                        let slot = if args[i] == "--in" { &mut input } else { &mut out };
+                        *slot = Some(PathBuf::from(v));
+                        i += 2;
+                    }
+                    "--slots" => {
+                        let Some(raw) = args.get(i + 1) else {
+                            eprintln!("Error: missing value for '--slots'.\nWhy: expected a positive integer.\nFix: pass '--slots 1'.");
+                            return ExitCode::from(2);
+                        };
+                        let Some(v) = raw.parse::<usize>().ok().filter(|v| (1..=8).contains(v)) else {
+                            eprintln!("Error: invalid '--slots' value '{raw}'.\nWhy: expected 1..=8.\nFix: pass '--slots 1'.");
+                            return ExitCode::from(2);
+                        };
+                        slots = v;
+                        i += 2;
+                    }
+                    other => {
+                        eprintln!("Error: unrecognized argument '{other}'.\nWhy: 'grow-experts' accepts --in, --out, --slots, --additive and --json.");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            let (Some(input), Some(out)) = (input, out) else {
+                eprintln!("Error: missing checkpoint path.\nWhy: 'grow-experts' needs --in and --out.\nFix: run 'thinking-core grow-experts --in wave33.tc --out grown.tc --slots 1 --additive'.");
+                return ExitCode::from(2);
+            };
+            let run = (|| -> Result<usize, String> {
+                let ck = load_expert_checkpoint(&input)?.ok_or_else(|| format!("No expert checkpoint at '{}'.", input.display()))?;
+                let grown = grow_expert_checkpoint(&ck, slots, additive)?;
+                save_expert_checkpoint(&out, &grown)?;
+                Ok(grown.banks[0].bank.experts.len())
+            })();
+            match run {
+                Ok(total) => {
+                    if json_mode {
+                        println!("{{\"out\":\"{}\",\"slots\":{},\"additive\":{}}}", json_escape(&out.display().to_string()), total, additive);
+                    } else {
+                        println!("GrowExperts out={} slots={} additive={}", out.display(), total, additive);
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
         "zero-experts" => {
             use thinking_core::model::expert_merge::zero_expert_checkpoint;
             use thinking_core::shell::expert_store::{load_expert_checkpoint, save_expert_checkpoint};

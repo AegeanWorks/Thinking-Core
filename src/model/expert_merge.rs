@@ -148,6 +148,37 @@ pub fn same_kind(a: ExpertBankKind, b: ExpertBankKind) -> bool {
     a == b
 }
 
+/// Appends zero-initialized growth slots to every bank, optionally switching to additive mode.
+///
+/// Each new slot starts with a seeded A and a zero B, so the bank output is unchanged at
+/// birth (additive mode) while the new slot is trainable. The bank rank is unchanged.
+pub fn grow_expert_checkpoint(
+    input: &ExpertCheckpoint,
+    extra_slots: usize,
+    additive: bool,
+) -> Result<ExpertCheckpoint, String> {
+    let mut banks = Vec::with_capacity(input.banks.len());
+    for record in &input.banks {
+        let mut bank = record.bank.clone();
+        for slot in 0..extra_slots {
+            let seed = (record.layer_idx as u64 + 1) * 7919 + slot as u64;
+            bank.spawn_zero_init(format!("growth-{slot}"), seed);
+        }
+        bank.set_additive(additive);
+        banks.push(TopHalfExpertBank {
+            layer_idx: record.layer_idx,
+            kind: record.kind,
+            bank,
+        });
+    }
+    Ok(ExpertCheckpoint {
+        waves: input.waves,
+        accepted: input.accepted,
+        scale: input.scale,
+        banks,
+    })
+}
+
 /// Builds a zero-delta checkpoint with the same banks/routers at the requested rank.
 ///
 /// Used as the neutral base for summing independent deltas: fusing it with weight 1

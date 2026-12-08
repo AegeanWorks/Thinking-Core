@@ -11,6 +11,8 @@ use crate::model::gated_experts::GatedExpertBank;
 use crate::types::ExpertSlot;
 
 const MAGIC: &[u8; 8] = b"TCEXP01\0";
+/// v2 adds a per-bank additive-growth mode byte after top_k; v1 files still decode as routed.
+const MAGIC_V2: &[u8; 8] = b"TCEXP02\0";
 const CHECKSUM_BYTES: usize = 8;
 const MAX_RECORDS: usize = 1024;
 const MAX_DIM: u32 = 65_536;
@@ -173,7 +175,7 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
 /// Serializes `checkpoint` to its binary wire format (checksum included).
 pub fn encode_expert_checkpoint(checkpoint: &ExpertCheckpoint) -> Vec<u8> {
     let mut w = Writer::new();
-    w.bytes.extend_from_slice(MAGIC);
+    w.bytes.extend_from_slice(MAGIC_V2);
     w.u64(checkpoint.waves);
     w.u64(checkpoint.accepted);
     w.f32(checkpoint.scale);
@@ -186,6 +188,7 @@ pub fn encode_expert_checkpoint(checkpoint: &ExpertCheckpoint) -> Vec<u8> {
         w.u32(bank.out_dim as u32);
         w.u32(bank.rank as u32);
         w.u32(bank.top_k as u32);
+        w.u8(u8::from(bank.additive));
         w.u32(bank.experts.len() as u32);
         w.f32s(&bank.router_weight.data);
         w.f32s(&bank.router_bias);
@@ -223,7 +226,9 @@ pub fn decode_expert_checkpoint(bytes: &[u8]) -> Result<ExpertCheckpoint, String
         return Err("Expert checkpoint checksum mismatch (corrupt file).".to_string());
     }
     let mut r = Reader::new(&bytes[..payload_len]);
-    if r.take(MAGIC.len())? != MAGIC {
+    let magic = r.take(MAGIC.len())?;
+    let is_v2 = magic == MAGIC_V2;
+    if magic != MAGIC && !is_v2 {
         return Err("Expert checkpoint magic mismatch.".to_string());
     }
     let waves = r.u64()?;
@@ -246,6 +251,7 @@ pub fn decode_expert_checkpoint(bytes: &[u8]) -> Result<ExpertCheckpoint, String
         let out_dim = r.u32()?;
         let rank = r.u32()?;
         let top_k = r.u32()?;
+        let additive = if is_v2 { r.u8()? != 0 } else { false };
         let slots = r.u32()?;
         if in_dim == 0 || out_dim == 0 || in_dim > MAX_DIM || out_dim > MAX_DIM {
             return Err(format!(
@@ -314,19 +320,21 @@ pub fn decode_expert_checkpoint(bytes: &[u8]) -> Result<ExpertCheckpoint, String
                 b,
             });
         }
+        let mut bank = GatedExpertBank::from_checkpoint_parts(
+            in_dim,
+            out_dim,
+            rank,
+            top_k as usize,
+            router_weight,
+            router_bias,
+            experts,
+            0,
+        );
+        bank.set_additive(additive);
         banks.push(TopHalfExpertBank {
             layer_idx,
             kind,
-            bank: GatedExpertBank::from_checkpoint_parts(
-                in_dim,
-                out_dim,
-                rank,
-                top_k as usize,
-                router_weight,
-                router_bias,
-                experts,
-                0,
-            ),
+            bank,
         });
     }
     if r.remaining() != 0 {

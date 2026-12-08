@@ -412,6 +412,19 @@ fn ckpt_delta(ck: &ExpertCheckpoint) -> Vec<Vec<f32>> {
 }
 
 #[test]
+fn grown_additive_bank_is_neutral_at_birth_and_roundtrips_the_mode() {
+    use thinking_core::model::expert_merge::grow_expert_checkpoint;
+    let ck = tiny_ckpt(0.4, 18);
+    let grown = grow_expert_checkpoint(&ck, 1, true).unwrap();
+    assert!(grown.banks[0].bank.additive);
+    assert_eq!(grown.banks[0].bank.experts.len(), 2);
+    assert_eq!(ckpt_delta(&grown)[0], ckpt_delta(&ck)[0], "zero slot must not change the delta");
+    let back = decode_expert_checkpoint(&encode_expert_checkpoint(&grown)).unwrap();
+    assert!(back.banks[0].bank.additive, "v2 must persist the additive mode");
+    assert_eq!(ckpt_delta(&back)[0], ckpt_delta(&ck)[0]);
+}
+
+#[test]
 fn zero_checkpoint_has_exact_zero_delta_at_requested_rank() {
     use thinking_core::model::expert_merge::zero_expert_checkpoint;
     let ck = tiny_ckpt(0.3, 18);
