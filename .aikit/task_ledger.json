@@ -1,90 +1,22 @@
 {
   "active_task": {
-    "active_phase": 5,
-    "completed_at": 1796746678.62792,
-    "completed_head": "56d433902080e7954e4dd4e2735c1f9506d107d5",
-    "completed_tree": "f62a98942492831bae9242c126cea77c97631f5f",
+    "active_phase": 2,
     "continuations": [],
-    "last_phase": "verification",
-    "lease_until": 1796753878.05205,
+    "impact_assessment": {
+      "benefits": "Executable real-work signal (repo patches, refactors, mutation-tested tests), honest splits and CIs, and a promotion gate that cannot trade public capability",
+      "mitigation": "Per-category manifests with hashes, contamination audit, pinned toolchains and geometry, budgets, incremental M1-M3 first, and the external gate already in place",
+      "risks": "contract: new external kinds, manifest categories and scorecard fields; dependency: none in Cargo.toml (vendored data only); concurrency: sandbox workers stay bounded and timed out; state: vendored repositories/documents need licenses, hashes and a size cap",
+      "why": "The internal suite measures seed generalization and selects against GSM8K/HumanEval; real-work categories and mandatory external anchors are needed for the loop to optimise actual capability"
+    },
+    "last_phase": "planning",
+    "lease_until": 1796754897.98619,
     "owner": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
     "started_by": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
-    "status": "completed",
-    "task_id": "thinking-core-humaneval-2026-12-08",
-    "updated_at": 1796746678.05205
+    "status": "in_progress",
+    "task_id": "thinking-core-bench-v2-2026-12-08",
+    "updated_at": 1796747697.98619
   },
   "checkpoints": [
-    {
-      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
-      "description": "[1/2] Rank compaction: truncated SVD via QR of A plus one-sided Jacobi on R*B, exposed as compact-experts --in --out --rank, with a low-rank preservation test. Compact the adopted rank-32 fusion back to rank 16, measure whether Validation 123 survives, then train a fresh candidate from the compacted state and fuse it under the 123/241 + 109/240 gate",
-      "files_affected": [],
-      "impact_assessment": {
-        "benefits": "Exact best-rank-k approximation without external dependencies, rank headroom restored, and the adopted 123 state stays untouched unless a new state is confirmed",
-        "mitigation": "Rank-2 preservation and same-rank clone tests, full CPU suite, clippy, 6/6 gates, then a measured Validation and LockedTest gate before any adoption",
-        "risks": "contract: additive compact-experts command only; dependency: none (std only); concurrency: compaction is CPU-only and serial; state: output is a normal checksummed checkpoint, wave33 remains the adopted best",
-        "why": "Fusion gains are real but rank 32/64 hits the 64 ceiling after one step; compacting back to 16 lets another fusion stack and restarts the only measured-positive mechanism"
-      },
-      "phase": "planning",
-      "phase_num": 2,
-      "plan_digest": "4c88a36837451e0b70818b7966a0fd0de6a84d1fc7e88a4ab05f5af8b74d5dd0",
-      "status": "in_progress",
-      "task_id": "thinking-core-compact-2026-12-08",
-      "timestamp": 1796733046.1778,
-      "timestamp_str": "2026-12-08 15:30:46"
-    },
-    {
-      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
-      "checklists": "passed",
-      "description": "[2/2] Rank compaction delivered and measured: compact-experts uses QR(A) plus a one-sided Jacobi SVD of R*B with B derived as M^T U / sqrt(S) and no n x n V matrix, covered by a low-rank preservation test and a rank r-1 approximation test. Compacting the adopted rank-32 123 state to ranks 16, 24, 28, 30 and 31 all score 120/241 and lose exactly the same three tasks (proc-math-50002, proc-reason-250021, val-cpp-count-vowels), so the gains ride in the single weakest singular direction. Cross-base small weights of d1 into wave33 at 0.10 and 0.15 score 122 and 121. No state beats the adopted 123/241 Validation and 109/240 LockedTest. 150 tests, clippy clean, 6/6 gates",
-      "files_affected": [],
-      "handoff": {
-        "evidence": "v4/wave33_r16..31 logs, v4/w33_d1 logs, docs/self_improve_plateau.md",
-        "next": "search new independent candidates with different data and supervision, or add router-aware additive capacity, rather than refining the sharp optimum",
-        "open": "rank and weight perturbations around it all regress",
-        "state": "best confirmed 123/241 and 109/240 unchanged"
-      },
-      "phase": "verification",
-      "phase_num": 4,
-      "status": "in_progress",
-      "task_id": "thinking-core-compact-2026-12-08",
-      "timestamp": 1796735738.32202,
-      "timestamp_str": "2026-12-08 16:15:38"
-    },
-    {
-      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
-      "delivery": {
-        "forced": false,
-        "roots": [
-          ""
-        ]
-      },
-      "description": "Task 'thinking-core-compact-2026-12-08' completed successfully.",
-      "head": "ce206ca208a8e7bbb1e89a0581ae5b09110ed1c5",
-      "phase": "completed",
-      "phase_num": 5,
-      "status": "completed",
-      "task_id": "thinking-core-compact-2026-12-08",
-      "timestamp": 1796735750.28932,
-      "timestamp_str": "2026-12-08 16:15:50"
-    },
-    {
-      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
-      "description": "[1/3] Additive expert growth: GatedExpertBank.additive sums every unmasked slot with weight 1, proven bit-identical for one slot and exactly neutral for a zero-B growth slot, with a dedicated test and ADR-004. Next milestones: persist the mode in the checkpoint (v2, v1 read compatibility) and relax the top-K LoRA trainer plus GPU expert mirror from exactly-one-slot to multi-slot, then grow a slot on wave33 and gate Validation 123/241 plus LockedTest 109/240",
-      "files_affected": [],
-      "impact_assessment": {
-        "benefits": "New capacity is output-neutral at birth and trainable with full gradient, while existing single-slot checkpoints remain bit-identical",
-        "mitigation": "Bit-exact single-slot and neutral-birth tests, ADR-004, staged milestones, 150 tests and 6/6 gates before any GPU adoption",
-        "risks": "contract: additive bank state and eventual checkpoint v2; dependency: none; concurrency: pure bank mode is CPU-only; state: mode persistence and multi-slot restore/training must stay backward compatible",
-        "why": "Top-k=1 cannot select a zero-bias slot, so the loop cannot add capacity and the fused 123 state is a sharp local optimum in every local search"
-      },
-      "phase": "planning",
-      "phase_num": 2,
-      "plan_digest": "887579c707298de2c7adebe26e85443bf4f3168bbd70a1522204a8d869634671",
-      "status": "in_progress",
-      "task_id": "thinking-core-additive-growth-2026-12-08",
-      "timestamp": 1796736649.66399,
-      "timestamp_str": "2026-12-08 16:30:49"
-    },
     {
       "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
       "description": "[2/4] Additive mode delivered and first experiment measured. GatedExpertBank.additive sums unmasked slots with weight 1; tests prove one-slot bit-identity and exact zero-B neutrality at birth (ADR-004). Multi-slot GPU inference already falls back to the CPU delta path. A rank-16 slot trained from the base on 62 fresh traces was summed with wave33 exactly through a rank-1 zero base (rank 49): 121/241, losing proc-math-50002 and proc-math-50026. A base-trained slot is too weak/out-of-context, so the next milestone is in-context multi-slot training: persist the mode (checkpoint v2) and relax the top-K trainer and GPU mirror from exactly-one-slot. 151 tests, clippy clean, 6/6 gates",
@@ -365,6 +297,77 @@
       "task_id": "thinking-core-humaneval-2026-12-08",
       "timestamp": 1796746678.62792,
       "timestamp_str": "2026-12-08 19:17:58"
+    },
+    {
+      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
+      "description": "[1/2] Mandatory external-regression gates for self-improve: --gate-external SUITE.jsonl=BASELINE.tsv (repeatable), a pure first_failed_external_gate rule (regressions must not exceed improvements), wired into both the single-cycle and continuous promotion paths before any checkpoint is saved. [2/2] Run a wave from wave33 with GSM8K-200 and HumanEval-164 gates, plus a demonstration candidate that passes internal Validation but loses externally, and report whether any candidate can be promoted without external loss",
+      "files_affected": [],
+      "impact_assessment": {
+        "benefits": "Promotions can no longer buy internal tasks with public capability, and every saved state is externally non-regressing by construction",
+        "mitigation": "Pure gate-rule test, end-to-end demonstration, identical external baselines, docs and 6/6 gates",
+        "risks": "contract: additive CLI flag and options field; dependency: none; concurrency: GPU evals serial; state: rejected candidates roll back exactly as before",
+        "why": "The measured internal gain costs 5 GSM8K and 8 HumanEval tasks, so the promotion gate must forbid external capability trades"
+      },
+      "phase": "planning",
+      "phase_num": 2,
+      "plan_digest": "54c6566561507ccc56800c1a5c852fa1d5383553157099ccceaf092550417798",
+      "status": "in_progress",
+      "task_id": "thinking-core-external-gate-2026-12-08",
+      "timestamp": 1796746923.79881,
+      "timestamp_str": "2026-12-08 19:22:03"
+    },
+    {
+      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
+      "checklists": "passed",
+      "description": "[2/2] External-regression gate delivered and proven end to end. --gate-external SUITE.jsonl=BASELINE.tsv is repeatable and enforced after the Validation and LockedTest gates in both promotion paths; the pure rule first_failed_external_gate rejects regressions>improvements and is unit-tested. Run A (candidate from wave33, gate vs wave33 externals) failed internal Validation (5 improve / 11 regress), so the external gate was not reached. Run B (wave14 candidate vs base Validation) passed internally and was then rejected exactly as intended: gsm8k200.jsonl lost ground (14 regressions vs 11 improvements). 154 tests, clippy clean, 6/6 gates",
+      "files_affected": [],
+      "handoff": {
+        "evidence": "v4/gate_a.log, v4/gate_b.log, docs/benchmark_v2_plan.md",
+        "next": "implement benchmark v2 per docs/benchmark_v2_plan.md so future promotions are measured on real-work categories as well",
+        "open": "no candidate with external loss can be promoted now",
+        "state": "external gate live and proven, wave33 remains best"
+      },
+      "phase": "verification",
+      "phase_num": 4,
+      "status": "in_progress",
+      "task_id": "thinking-core-external-gate-2026-12-08",
+      "timestamp": 1796747685.03222,
+      "timestamp_str": "2026-12-08 19:34:45"
+    },
+    {
+      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
+      "delivery": {
+        "forced": false,
+        "roots": [
+          ""
+        ]
+      },
+      "description": "Task 'thinking-core-external-gate-2026-12-08' completed successfully.",
+      "head": "6c91a4211ec07eb4f26ccdfc2305b6cb3981eeeb",
+      "phase": "completed",
+      "phase_num": 5,
+      "status": "completed",
+      "task_id": "thinking-core-external-gate-2026-12-08",
+      "timestamp": 1796747685.57185,
+      "timestamp_str": "2026-12-08 19:34:45"
+    },
+    {
+      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
+      "description": "[1/6] Benchmark v2 per docs/benchmark_v2_plan.md: M1 taxonomy/manifest/contamination audit; M2 100 natural-language math tasks with unseen templates; M3 20 multi-file refactor + 20 test-authoring tasks scored by mutation kill; M4 40 real repo issue-to-patch tasks on pinned MIT/Apache snapshots; M5 30 long-document retrieval + 20 instruction/schema tasks; M6 category-aware scorecard, external+new-category promotion rules, re-baseline of base/wave14/wave33 and docs. Each milestone passes the full CPU suite and 6/6 gates alone",
+      "files_affected": [],
+      "impact_assessment": {
+        "benefits": "Executable real-work signal (repo patches, refactors, mutation-tested tests), honest splits and CIs, and a promotion gate that cannot trade public capability",
+        "mitigation": "Per-category manifests with hashes, contamination audit, pinned toolchains and geometry, budgets, incremental M1-M3 first, and the external gate already in place",
+        "risks": "contract: new external kinds, manifest categories and scorecard fields; dependency: none in Cargo.toml (vendored data only); concurrency: sandbox workers stay bounded and timed out; state: vendored repositories/documents need licenses, hashes and a size cap",
+        "why": "The internal suite measures seed generalization and selects against GSM8K/HumanEval; real-work categories and mandatory external anchors are needed for the loop to optimise actual capability"
+      },
+      "phase": "planning",
+      "phase_num": 2,
+      "plan_digest": "b94e291a07c2efe6bbffd62f9748167ec454991bf148bf3363a7f0258a467f5a",
+      "status": "in_progress",
+      "task_id": "thinking-core-bench-v2-2026-12-08",
+      "timestamp": 1796747697.98619,
+      "timestamp_str": "2026-12-08 19:34:57"
     }
   ],
   "version": 1
