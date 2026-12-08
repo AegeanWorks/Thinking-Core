@@ -374,6 +374,76 @@ fn adaptive_scale_shrinks_on_reject_and_grows_on_accept() {
     assert_eq!(reversed.current(), 0.01, "swapped bounds are normalized");
 }
 
+fn tiny_ckpt(salt: f32, layer_idx: usize) -> ExpertCheckpoint {
+    let mut bank = GatedExpertBank::new(4, 3, 2, 1, 1);
+    for (i, exp) in bank.experts.iter_mut().enumerate() {
+        for (j, v) in exp.a.data.iter_mut().enumerate() {
+            *v = (j as f32 + salt + i as f32) * 0.05 - 0.3;
+        }
+        for (j, v) in exp.b.data.iter_mut().enumerate() {
+            *v = (j as f32 - salt + i as f32) * 0.03 + 0.2;
+        }
+    }
+    ExpertCheckpoint {
+        waves: 1,
+        accepted: 0,
+        scale: salt,
+        banks: vec![TopHalfExpertBank {
+            layer_idx,
+            kind: ExpertBankKind::Mlp,
+            bank,
+        }],
+    }
+}
+
+#[allow(clippy::needless_range_loop)]
+fn ckpt_delta(ck: &ExpertCheckpoint) -> Vec<Vec<f32>> {
+    let bank = &ck.banks[0].bank;
+    let exp = &bank.experts[0];
+    let mut out = vec![0.0f32; bank.out_dim];
+    for r in 0..bank.rank {
+        for j in 0..bank.out_dim {
+            for i in 0..bank.in_dim {
+                out[j] += exp.a.get(i, r) * exp.b.get(r, j);
+            }
+        }
+    }
+    vec![out]
+}
+
+#[test]
+fn fused_checkpoints_represent_the_weighted_delta_sum_exactly() {
+    use thinking_core::model::expert_merge::fuse_expert_checkpoints;
+    let base = tiny_ckpt(0.0, 18);
+    let a = tiny_ckpt(0.5, 18);
+    let b = tiny_ckpt(1.5, 18);
+    let fused = fuse_expert_checkpoints(&base, &a, &b, 0.5, 0.5).unwrap();
+    assert_eq!(fused.banks.len(), 1);
+    assert_eq!(fused.banks[0].bank.rank, 4, "0.5/0.5 drops the base block");
+    let got = ckpt_delta(&fused)[0].clone();
+    let da = ckpt_delta(&a)[0].clone();
+    let db = ckpt_delta(&b)[0].clone();
+    let expected: Vec<f32> = (0..got.len()).map(|j| 0.5 * da[j] + 0.5 * db[j]).collect();
+    for (g, e) in got.iter().zip(expected.iter()) {
+        assert!((g - e).abs() < 1e-6, "fused delta mismatch: {g} vs {e}");
+    }
+
+    // Non-normalised weights include the base block and grow rank to 6.
+    let fused = fuse_expert_checkpoints(&base, &a, &b, 0.8, 0.3).unwrap();
+    assert_eq!(fused.banks[0].bank.rank, 6);
+    let got = ckpt_delta(&fused)[0].clone();
+    let dbase = ckpt_delta(&base)[0].clone();
+    let expected: Vec<f32> = (0..got.len())
+        .map(|j| 0.8 * da[j] + 0.3 * db[j] - 0.1 * dbase[j])
+        .collect();
+    for (g, e) in got.iter().zip(expected.iter()) {
+        assert!((g - e).abs() < 1e-6, "weighted fused delta mismatch: {g} vs {e}");
+    }
+
+    // Layer/kind mismatch is refused.
+    assert!(fuse_expert_checkpoints(&base, &a, &tiny_ckpt(1.0, 19), 0.5, 0.5).is_err());
+}
+
 #[test]
 fn accuracy_search_radius_follows_kl_headroom() {
     use thinking_core::engine::self_improve::next_search_scale;

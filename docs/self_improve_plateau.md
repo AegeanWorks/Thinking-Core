@@ -100,6 +100,26 @@ KL-stable radius is flat. The search mode remains useful infrastructure (in-proc
 baseline, strict accuracy acceptance, cumulative KL, LockedTest confirmation), but it
 does not break the plateau on its own.
 
+## Weight-space fusion (first positive result)
+
+Rejected candidates fix different tasks, so `--save-candidate-experts` keeps their deltas and
+`fuse-experts` combines them exactly by rank concatenation. Starting from `wave14_experts.tc`:
+
+| state | improve / regress | total | net |
+|---|---|---|---|
+| candidate A (wave32 traces, 6 steps, 1 layer) | 4 / 8 | 116 | -4 |
+| candidate B (300-trace pool, 6 steps, 1 layer) | 1 / 1 | 120 | 0 |
+| fused A+B 50/50 (rank 32) | 2 / 1 | 121 | +1 |
+| fused A+B 0.6/0.4 | 4 / 2 | 122 | +2 |
+| **fused A+B 0.4/0.6** | **4 / 1** | **123** | **+3** |
+
+The 0.4/0.6 fusion is the first state since wave 14 to pass the net-gain rule
+(improve - regress >= 2, regress <= 3): math 21 -> 22, counterfactual pairs 6 -> 7,
+one Python task lost, canary KL 0.0327. **LockedTest confirms it: 104 -> 109 / 240,
+7 improve / 2 regress (net +5)**, so the fused checkpoint is adopted as the new best
+state (`v4/wave33_experts.tc`). This is the first confirmed gain since wave 14 and it
+comes from combining rejected deltas, not from a longer training run.
+
 ## Rank-expanded capacity (first result)
 
 `--grow-rank R` embeds the accepted rank-16 delta into a rank-R slot bit-exactly (new A

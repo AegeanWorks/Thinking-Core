@@ -362,6 +362,23 @@ pub fn restore_experts(
     let Some(checkpoint) = load_expert_checkpoint(path)? else {
         return Ok(None);
     };
+    // A fused checkpoint can carry a higher rank than the model's default banks
+    // (e.g. rank-32 from two rank-16 candidates). Grow the carrier first so shapes match;
+    // expansion preserves the current output, and restore then overwrites it completely.
+    let target_rank = checkpoint
+        .banks
+        .iter()
+        .map(|record| record.bank.rank)
+        .max()
+        .unwrap_or(0);
+    let current_rank = model.top_half_expert_rank();
+    if target_rank > current_rank {
+        model.expand_top_half_expert_rank(target_rank)?;
+    } else if target_rank < current_rank && target_rank != 0 {
+        return Err(format!(
+            "Expert checkpoint rank {target_rank} is below the model's rank {current_rank}.\nWhy: rank cannot shrink.\nFix: load this checkpoint into a fresh model."
+        ));
+    }
     let slots = model.restore_top_half_expert_banks(&checkpoint)?;
     Ok(Some(TrainingSummary {
         waves_committed: checkpoint.waves,

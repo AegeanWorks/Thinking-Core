@@ -999,6 +999,107 @@ fn main() -> ExitCode {
                 }
             }
         }
+        "fuse-experts" => {
+            use thinking_core::model::expert_checkpoint::ExpertCheckpoint;
+            use thinking_core::model::expert_merge::fuse_expert_checkpoints;
+            use thinking_core::shell::expert_store::{load_expert_checkpoint, save_expert_checkpoint};
+
+            let mut base: Option<PathBuf> = None;
+            let mut a: Option<PathBuf> = None;
+            let mut b: Option<PathBuf> = None;
+            let mut out: Option<PathBuf> = None;
+            let mut weight_a = 0.5f32;
+            let mut weight_b = 0.5f32;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--json" => i += 1,
+                    "--base" | "--a" | "--b" | "--out" => {
+                        let Some(v) = args.get(i + 1) else {
+                            eprintln!("Error: missing path for '{}'.\nWhy: 'fuse-experts' needs three checkpoints and an output path.\nFix: pass '--base <file> --a <file> --b <file> --out <file>'.", args[i]);
+                            return ExitCode::from(2);
+                        };
+                        let slot = match args[i].as_str() {
+                            "--base" => &mut base,
+                            "--a" => &mut a,
+                            "--b" => &mut b,
+                            _ => &mut out,
+                        };
+                        *slot = Some(PathBuf::from(v));
+                        i += 2;
+                    }
+                    "--weight-a" | "--weight-b" => {
+                        let Some(raw) = args.get(i + 1) else {
+                            eprintln!("Error: missing value for '{}'.\nWhy: expected a finite float.\nFix: pass e.g. '--weight-a 0.5'.", args[i]);
+                            return ExitCode::from(2);
+                        };
+                        let Some(v) = raw.parse::<f32>().ok().filter(|v| v.is_finite()) else {
+                            eprintln!("Error: invalid float '{raw}' for '{}'.\nWhy: expected a finite float.\nFix: pass e.g. '--weight-a 0.5'.", args[i]);
+                            return ExitCode::from(2);
+                        };
+                        if args[i] == "--weight-a" {
+                            weight_a = v;
+                        } else {
+                            weight_b = v;
+                        }
+                        i += 2;
+                    }
+                    other => {
+                        eprintln!("Error: unrecognized argument '{other}'.\nWhy: 'fuse-experts' accepts --base, --a, --b, --out, --weight-a, --weight-b and --json.\nFix: run 'thinking-core fuse-experts --help'.");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            let (Some(base), Some(a), Some(b), Some(out)) = (base, a, b, out) else {
+                eprintln!("Error: missing checkpoint path.\nWhy: 'fuse-experts' needs --base, --a, --b and --out.\nFix: run 'thinking-core fuse-experts --base wave14.tc --a cand1.tc --b cand2.tc --out fused.tc'.");
+                return ExitCode::from(2);
+            };
+            let load = |path: &Path| -> Result<ExpertCheckpoint, String> {
+                load_expert_checkpoint(path)?.ok_or_else(|| {
+                    format!(
+                        "No expert checkpoint at '{}'.\nWhy: the path is missing or empty.\nFix: pass an existing experts.tc file.",
+                        path.display()
+                    )
+                })
+            };
+            let run = (|| -> Result<ExpertCheckpoint, String> {
+                let base_ck = load(&base)?;
+                let a_ck = load(&a)?;
+                let b_ck = load(&b)?;
+                let fused = fuse_expert_checkpoints(&base_ck, &a_ck, &b_ck, weight_a, weight_b)?;
+                save_expert_checkpoint(&out, &fused)?;
+                Ok(fused)
+            })();
+            match run {
+                Ok(fused) => {
+                    let rank_max = fused.banks.iter().map(|r| r.bank.rank).max().unwrap_or(0);
+                    if json_mode {
+                        println!(
+                            "{{\"out\":\"{}\",\"banks\":{},\"rank_max\":{},\"weight_a\":{:.6},\"weight_b\":{:.6}}}",
+                            json_escape(&out.display().to_string()),
+                            fused.banks.len(),
+                            rank_max,
+                            weight_a,
+                            weight_b
+                        );
+                    } else {
+                        println!(
+                            "FusedExperts out={} banks={} rank_max={} weight_a={:.4} weight_b={:.4}",
+                            out.display(),
+                            fused.banks.len(),
+                            rank_max,
+                            weight_a,
+                            weight_b
+                        );
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
         "inspect-model" => {
             let Some(dir_arg) = args.iter().skip(1).find(|a| *a != "--json") else {
                 eprintln!("Error: missing model directory.\nWhy: 'inspect-model' requires a path.\nFix: run 'thinking-core inspect-model ~/.thinking-core/models/SmolLM3-3B'.");
@@ -1995,6 +2096,7 @@ fn main() -> ExitCode {
             let mut load_traces_path: Option<PathBuf> = None;
             let mut save_traces_path: Option<PathBuf> = None;
             let mut save_cand_path: Option<PathBuf> = None;
+            let mut save_cand_experts: Option<PathBuf> = None;
             let mut confirm_baseline: Option<PathBuf> = None;
             let mut cycles = 1usize;
             let mut search_waves = 0usize;
@@ -2098,7 +2200,7 @@ fn main() -> ExitCode {
                         i += 2;
                     }
                     "--experts" | "--baseline" | "--suite" | "--load-traces" | "--save-traces"
-                    | "--save-candidate" | "--confirm-baseline" => {
+                    | "--save-candidate" | "--save-candidate-experts" | "--confirm-baseline" => {
                         let Some(v) = args.get(i + 1) else {
                             eprintln!("Error: missing path for '{flag}'.\nWhy: '{flag}' requires a file path argument.\nFix: pass '{flag} <path>'.");
                             return ExitCode::from(2);
@@ -2111,6 +2213,7 @@ fn main() -> ExitCode {
                             "--load-traces" => load_traces_path = Some(p),
                             "--save-traces" => save_traces_path = Some(p),
                             "--save-candidate" => save_cand_path = Some(p),
+                            "--save-candidate-experts" => save_cand_experts = Some(p),
                             "--confirm-baseline" => confirm_baseline = Some(p),
                             _ => {}
                         }
@@ -2237,7 +2340,7 @@ fn main() -> ExitCode {
                         i += 1;
                     }
                     other => {
-                        eprintln!("Error: unrecognized or unexpected argument '{other}'.\nWhy: 'self-improve' rejects unknown flags and extra positional args.\nFix: valid flags are --cycles, --quant, --think, --no-think, --experts, --baseline, --suite, --load-traces, --save-traces, --save-candidate, --profile, --train-math, --train-reasoning, --train-offset, --train-code, --train-polyglot, --train-repo, --train-perturb, --train-exact, --train-context, --samples, --steps, --train-layers, --rank, --lr, --cpo-beta, --cpo-gamma, --sft-weight, --eval-math, --eval-reasoning, --eval-pairs, --eval-code, --eval-polyglot, --eval-repo, --eval-context, --eval-anvil, --max-tokens, --alpha, --comparisons, --promote-net-gain, --kl-budget, --min-tps, --search-waves N, --search-scale F, --grow-rank R, --confirm-baseline FILE, --json.");
+                        eprintln!("Error: unrecognized or unexpected argument '{other}'.\nWhy: 'self-improve' rejects unknown flags and extra positional args.\nFix: valid flags are --cycles, --quant, --think, --no-think, --experts, --baseline, --suite, --load-traces, --save-traces, --save-candidate, --save-candidate-experts, --profile, --train-math, --train-reasoning, --train-offset, --train-code, --train-polyglot, --train-repo, --train-perturb, --train-exact, --train-context, --samples, --steps, --train-layers, --rank, --lr, --cpo-beta, --cpo-gamma, --sft-weight, --eval-math, --eval-reasoning, --eval-pairs, --eval-code, --eval-polyglot, --eval-repo, --eval-context, --eval-anvil, --max-tokens, --alpha, --comparisons, --promote-net-gain, --kl-budget, --min-tps, --search-waves N, --search-scale F, --grow-rank R, --confirm-baseline FILE, --json.");
                         return ExitCode::from(2);
                     }
                 }
@@ -2352,6 +2455,7 @@ fn main() -> ExitCode {
                         save_traces_path.as_deref(),
                         save_cand_path.as_deref(),
                         experts_path.as_deref(),
+                        save_cand_experts.as_deref(),
                     )
                     .map(SelfImproveOutcome::Cycles)
                 })();
@@ -2467,7 +2571,7 @@ fn main() -> ExitCode {
             {
                 let _ = (
                     dir_str, quant_str, experts_path, baseline_path, suite_path, load_traces_path,
-                    save_traces_path, save_cand_path, cycles, search_waves, search_scale, grow_rank, train_math, train_reasoning,
+                    save_traces_path, save_cand_path, save_cand_experts, cycles, search_waves, search_scale, grow_rank, train_math, train_reasoning,
                     train_offset, train_code, train_polyglot, train_repo, train_perturb, train_exact, train_context, samples, steps,
                     train_layers, rank, lr, cpo_beta, cpo_gamma, sft_weight, eval_math,
                     eval_reasoning, eval_pairs, eval_code, eval_polyglot, eval_repo, eval_context, eval_anvil, max_tokens, alpha, comparisons, promote_net_gain, kl_budget, min_tps, confirm_baseline, think,

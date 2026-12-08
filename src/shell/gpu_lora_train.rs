@@ -1050,6 +1050,7 @@ pub fn run_self_improve_cycle(
     save_traces_path: Option<&Path>,
     save_candidate_tsv: Option<&Path>,
     experts_path: Option<&Path>,
+    save_candidate_experts: Option<&Path>,
 ) -> Result<SelfImproveCycleReport, String> {
     let val_eval_opts = EvalOptions {
         quant: opts.quant,
@@ -1138,6 +1139,11 @@ pub fn run_self_improve_cycle(
     let cycle_res = (|| -> Result<SelfImproveCycleReport, String> {
         let train_report =
             train_final_layer_lora_traces(model, gpu, tok, traces.traces(), &opts.lora)?;
+        if let Some(p) = save_candidate_experts {
+            // Persist the trained (possibly rejected) delta for weight-space fusion experiments.
+            let ckpt = model.export_top_half_expert_banks(0, 0);
+            save_expert_checkpoint(p, &ckpt)?;
+        }
 
         // Fast-fail KL gate BEFORE running expensive Validation evaluation.
         let post_anchor = anchor_logits_gpu(model, gpu, tok)?;
@@ -1597,6 +1603,7 @@ pub fn run_continuous_self_improve(
     save_traces_path: Option<&Path>,
     save_candidate_tsv: Option<&Path>,
     experts_path: Option<&Path>,
+    save_candidate_experts: Option<&Path>,
 ) -> Result<ContinuousImproveReport, String> {
     if cycles == 0 {
         return Ok(ContinuousImproveReport {
@@ -1627,6 +1634,7 @@ pub fn run_continuous_self_improve(
             save_traces_path,
             save_candidate_tsv,
             experts_path,
+            save_candidate_experts,
         )?;
         let promotions = usize::from(rep.promoted);
         let kl_exceeded = rep.canary_kl > opts.kl_budget;
@@ -1782,6 +1790,10 @@ pub fn run_continuous_self_improve(
         let step_res = (|| -> Result<CycleStepOutcome, String> {
             let train_report =
                 train_final_layer_lora_traces(model, gpu, tok, replay_buffer.traces(), &lora_opts)?;
+            if let Some(p) = save_candidate_experts {
+                let ckpt = model.export_top_half_expert_banks(0, 0);
+                save_expert_checkpoint(p, &ckpt)?;
+            }
             let post_anchor = anchor_logits_gpu(model, gpu, tok)?;
             let canary_kl = kl_divergence_logits(&wave0_anchor, &post_anchor)?;
             if canary_kl > opts.kl_budget {

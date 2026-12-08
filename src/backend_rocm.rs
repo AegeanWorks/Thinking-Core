@@ -2779,6 +2779,12 @@ impl GpuResidentModel {
         Ok(self.top_half_expert_slots())
     }
 
+    /// Rank of the top-half expert banks (0 when no block/carrier exists).
+    pub fn top_half_expert_rank(&self) -> usize {
+        let split = self.blocks.len() / 2;
+        self.blocks.get(split).map_or(0, |b| b.q_experts.rank)
+    }
+
     /// Expands every top-half expert bank to `new_rank`, preserving each output delta exactly.
     ///
     /// Used for capacity growth: the accepted delta is embedded in the first `rank` columns/
