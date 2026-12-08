@@ -1,40 +1,19 @@
 {
   "active_task": {
-    "active_phase": 4,
+    "active_phase": 5,
+    "completed_at": 1796722611.58187,
+    "completed_head": "dc96187e47dadaac6a7c3f57545a34c61c8a0bf1",
+    "completed_tree": "280c5220d0330497d2afaac0266787dc3ffdd967",
     "continuations": [],
     "last_phase": "verification",
     "lease_until": 1796729798.38135,
     "owner": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
     "started_by": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
-    "status": "in_progress",
+    "status": "completed",
     "task_id": "thinking-core-eval-vram-2026-12-08",
     "updated_at": 1796722598.38135
   },
   "checkpoints": [
-    {
-      "agent": "antigravity",
-      "description": "[1/6] Wave 15-16 plan approved: M1 P0 decode perf recovery, M2 TRAIN/GROW/ROLLBACK coherence + exact undo + checkpoint hardening, M3 GPU q_experts pre-RoPE + GpuDecodeGraph hardening, M4 streaming/spec_decode/daemon/CLI hardening, M5 rotating self-improvement + holdout governance, M6 multi-slot GPU experts + ByteLevel tokenizer parity.",
-      "files_affected": [],
-      "impact_assessment": {
-        "benefits": "Restores ~85-93+ tok/s Q4 HIP Graph decode, eliminates TRAIN/GROW/ROLLBACK desyncs, enforces GPU/CPU RoPE parity, hardens IPC/CLI/checkpoints, and enables multi-slot GPU experts.",
-        "mitigation": "Update all .b.data GPU test call sites, bound batched d_logits to chunk<=8 (4 MiB), use ldc=total_qkv for pre-RoPE q_experts, verify CPU+ROCm tests+clippy+aikit check after every milestone.",
-        "risks": "Contract: GatedExpertBank cache invariant, IPC/CLI exit codes; Dependency: zero new crates; Concurrency: arbiter locking + atomic .bak store; State: pre-RoPE strided d_qkv + batched d_logits sizing.",
-        "why": "Eliminate 40.5 MiB/tok CPU scan + 216 expert launches/tok + per-row lm_head loop (~2x decode regression), fix 2 P0 and 12 P1 bugs from Waves 9-14 audit."
-      },
-      "phase": "2",
-      "phase_num": 2,
-      "plan_digest": "92b68df91178bab93dd441781147d51e4bb8016d2223c8b468bf50794ad9ac17",
-      "status": "in_progress",
-      "task_id": "thinking-core-v1",
-      "timestamp": 1796544601.63241,
-      "timestamp_str": "2026-12-06 11:10:01",
-      "workspaces": [
-        {
-          "name": "thinking-core",
-          "path": "projects/thinking-core"
-        }
-      ]
-    },
     {
       "agent": "antigravity",
       "description": "[milestone 6/6] Completed Wave 15-16 remediation plan: M1 P0 decode perf recovery (69.43 tok/s baseline, 53.00 tok/s active 54 experts), M2 TRAIN/GROW/ROLLBACK coherence + exact snapshot undo + checkpoint/atomic-.bak hardening, M3 pre-RoPE strided q_experts + full-layer GpuDecodeGraph guard, M4 streaming/spec_decode/daemon/CLI hardening, M5 Wave-0 KL anchor + rotating task seeds, M6 ByteLevel tokenizer parity + special-token injection guard. Verified 127/127 ROCm, 117/117 Windows, 0 clippy warnings, 5/5 AIKit gates.",
@@ -414,6 +393,23 @@
       "task_id": "thinking-core-eval-vram-2026-12-08",
       "timestamp": 1796722598.38135,
       "timestamp_str": "2026-12-08 12:36:38"
+    },
+    {
+      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
+      "delivery": {
+        "forced": false,
+        "roots": [
+          ""
+        ]
+      },
+      "description": "Task 'thinking-core-eval-vram-2026-12-08' completed successfully.",
+      "head": "dc96187e47dadaac6a7c3f57545a34c61c8a0bf1",
+      "phase": "completed",
+      "phase_num": 5,
+      "status": "completed",
+      "task_id": "thinking-core-eval-vram-2026-12-08",
+      "timestamp": 1796722611.58187,
+      "timestamp_str": "2026-12-08 12:36:51"
     }
   ],
   "version": 1
