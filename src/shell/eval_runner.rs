@@ -971,7 +971,12 @@ pub mod rocm_eval {
         }
         let context_tasks = context_tasks_for_split(opts.split, opts.context_count);
 
-        let max_batch = std_pool_len.max(short_pool_len).min(32);
+        // External suites are their own pool: without counting them, an external-only run would
+        // fall back to sequential decode (max_batch = 0) and take minutes per model.
+        let max_batch = std_pool_len
+            .max(short_pool_len)
+            .max(external_tasks.len())
+            .min(32);
         let max_batchable_prompt = puzzles
             .iter()
             .map(|p| p.task.prompt.as_str())
