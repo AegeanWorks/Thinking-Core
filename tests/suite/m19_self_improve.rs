@@ -412,6 +412,44 @@ fn ckpt_delta(ck: &ExpertCheckpoint) -> Vec<Vec<f32>> {
 }
 
 #[test]
+fn compaction_truncates_rank_and_preserves_low_rank_deltas() {
+    use thinking_core::model::expert_merge::compact_expert_checkpoint;
+    let mut bank = GatedExpertBank::new(6, 5, 4, 1, 1);
+    let exp = &mut bank.experts[0];
+    for (j, v) in exp.a.data.iter_mut().enumerate() {
+        *v = ((j * 7) % 11) as f32 * 0.09 - 0.4;
+    }
+    for (j, v) in exp.b.data.iter_mut().enumerate() {
+        *v = ((j * 5) % 13) as f32 * 0.07 - 0.35;
+    }
+    // Zero the last two B rows: the delta is exactly rank 2 inside a rank-4 slot.
+    for j in 0..5 {
+        exp.b.set(2, j, 0.0);
+        exp.b.set(3, j, 0.0);
+    }
+    let ck = ExpertCheckpoint {
+        waves: 0,
+        accepted: 0,
+        scale: 0.0,
+        banks: vec![TopHalfExpertBank {
+            layer_idx: 18,
+            kind: ExpertBankKind::Mlp,
+            bank,
+        }],
+    };
+    let before = ckpt_delta(&ck)[0].clone();
+    let compact = compact_expert_checkpoint(&ck, 2).unwrap();
+    assert_eq!(compact.banks[0].bank.rank, 2);
+    let after = ckpt_delta(&compact)[0].clone();
+    for (a, b) in before.iter().zip(after.iter()) {
+        assert!((a - b).abs() < 1e-3, "rank-2 delta must survive compaction: {a} vs {b}");
+    }
+    let same = compact_expert_checkpoint(&ck, 4).unwrap();
+    assert_eq!(ckpt_delta(&same)[0], before, "same-rank compaction is a clone");
+    assert!(compact_expert_checkpoint(&ck, 0).is_err());
+}
+
+#[test]
 fn fused_checkpoints_represent_the_weighted_delta_sum_exactly() {
     use thinking_core::model::expert_merge::fuse_expert_checkpoints;
     let base = tiny_ckpt(0.0, 18);

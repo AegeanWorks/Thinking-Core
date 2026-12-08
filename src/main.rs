@@ -999,6 +999,71 @@ fn main() -> ExitCode {
                 }
             }
         }
+        "compact-experts" => {
+            use thinking_core::model::expert_checkpoint::ExpertCheckpoint;
+            use thinking_core::model::expert_merge::compact_expert_checkpoint;
+            use thinking_core::shell::expert_store::{load_expert_checkpoint, save_expert_checkpoint};
+
+            let mut input: Option<PathBuf> = None;
+            let mut out: Option<PathBuf> = None;
+            let mut rank = 16usize;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--json" => i += 1,
+                    "--in" | "--out" => {
+                        let Some(v) = args.get(i + 1) else {
+                            eprintln!("Error: missing path for '{}'.\nWhy: 'compact-experts' needs --in and --out.\nFix: pass '--in <file> --out <file> --rank 16'.", args[i]);
+                            return ExitCode::from(2);
+                        };
+                        let slot = if args[i] == "--in" { &mut input } else { &mut out };
+                        *slot = Some(PathBuf::from(v));
+                        i += 2;
+                    }
+                    "--rank" => {
+                        let Some(raw) = args.get(i + 1) else {
+                            eprintln!("Error: missing value for '--rank'.\nWhy: expected an integer in 1..=64.\nFix: pass '--rank 16'.");
+                            return ExitCode::from(2);
+                        };
+                        let Some(v) = raw.parse::<usize>().ok().filter(|v| (1..=64).contains(v)) else {
+                            eprintln!("Error: invalid '--rank' value '{raw}'.\nWhy: expected 1..=64.\nFix: pass '--rank 16'.");
+                            return ExitCode::from(2);
+                        };
+                        rank = v;
+                        i += 2;
+                    }
+                    other => {
+                        eprintln!("Error: unrecognized argument '{other}'.\nWhy: 'compact-experts' accepts --in, --out, --rank and --json.\nFix: run 'thinking-core compact-experts --in <file> --out <file> --rank 16'.");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            let (Some(input), Some(out)) = (input, out) else {
+                eprintln!("Error: missing checkpoint path.\nWhy: 'compact-experts' needs --in and --out.\nFix: run 'thinking-core compact-experts --in wave33.tc --out wave33_r16.tc --rank 16'.");
+                return ExitCode::from(2);
+            };
+            let run = (|| -> Result<ExpertCheckpoint, String> {
+                let ck = load_expert_checkpoint(&input)?.ok_or_else(|| format!("No expert checkpoint at '{}'.", input.display()))?;
+                let compacted = compact_expert_checkpoint(&ck, rank)?;
+                save_expert_checkpoint(&out, &compacted)?;
+                Ok(compacted)
+            })();
+            match run {
+                Ok(compacted) => {
+                    let rank_max = compacted.banks.iter().map(|r| r.bank.rank).max().unwrap_or(0);
+                    if json_mode {
+                        println!("{{\"out\":\"{}\",\"banks\":{},\"rank\":{}}}", json_escape(&out.display().to_string()), compacted.banks.len(), rank_max);
+                    } else {
+                        println!("CompactExperts out={} banks={} rank={}", out.display(), compacted.banks.len(), rank_max);
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
         "fuse-experts" => {
             use thinking_core::model::expert_checkpoint::ExpertCheckpoint;
             use thinking_core::model::expert_merge::fuse_expert_checkpoints;

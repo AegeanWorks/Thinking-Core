@@ -147,3 +147,221 @@ pub fn fuse_expert_checkpoints(
 pub fn same_kind(a: ExpertBankKind, b: ExpertBankKind) -> bool {
     a == b
 }
+
+/// Compacts every active slot to target_rank with a truncated SVD of its delta.
+///
+/// delta = A@B has rank at most A.cols. QR of A gives A = Q R, so the delta is
+/// Q (R B); a one-sided Jacobi SVD of the small R B (rank <= 64 rows) yields its
+/// top singular triplets, and A' = (Q U)[:, :k] sqrt(S), B' = sqrt(S) V[:, :k]^T
+/// reproduces the best rank-k approximation of the delta. This lets a rank-32/64 fusion
+/// return to rank 16 so another fusion can stack without exceeding the 64 ceiling.
+pub fn compact_expert_checkpoint(
+    checkpoint: &ExpertCheckpoint,
+    target_rank: usize,
+) -> Result<ExpertCheckpoint, String> {
+    if target_rank == 0 || target_rank > 64 {
+        return Err(format!("Compaction target rank {target_rank} is outside 1..=64."));
+    }
+    let mut banks = Vec::with_capacity(checkpoint.banks.len());
+    for record in &checkpoint.banks {
+        let bank = &record.bank;
+        if bank.experts.len() != 1 {
+            return Err(format!(
+                "Compaction requires exactly one active slot per bank at layer {}.",
+                record.layer_idx
+            ));
+        }
+        let (a, b) = compact_slot(&bank.experts[0].a, &bank.experts[0].b, target_rank)?;
+        let expert = LowRankExpert {
+            meta: ExpertSlot {
+                id: 0,
+                label: "compacted".to_string(),
+                rank: target_rank,
+                frozen: false,
+                routing_hits: 0,
+            },
+            a,
+            b,
+        };
+        let new_bank = GatedExpertBank::from_checkpoint_parts(
+            bank.in_dim,
+            bank.out_dim,
+            target_rank,
+            bank.top_k,
+            bank.router_weight.clone(),
+            bank.router_bias.clone(),
+            vec![expert],
+            0,
+        );
+        banks.push(TopHalfExpertBank {
+            layer_idx: record.layer_idx,
+            kind: record.kind,
+            bank: new_bank,
+        });
+    }
+    Ok(ExpertCheckpoint {
+        waves: checkpoint.waves,
+        accepted: checkpoint.accepted,
+        scale: checkpoint.scale,
+        banks,
+    })
+}
+
+/// Truncated SVD compaction of one A [in, r] @ B [r, out] slot into rank k <= r.
+#[allow(clippy::needless_range_loop)]
+fn compact_slot(
+    a: &Tensor2D,
+    b: &Tensor2D,
+    target_rank: usize,
+) -> Result<(Tensor2D, Tensor2D), String> {
+    let in_dim = a.rows;
+    let rank = a.cols;
+    let out_dim = b.cols;
+    if b.rows != rank || rank == 0 || in_dim == 0 || out_dim == 0 {
+        return Err("Compaction received mismatched A/B shapes.".to_string());
+    }
+    if target_rank >= rank {
+        return Ok((a.clone(), b.clone()));
+    }
+    let k = target_rank;
+    // 1. QR of A (modified Gram-Schmidt): A = Q R, Q [in, r], R [r, r].
+    let mut q = vec![0.0f64; in_dim * rank];
+    let mut r = vec![0.0f64; rank * rank];
+    for j in 0..rank {
+        let mut v = vec![0.0f64; in_dim];
+        for i in 0..in_dim {
+            v[i] = a.get(i, j) as f64;
+        }
+        for i in 0..j {
+            let mut dot = 0.0f64;
+            for t in 0..in_dim {
+                dot += q[t * rank + i] * v[t];
+            }
+            r[i * rank + j] = dot;
+            for t in 0..in_dim {
+                v[t] -= dot * q[t * rank + i];
+            }
+        }
+        let norm = v.iter().map(|x| x * x).sum::<f64>().sqrt();
+        if !norm.is_finite() || norm < 1e-12 {
+            return Err(format!("Compaction hit a rank-deficient A at column {j}."));
+        }
+        r[j * rank + j] = norm;
+        for t in 0..in_dim {
+            q[t * rank + j] = v[t] / norm;
+        }
+    }
+    // 2. M = R B [r, out].
+    let mut m = vec![0.0f64; rank * out_dim];
+    for i in 0..rank {
+        for j in 0..out_dim {
+            let mut acc = 0.0f64;
+            for t in 0..rank {
+                acc += r[i * rank + t] * b.get(t, j) as f64;
+            }
+            m[i * out_dim + j] = acc;
+        }
+    }
+    // 3. One-sided Jacobi SVD of M (rows = rank <= 64, columns = out).
+    let (singular, u) = jacobi_svd(&m, rank, out_dim)?;
+    // Only m = rank singular values can be non-zero; rank <= 64, so the top-k scan is cheap.
+    let mut order: Vec<usize> = (0..out_dim).collect();
+    order.sort_by(|&x, &y| singular[y].total_cmp(&singular[x]));
+    // 4. A' = (Q U) order[..k] * sqrt(S); B' = sqrt(S) * V order[..k]^T.
+    let mut out_a = vec![0.0f32; in_dim * k];
+    let mut out_b = vec![0.0f32; k * out_dim];
+    for (slot, &col) in order.iter().take(k).enumerate() {
+        let sigma = singular[col];
+        if !sigma.is_finite() || sigma <= 0.0 {
+            continue;
+        }
+        let scale = sigma.sqrt();
+        for row in 0..in_dim {
+            let mut acc = 0.0f64;
+            for t in 0..rank {
+                acc += q[row * rank + t] * u[t * out_dim + col];
+            }
+            out_a[row * k + slot] = (acc * scale) as f32;
+        }
+        // B' = M^T U / sqrt(s): derive each right-singular column on demand instead of
+        // materializing the n x n V matrix (n = 2048).
+        for j in 0..out_dim {
+            let mut acc = 0.0f64;
+            for row in 0..rank {
+                acc += m[row * out_dim + j] * u[row * out_dim + col];
+            }
+            out_b[slot * out_dim + j] = (acc / scale) as f32;
+        }
+    }
+    Ok((
+        Tensor2D::new(in_dim, k, out_a)?,
+        Tensor2D::new(k, out_dim, out_b)?,
+    ))
+}
+
+/// One-sided Jacobi SVD for a tall m x n matrix with m <= n.
+/// Returns (singular values [n], U [m x n]); right vectors are derived on demand by callers.
+#[allow(clippy::needless_range_loop)]
+fn jacobi_svd(m: &[f64], rows: usize, cols: usize) -> Result<(Vec<f64>, Vec<f64>), String> {
+    let mut w = m.to_vec();
+    for _sweep in 0..40 {
+        let mut changed = false;
+        for i in 0..cols {
+            for j in (i + 1)..cols {
+                let mut alpha = 0.0f64;
+                let mut beta = 0.0f64;
+                let mut gamma = 0.0f64;
+                for row in 0..rows {
+                    let xi = w[row * cols + i];
+                    let xj = w[row * cols + j];
+                    alpha += xi * xi;
+                    beta += xj * xj;
+                    gamma += xi * xj;
+                }
+                if !gamma.is_finite() || gamma.abs() <= 1e-12 * (alpha * beta).sqrt() {
+                    continue;
+                }
+                let zeta = (beta - alpha) / (2.0 * gamma);
+                let t = if zeta >= 0.0 {
+                    1.0 / (zeta + (1.0 + zeta * zeta).sqrt())
+                } else {
+                    -1.0 / (-zeta + (1.0 + zeta * zeta).sqrt())
+                };
+                let c = 1.0 / (1.0 + t * t).sqrt();
+                let s = c * t;
+                for row in 0..rows {
+                    let xi = w[row * cols + i];
+                    let xj = w[row * cols + j];
+                    w[row * cols + i] = c * xi - s * xj;
+                    w[row * cols + j] = s * xi + c * xj;
+                }
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let mut singular = vec![0.0f64; cols];
+    for col in 0..cols {
+        let mut s = 0.0f64;
+        for row in 0..rows {
+            let x = w[row * cols + col];
+            s += x * x;
+        }
+        singular[col] = s.sqrt();
+    }
+    let mut u = vec![0.0f64; rows * cols];
+    for col in 0..cols {
+        let s = singular[col];
+        for row in 0..rows {
+            u[row * cols + col] = if s > 1e-12 {
+                w[row * cols + col] / s
+            } else {
+                0.0
+            };
+        }
+    }
+    Ok((singular, u))
+}
+
