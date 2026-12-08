@@ -1,39 +1,16 @@
 {
   "active_task": {
-    "active_phase": 2,
+    "active_phase": 3,
     "continuations": [],
-    "impact_assessment": {
-      "benefits": "Executable real-work signal (repo patches, refactors, mutation-tested tests), honest splits and CIs, and a promotion gate that cannot trade public capability",
-      "mitigation": "Per-category manifests with hashes, contamination audit, pinned toolchains and geometry, budgets, incremental M1-M3 first, and the external gate already in place",
-      "risks": "contract: new external kinds, manifest categories and scorecard fields; dependency: none in Cargo.toml (vendored data only); concurrency: sandbox workers stay bounded and timed out; state: vendored repositories/documents need licenses, hashes and a size cap",
-      "why": "The internal suite measures seed generalization and selects against GSM8K/HumanEval; real-work categories and mandatory external anchors are needed for the loop to optimise actual capability"
-    },
-    "last_phase": "planning",
-    "lease_until": 1796754897.98619,
+    "last_phase": "implementation",
+    "lease_until": 1796755172.40056,
     "owner": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
     "started_by": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
     "status": "in_progress",
     "task_id": "thinking-core-bench-v2-2026-12-08",
-    "updated_at": 1796747697.98619
+    "updated_at": 1796747972.40056
   },
   "checkpoints": [
-    {
-      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
-      "description": "[2/4] Additive mode delivered and first experiment measured. GatedExpertBank.additive sums unmasked slots with weight 1; tests prove one-slot bit-identity and exact zero-B neutrality at birth (ADR-004). Multi-slot GPU inference already falls back to the CPU delta path. A rank-16 slot trained from the base on 62 fresh traces was summed with wave33 exactly through a rank-1 zero base (rank 49): 121/241, losing proc-math-50002 and proc-math-50026. A base-trained slot is too weak/out-of-context, so the next milestone is in-context multi-slot training: persist the mode (checkpoint v2) and relax the top-K trainer and GPU mirror from exactly-one-slot. 151 tests, clippy clean, 6/6 gates",
-      "files_affected": [],
-      "handoff": {
-        "evidence": "v4/w33_plus_ns.log, docs/self_improve_plateau.md, ADR-004",
-        "next": "add a per-bank mode byte to the checkpoint (v2 with v1 read compatibility) and allow the top-K trainer and GPU expert mirror to train the last slot of a multi-slot additive bank",
-        "open": "in-context training and mode persistence",
-        "state": "additive mode proven, first additive sum 121/241"
-      },
-      "phase": "implementation",
-      "phase_num": 3,
-      "status": "in_progress",
-      "task_id": "thinking-core-additive-growth-2026-12-08",
-      "timestamp": 1796737244.69036,
-      "timestamp_str": "2026-12-08 16:40:44"
-    },
     {
       "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
       "description": "[3/4] In-context additive growth delivered end to end: checkpoint v2 persists the per-bank additive byte with v1 read compatibility, grow-experts appends zero-B slots, and the top-K trainer now trains the last slot of a multi-slot additive bank (older slots frozen, CPU delta fallback on GPU). A 6-step run from wave33 on 128 traces scores 122/241 vs 123 (1 improve / 2 regress), canary KL 0.0079: the slot trains safely but adds no gain at this budget. 152 tests, clippy clean, 6/6 gates",
@@ -368,6 +345,23 @@
       "task_id": "thinking-core-bench-v2-2026-12-08",
       "timestamp": 1796747697.98619,
       "timestamp_str": "2026-12-08 19:34:57"
+    },
+    {
+      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
+      "description": "[2/6] M1 complete: manifest.rs now carries the six v2 categories (nl-math 100, repo-patch 40, refactor 20, test-author 20, long-doc 30, schema 20), each with train/validation/locked split targets (92/69/69 = 230), a prefix-to-category mapper, a registry validator and an 8-gram contamination audit (shared_ngram_hits + contamination_hits). Tests prove v1 ids never map to v2, splits sum correctly, and near-duplicate prompts are detected while disjoint prompts are not. 156 tests, clippy clean, 6/6 gates",
+      "files_affected": [],
+      "handoff": {
+        "evidence": "src/eval/manifest.rs, tests/suite/m20_eval_benchmark.rs",
+        "next": "M2 natural-language math generator (100 tasks, five unseen templates, exact integers, three splits)",
+        "open": "M2-M6",
+        "state": "v2 registry and audit in place, no tasks yet"
+      },
+      "phase": "implementation",
+      "phase_num": 3,
+      "status": "in_progress",
+      "task_id": "thinking-core-bench-v2-2026-12-08",
+      "timestamp": 1796747972.40056,
+      "timestamp_str": "2026-12-08 19:39:32"
     }
   ],
   "version": 1
