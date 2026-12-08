@@ -1,68 +1,22 @@
 {
   "active_task": {
-    "active_phase": 5,
-    "completed_at": 1796725648.79832,
-    "completed_head": "a287036ec20b7b2b94377fba4b3009bba53682ab",
-    "completed_tree": "36aa02015dd4b18a6d78c56c065229868ab18d35",
+    "active_phase": 3,
     "continuations": [],
-    "last_phase": "verification",
-    "lease_until": 1796732844.98484,
+    "impact_assessment": {
+      "benefits": "First net-positive Validation state since wave 14, with a pure weight-space mechanism that needs no new training signal",
+      "mitigation": "Bit-exact weighted-delta tests, rank-aware restore, 147-test suite, clippy, gates, and LockedTest confirmation before adopting any fused state",
+      "risks": "contract: additive flags/commands only; dependency: none; concurrency: GPU serial; state: fused checkpoints use the existing format and restore path now grows carrier rank",
+      "why": "Rejected candidates fix disjoint tasks; exact delta fusion can keep their improvements while averaging away regressions, unlike picking a single candidate"
+    },
+    "last_phase": "implementation",
+    "lease_until": 1796734028.48972,
     "owner": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
     "started_by": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
-    "status": "completed",
-    "task_id": "thinking-core-rank-growth-2026-12-08",
-    "updated_at": 1796725644.98484
+    "status": "in_progress",
+    "task_id": "thinking-core-merge-2026-12-08",
+    "updated_at": 1796726828.48972
   },
   "checkpoints": [
-    {
-      "agent": "opencode:ses_dade481bbffdJYm4yhtREmWsLw",
-      "checklists": "passed",
-      "description": "[milestone 1/5] Benchmark v1 frozen: benchmarks/BENCHMARK_CARD.md + src/eval/manifest.rs block manifest; tests prove 241 Validation (173 custom + 68 Anvil), 240 LockedTest (173 custom + 67 Anvil), all IDs map once. M2 started: block/source summaries in human + JSON output, Anvil split into code/recall/context/reasoning, --ood alias. 136 Windows / 152 ROCm tests, clippy clean, 5/5 gates.",
-      "files_affected": [],
-      "phase": "verification",
-      "phase_num": 4,
-      "status": "in_progress",
-      "task_id": "thinking-core-v1",
-      "timestamp": 1796680843.51311,
-      "timestamp_str": "2026-12-08 01:00:43",
-      "workspaces": [
-        {
-          "name": "thinking-core",
-          "path": "projects/thinking-core"
-        }
-      ]
-    },
-    {
-      "agent": "opencode",
-      "description": "[1/5] LockedTest confirmation gate + counterfactual math Train data",
-      "files_affected": [],
-      "handoff": {
-        "evidence": "reports/AIKIT-THINKING-CORE-SESSION-GAPS-2026-12-08.md",
-        "failed": "none",
-        "next": "M1 baselines then M2 shared confirmation gate",
-        "open": "confirmation thresholds",
-        "state": "M1 evals running"
-      },
-      "impact_assessment": {
-        "benefits": "Honest double-gated promotion plus fresh Train-only headroom from counterfactual math pairs.",
-        "mitigation": "Opt-in flags, fixed W14 baselines, 3-wave cap, rollback when confirmation fails",
-        "risks": "contract: additive only, no public API break; dependency: existing eval/load_eval_outcomes and mcnemar; concurrency: GPU evals stay serial; state: new base/wave14 LockedTest TSVs under ~/.thinking-core/v4",
-        "why": "Waves 17-31 all rolled back; the 241 suite has become a development set and promotion has no held-out confirmation."
-      },
-      "phase": "planning",
-      "phase_num": 2,
-      "plan_digest": "3c2e18c4219082019aa84318b858237a643b41a8a42f8b447b37c1016f47c71c",
-      "status": "in_progress",
-      "task_id": "thinking-core-v1",
-      "timestamp": 1796714767.72653,
-      "timestamp_str": "2026-12-08 10:26:07",
-      "workspaces": [
-        {
-          "name": "thinking-core",
-          "path": "projects/thinking-core"
-        }
-      ]
-    },
     {
       "agent": "opencode",
       "description": "[2/5] M2+M3: blocking LockedTest confirmation + Train-only counterfactual math pairs",
@@ -385,6 +339,41 @@
       "task_id": "thinking-core-rank-growth-2026-12-08",
       "timestamp": 1796725648.79832,
       "timestamp_str": "2026-12-08 13:27:28"
+    },
+    {
+      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
+      "description": "[1/3] Weight-space fusion: --save-candidate-experts persists rejected trained deltas, fuse-experts combines three checkpoints exactly by rank concatenation (fused delta = (1-wa-wb)base + wa*a + wb*b, no SVD), and a 50/50 fusion of two diverse candidates is being evaluated under the same Validation gate",
+      "files_affected": [],
+      "impact_assessment": {
+        "benefits": "Exact linear delta combination with no approximation, ranks sum and stay <=64, persistence is one extra checkpoint write, and only the existing gate decides",
+        "mitigation": "Pure weighted-delta test with multiple weight pairs and mismatch rejection, 147-test suite, clippy, 6/6 gates, then measured fuse eval and LockedTest confirmation if it wins",
+        "risks": "contract: additive --save-candidate-experts flag and fuse-experts command, no format change; dependency: none; concurrency: GPU serial; state: fused checkpoint uses the existing checksummed format",
+        "why": "Every update in the rank-16 subspace nets <=0, but rejected candidates still fix different tasks; fusion can combine their deltas without picking one"
+      },
+      "phase": "planning",
+      "phase_num": 2,
+      "plan_digest": "493270b5da6fbb2533ad97c9b1c081f4d102b560c09fd93f51fb9c2f5bd7f5d5",
+      "status": "in_progress",
+      "task_id": "thinking-core-merge-2026-12-08",
+      "timestamp": 1796725900.99183,
+      "timestamp_str": "2026-12-08 13:31:40"
+    },
+    {
+      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
+      "description": "[2/3] Fusion works and produced the first positive candidate: --save-candidate-experts keeps rejected deltas, fuse-experts combines checkpoints exactly by rank concatenation (weighted-delta test), and a 50/50 fusion of candidate A (wave32, net -4) and candidate B (300-trace pool, net 0) scores 121/241 vs 120 (+2 tasks, 1 regression) with canary KL 0.0327. Validation net +1 is below the +2 promotion gate, so a weight sweep (A at 0.25/0.40/0.60/0.75 and A+B at 0.6/0.4, 0.4/0.6) is running to find a +2 state; 147 tests, clippy clean",
+      "files_affected": [],
+      "impact_assessment": {
+        "benefits": "First net-positive Validation state since wave 14, with a pure weight-space mechanism that needs no new training signal",
+        "mitigation": "Bit-exact weighted-delta tests, rank-aware restore, 147-test suite, clippy, gates, and LockedTest confirmation before adopting any fused state",
+        "risks": "contract: additive flags/commands only; dependency: none; concurrency: GPU serial; state: fused checkpoints use the existing format and restore path now grows carrier rank",
+        "why": "Rejected candidates fix disjoint tasks; exact delta fusion can keep their improvements while averaging away regressions, unlike picking a single candidate"
+      },
+      "phase": "implementation",
+      "phase_num": 3,
+      "status": "in_progress",
+      "task_id": "thinking-core-merge-2026-12-08",
+      "timestamp": 1796726828.48972,
+      "timestamp_str": "2026-12-08 13:47:08"
     }
   ],
   "version": 1
