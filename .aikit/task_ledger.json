@@ -1,36 +1,22 @@
 {
   "active_task": {
-    "active_phase": 5,
-    "completed_at": 1796724668.7842,
-    "completed_head": "bbea079a74808d15cb9ec05ed9d300d7dab3d003",
-    "completed_tree": "45ad7c8368b75dee9c36c13b02a4a2679820815e",
+    "active_phase": 2,
     "continuations": [],
-    "last_phase": "verification",
-    "lease_until": 1796731863.68788,
+    "impact_assessment": {
+      "benefits": "Output is bit-identical at birth, the router and checkpoint format are unchanged, and only the trainer gains new directions; capacity scales with rank/16",
+      "mitigation": "Pure bit-exact delta test, 146-test suite, clippy, 6/6 gates, then a measured rank-32 Validation gated wave before delivery",
+      "risks": "contract: additive --grow-rank flag, no format change; dependency: none; concurrency: GPU serial; state: expanded rank persists in the existing checksummed checkpoint, failures roll back",
+      "why": "Gradients, objectives, data, strength, accuracy search and thinking mode all fail on the single rank-16 slot; growth needs capacity that does not exist in that subspace"
+    },
+    "last_phase": "planning",
+    "lease_until": 1796732603.79709,
     "owner": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
     "started_by": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
-    "status": "completed",
-    "task_id": "thinking-core-accuracy-search-2026-12-08",
-    "updated_at": 1796724663.68788
+    "status": "in_progress",
+    "task_id": "thinking-core-rank-growth-2026-12-08",
+    "updated_at": 1796725403.79709
   },
   "checkpoints": [
-    {
-      "agent": "antigravity",
-      "description": "[milestone 2/4] Statistical rigor upgrade complete (M1+M2): Wilson/Newcombe 95% CIs, Bonferroni peeking guard, 3-way Train/Val/LockedTest splits, 33 disjoint Rust tasks, JSONL --suite loader, and live 55-task RX 9060 XT Wave-0 Validation baseline saved (math 18/30=60.0% CI [42.3%,75.4%], pairs 3/10, Rust 1/15=6.7% CI [1.2%,29.8%], pure --no-pld 82.58 tok/s). 123/123 Windows, 0 clippy warnings, 5/5 AIKit gates.",
-      "files_affected": [],
-      "phase": "4",
-      "phase_num": 4,
-      "status": "in_progress",
-      "task_id": "thinking-core-v1",
-      "timestamp": 1796557921.90694,
-      "timestamp_str": "2026-12-06 14:52:01",
-      "workspaces": [
-        {
-          "name": "thinking-core",
-          "path": "projects/thinking-core"
-        }
-      ]
-    },
     {
       "agent": "opencode:ses_dade481bbffdJYm4yhtREmWsLw",
       "continued_from": "antigravity",
@@ -398,6 +384,24 @@
       "task_id": "thinking-core-accuracy-search-2026-12-08",
       "timestamp": 1796724668.7842,
       "timestamp_str": "2026-12-08 13:11:08"
+    },
+    {
+      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
+      "description": "[1/3] Capacity growth by rank expansion: GatedExpertBank::expand_rank embeds the accepted delta into a rank-R slot bit-exactly (old A columns/B rows copied, new A seeded at 0.02, new B zero), GpuResidentModel::expand_top_half_expert_rank applies it to every top-half bank, and --grow-rank R exposes it; a rank-32 wave is running to measure whether new directions break the plateau",
+      "files_affected": [],
+      "impact_assessment": {
+        "benefits": "Output is bit-identical at birth, the router and checkpoint format are unchanged, and only the trainer gains new directions; capacity scales with rank/16",
+        "mitigation": "Pure bit-exact delta test, 146-test suite, clippy, 6/6 gates, then a measured rank-32 Validation gated wave before delivery",
+        "risks": "contract: additive --grow-rank flag, no format change; dependency: none; concurrency: GPU serial; state: expanded rank persists in the existing checksummed checkpoint, failures roll back",
+        "why": "Gradients, objectives, data, strength, accuracy search and thinking mode all fail on the single rank-16 slot; growth needs capacity that does not exist in that subspace"
+      },
+      "phase": "planning",
+      "phase_num": 2,
+      "plan_digest": "cbb4ed04ae36b8b11141062c81bc0a542ac60cb0514c6af80cf06bb3c51c1cbd",
+      "status": "in_progress",
+      "task_id": "thinking-core-rank-growth-2026-12-08",
+      "timestamp": 1796725403.79709,
+      "timestamp_str": "2026-12-08 13:23:23"
     }
   ],
   "version": 1
