@@ -105,7 +105,7 @@ fn localization_grades_exact_near_and_miss() {
     );
     use thinking_core::verify::repo_patch_tasks::same_function;
     assert!(same_function(
-        "OLD:         let mut char_indices = word.char_indices().peekable();",
+        "OLD:     let mut char_indices = word.char_indices().peekable();",
         task
     ));
     assert!(!same_function("OLD:     let mut chars = s.chars().peekable();", task));

@@ -109,6 +109,9 @@ pub fn localization_distance(response: &str, task: &RepoPatchTask) -> Option<usi
     let want = buggy_index(task.bug)?;
     let quoted = crate::verify::unified_diff::extract_old_line(response)?;
     let quoted = quoted.trim();
+    if quoted.is_empty() {
+        return None;
+    }
     let files = heck_snapshot();
     let mut injected = files.clone();
     if !inject_bug(&mut injected, task.bug) {
@@ -132,6 +135,9 @@ pub fn same_function(response: &str, task: &RepoPatchTask) -> bool {
         return false;
     };
     let quoted = quoted.trim();
+    if quoted.is_empty() {
+        return false;
+    }
     let mut injected = heck_snapshot();
     if !inject_bug(&mut injected, task.bug) {
         return false;
