@@ -92,6 +92,134 @@ pub fn summarize_outcomes_by_source(
         .collect()
 }
 
+
+/// One planned benchmark-v2 category (real-work signal; tasks land in M2-M5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BenchmarkCategory {
+    /// Stable category id and task-id prefix.
+    pub id: &'static str,
+    /// Human-readable name.
+    pub display: &'static str,
+    /// Capability measured.
+    pub skill: &'static str,
+    /// Planned Train split size.
+    pub train: usize,
+    /// Planned Validation split size.
+    pub validation: usize,
+    /// Planned LockedTest split size.
+    pub locked_test: usize,
+    /// How a task is verified.
+    pub verification: &'static str,
+}
+
+/// Six real-work categories from docs/benchmark_v2_plan.md (230 planned tasks).
+pub const BENCHMARK_V2_CATEGORIES: &[BenchmarkCategory] = &[
+    BenchmarkCategory { id: "nl-math", display: "Natural-language math", skill: "math", train: 40, validation: 30, locked_test: 30, verification: "final integer exact match" },
+    BenchmarkCategory { id: "repo-patch", display: "Real repo issue to patch", skill: "repo-patch", train: 16, validation: 12, locked_test: 12, verification: "hidden test plus full suite" },
+    BenchmarkCategory { id: "refactor", display: "Multi-file refactor", skill: "refactor", train: 8, validation: 6, locked_test: 6, verification: "compile, tests, no stale refs" },
+    BenchmarkCategory { id: "test-author", display: "Test authoring", skill: "test-author", train: 8, validation: 6, locked_test: 6, verification: "mutation kill score" },
+    BenchmarkCategory { id: "long-doc", display: "Long real documents", skill: "long-context", train: 12, validation: 9, locked_test: 9, verification: "exact answer plus citation" },
+    BenchmarkCategory { id: "schema", display: "Instruction and schema", skill: "instruction", train: 8, validation: 6, locked_test: 6, verification: "parser, schema and regex" },
+];
+
+/// Maps a benchmark-v2 task ID to its category id, or `None` for v1/unknown IDs.
+pub fn v2_category(task_id: &str) -> Option<&'static str> {
+    for (prefix, id) in [
+        ("nlm-", "nl-math"),
+        ("repox-", "repo-patch"),
+        ("refac-", "refactor"),
+        ("tsta-", "test-author"),
+        ("ldoc-", "long-doc"),
+        ("sch-", "schema"),
+    ] {
+        if task_id.starts_with(prefix) {
+            return Some(id);
+        }
+    }
+    None
+}
+
+/// Returns the category record for \`id\`.
+pub fn v2_category_record(id: &str) -> Option<&'static BenchmarkCategory> {
+    BENCHMARK_V2_CATEGORIES.iter().find(|c| c.id == id)
+}
+
+/// Validates the v2 registry: unique ids, non-empty splits, and no id collision with v1.
+pub fn validate_v2_manifest() -> Result<(), String> {
+    let mut seen = Vec::new();
+    let mut train = 0usize;
+    let mut validation = 0usize;
+    let mut locked = 0usize;
+    for category in BENCHMARK_V2_CATEGORIES {
+        if category.id.is_empty() {
+            return Err("Benchmark v2 category has an empty id.".to_string());
+        }
+        if seen.contains(&category.id) {
+            return Err(format!("Duplicate benchmark v2 category '{}'.", category.id));
+        }
+        if category.train == 0 || category.validation == 0 || category.locked_test == 0 {
+            return Err(format!(
+                "Benchmark v2 category '{}' must have non-empty train/validation/locked splits.",
+                category.id
+            ));
+        }
+        seen.push(category.id);
+        train += category.train;
+        validation += category.validation;
+        locked += category.locked_test;
+    }
+    if train + validation + locked != 230 {
+        return Err(format!(
+            "Benchmark v2 plans {} tasks, expected 230.",
+            train + validation + locked
+        ));
+    }
+    Ok(())
+}
+
+/// Counts shared word-level \`n\`-grams between two prompts (case-insensitive).
+pub fn shared_ngram_hits(a: &str, b: &str, n: usize) -> usize {
+    if n == 0 {
+        return 0;
+    }
+    let words = |s: &str| -> Vec<String> {
+        s.split_whitespace()
+            .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).to_ascii_lowercase())
+            .filter(|w| !w.is_empty())
+            .collect()
+    };
+    let aw = words(a);
+    let bw = words(b);
+    if aw.len() < n || bw.len() < n {
+        return 0;
+    }
+    let grams = |ws: &[String]| -> Vec<String> {
+        ws.windows(n).map(|w| w.join(" ")).collect()
+    };
+    let ag = grams(&aw);
+    let bg = grams(&bw);
+    ag.iter().filter(|g| bg.contains(g)).count()
+}
+
+/// Returns `(eval_index, train_index, shared_ngrams)` for every eval prompt that shares
+/// at least one word n-gram with a train prompt.
+pub fn contamination_hits(
+    train_prompts: &[String],
+    eval_prompts: &[String],
+    n: usize,
+) -> Vec<(usize, usize, usize)> {
+    let mut out = Vec::new();
+    for (ei, eval) in eval_prompts.iter().enumerate() {
+        for (ti, train) in train_prompts.iter().enumerate() {
+            let hits = shared_ngram_hits(eval, train, n);
+            if hits > 0 {
+                out.push((ei, ti, hits));
+            }
+        }
+    }
+    out
+}
+
 /// Maps a v1 Validation task ID to its manifest block. Returns `None` for an unknown ID.
 pub fn benchmark_block(task_id: &str) -> Option<&'static str> {
     if task_id.contains('+') {

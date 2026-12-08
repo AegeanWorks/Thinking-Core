@@ -10,6 +10,51 @@ use thinking_core::verify::rust_code::{
 };
 
 #[test]
+fn v2_manifest_is_consistent_and_ids_map_to_exactly_one_category() {
+    use thinking_core::eval::manifest::{
+        v2_category, v2_category_record, validate_v2_manifest, BENCHMARK_V2_CATEGORIES,
+    };
+    validate_v2_manifest().unwrap();
+    let prefixes = [
+        ("nlm-7", "nl-math"),
+        ("repox-3", "repo-patch"),
+        ("refac-1", "refactor"),
+        ("tsta-2", "test-author"),
+        ("ldoc-9", "long-doc"),
+        ("sch-4", "schema"),
+    ];
+    for (task_id, expected) in prefixes {
+        assert_eq!(v2_category(task_id), Some(expected));
+        assert!(v2_category_record(expected).is_some());
+    }
+    assert_eq!(v2_category("proc-math-1"), None, "v1 ids must not map to v2");
+    assert_eq!(v2_category("anvil-recall-1"), None);
+    let train: usize = BENCHMARK_V2_CATEGORIES.iter().map(|c| c.train).sum();
+    let val: usize = BENCHMARK_V2_CATEGORIES.iter().map(|c| c.validation).sum();
+    let locked: usize = BENCHMARK_V2_CATEGORIES.iter().map(|c| c.locked_test).sum();
+    assert_eq!((train, val, locked), (92, 69, 69));
+    assert_eq!(train + val + locked, 230);
+}
+
+#[test]
+fn contamination_audit_detects_shared_eight_grams() {
+    use thinking_core::eval::manifest::{contamination_hits, shared_ngram_hits};
+    let train = "solve the rate problem with three apples and two pears";
+    let near = "Solve the rate problem with three apples and two pears today";
+    assert!(shared_ngram_hits(train, near, 8) > 0, "near-duplicate must share 8-grams");
+    let disjoint = "alpha beta gamma delta epsilon zeta eta theta iota kappa";
+    assert_eq!(shared_ngram_hits(train, disjoint, 8), 0);
+    let hits = contamination_hits(
+        &[train.to_string()],
+        &[near.to_string(), disjoint.to_string()],
+        8,
+    );
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].0, 0);
+    assert!(hits[0].2 > 0);
+}
+
+#[test]
 fn external_python_tasks_require_a_harness() {
     use thinking_core::eval::benchmark::{parse_external_suite_jsonl, ExternalTaskKind};
     let ok = r#"{"id":"he-0","kind":"python","prompt":"def f(): ...","harness":"check(f)"}"#;
