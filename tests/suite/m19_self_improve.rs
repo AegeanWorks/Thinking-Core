@@ -450,6 +450,36 @@ fn compaction_truncates_rank_and_preserves_low_rank_deltas() {
 }
 
 #[test]
+fn compaction_at_one_below_full_rank_is_a_close_approximation() {
+    use thinking_core::model::expert_merge::compact_expert_checkpoint;
+    let mut bank = GatedExpertBank::new(8, 6, 4, 1, 1);
+    let exp = &mut bank.experts[0];
+    for (j, v) in exp.a.data.iter_mut().enumerate() {
+        *v = (((j * 13) % 17) as f32) * 0.11 - 0.7;
+    }
+    for (j, v) in exp.b.data.iter_mut().enumerate() {
+        *v = (((j * 7) % 19) as f32) * 0.09 - 0.6;
+    }
+    let ck = ExpertCheckpoint {
+        waves: 0,
+        accepted: 0,
+        scale: 0.0,
+        banks: vec![TopHalfExpertBank {
+            layer_idx: 18,
+            kind: ExpertBankKind::Mlp,
+            bank,
+        }],
+    };
+    let before = ckpt_delta(&ck)[0].clone();
+    let compact = compact_expert_checkpoint(&ck, 3).unwrap();
+    let after = ckpt_delta(&compact)[0].clone();
+    let num: f32 = before.iter().zip(after.iter()).map(|(a, b)| (a - b) * (a - b)).sum();
+    let den: f32 = before.iter().map(|a| a * a).sum();
+    let rel = (num / den.max(1e-12)).sqrt();
+    assert!(rel < 0.5, "rank-3 approximation of a rank-4 delta should be close, got rel={rel}");
+}
+
+#[test]
 fn fused_checkpoints_represent_the_weighted_delta_sum_exactly() {
     use thinking_core::model::expert_merge::fuse_expert_checkpoints;
     let base = tiny_ckpt(0.0, 18);
