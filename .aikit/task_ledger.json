@@ -1,39 +1,16 @@
 {
   "active_task": {
-    "active_phase": 2,
+    "active_phase": 4,
     "continuations": [],
-    "impact_assessment": {
-      "benefits": "Turns repo-patch from 0/40 into a discriminating category without weakening the hidden test or the fix requirement.",
-      "mitigation": "The constructed hunk must match an exact unique old line and still pass the crate tests plus the hidden case; ambiguous matches are rejected.",
-      "risks": "contract: verifier output contract widens, task ids unchanged; dependency: none new; concurrency: GPU runs serial; state: only new scaffold code and outcome TSVs, adopted wave33 untouched",
-      "why": "repo-patch is the last zero-signal v2 category, and its failure is format fidelity rather than bug reasoning, so a narrower output contract should convert model capability into a measurable score."
-    },
-    "last_phase": "planning",
-    "lease_until": 1796763208.66605,
+    "last_phase": "delivery",
+    "lease_until": 1796764115.03141,
     "owner": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
     "started_by": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
     "status": "in_progress",
     "task_id": "thinking-core-repopatch-scaffold-2026-12-08",
-    "updated_at": 1796756008.66605
+    "updated_at": 1796756915.03141
   },
   "checkpoints": [
-    {
-      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
-      "delivery": {
-        "forced": false,
-        "roots": [
-          ""
-        ]
-      },
-      "description": "Task 'thinking-core-public-bench-2026-12-08' completed successfully.",
-      "head": "2544c3f80026f9cf6e721fe7e412ca857e0a79b4",
-      "phase": "completed",
-      "phase_num": 5,
-      "status": "completed",
-      "task_id": "thinking-core-public-bench-2026-12-08",
-      "timestamp": 1796745308.0692,
-      "timestamp_str": "2026-12-08 18:55:08"
-    },
     {
       "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
       "description": "[1/2] Add a python external-suite kind that reuses the sandboxed polyglot Python verifier, convert the 164 HumanEval tasks (prompt plus test harness with the entry-point check), and evaluate base, wave14 and wave33 under identical Q4 decoding (512 tokens, same chat template). [2/2] Compare pass@1, document whether the external plateau is general or suite-specific, and decide the next loop direction",
@@ -379,6 +356,24 @@
       "task_id": "thinking-core-repopatch-scaffold-2026-12-08",
       "timestamp": 1796756008.66605,
       "timestamp_str": "2026-12-08 21:53:28"
+    },
+    {
+      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
+      "checklists": "passed",
+      "description": "[4/4] Delivered and measured. Repo-patch now accepts an exact OLD/NEW line pair and builds the hunk verifier-side; the reference fix passes end to end (integration test compiles the crate plus hidden case). Full re-measure at 384 tokens: base 0/40, wave14 0/40, wave33 0/40, with every failure now at localization (31/39/37 wrong source line, 7/1/3 identical OLD/NEW), none reaching apply, compile or hidden test. The category is documented as a localization floor rather than a format artifact. 168 tests, clippy clean, 6/6 gates.",
+      "files_affected": [],
+      "handoff": {
+        "evidence": "v4/m4b_*.log, docs/BENCHMARK_CARD.md",
+        "next": "improve localization signal, e.g. restrict the search to the transform function or score line selection separately",
+        "open": "3B cannot localize the injected bug",
+        "state": "scaffold shipped, repo-patch still 0/40, v2 totals unchanged at 73/74/75"
+      },
+      "phase": "delivery",
+      "phase_num": 4,
+      "status": "in_progress",
+      "task_id": "thinking-core-repopatch-scaffold-2026-12-08",
+      "timestamp": 1796756915.03141,
+      "timestamp_str": "2026-12-08 22:08:35"
     }
   ],
   "version": 1
