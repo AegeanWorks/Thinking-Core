@@ -1,71 +1,19 @@
 {
   "active_task": {
     "active_phase": 5,
-    "completed_at": 1796740262.60293,
-    "completed_head": "88913c2675cfc306c1fb8f55ec8d9fde5404d91d",
-    "completed_tree": "dd6a0e6ff8d66f2dbc763afcef43d254038a831d",
+    "completed_at": 1796741854.89045,
+    "completed_head": "753ec0a1cbfdc3deb47888e939b0cbe7298bef99",
+    "completed_tree": "997d3bd01fb294e4eb92edfc99c1c6bafc756b35",
     "continuations": [],
     "last_phase": "verification",
-    "lease_until": 1796747461.83045,
+    "lease_until": 1796749054.09088,
     "owner": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
     "started_by": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
     "status": "completed",
-    "task_id": "thinking-core-growth-search2-2026-12-08",
-    "updated_at": 1796740261.83045
+    "task_id": "thinking-core-gsearch-2026-12-08",
+    "updated_at": 1796741854.09088
   },
   "checkpoints": [
-    {
-      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
-      "delivery": {
-        "forced": false,
-        "roots": [
-          ""
-        ]
-      },
-      "description": "Task 'thinking-core-rank-growth-2026-12-08' completed successfully.",
-      "head": "a287036ec20b7b2b94377fba4b3009bba53682ab",
-      "phase": "completed",
-      "phase_num": 5,
-      "status": "completed",
-      "task_id": "thinking-core-rank-growth-2026-12-08",
-      "timestamp": 1796725648.79832,
-      "timestamp_str": "2026-12-08 13:27:28"
-    },
-    {
-      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
-      "description": "[1/3] Weight-space fusion: --save-candidate-experts persists rejected trained deltas, fuse-experts combines three checkpoints exactly by rank concatenation (fused delta = (1-wa-wb)base + wa*a + wb*b, no SVD), and a 50/50 fusion of two diverse candidates is being evaluated under the same Validation gate",
-      "files_affected": [],
-      "impact_assessment": {
-        "benefits": "Exact linear delta combination with no approximation, ranks sum and stay <=64, persistence is one extra checkpoint write, and only the existing gate decides",
-        "mitigation": "Pure weighted-delta test with multiple weight pairs and mismatch rejection, 147-test suite, clippy, 6/6 gates, then measured fuse eval and LockedTest confirmation if it wins",
-        "risks": "contract: additive --save-candidate-experts flag and fuse-experts command, no format change; dependency: none; concurrency: GPU serial; state: fused checkpoint uses the existing checksummed format",
-        "why": "Every update in the rank-16 subspace nets <=0, but rejected candidates still fix different tasks; fusion can combine their deltas without picking one"
-      },
-      "phase": "planning",
-      "phase_num": 2,
-      "plan_digest": "493270b5da6fbb2533ad97c9b1c081f4d102b560c09fd93f51fb9c2f5bd7f5d5",
-      "status": "in_progress",
-      "task_id": "thinking-core-merge-2026-12-08",
-      "timestamp": 1796725900.99183,
-      "timestamp_str": "2026-12-08 13:31:40"
-    },
-    {
-      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
-      "description": "[2/3] Fusion works and produced the first positive candidate: --save-candidate-experts keeps rejected deltas, fuse-experts combines checkpoints exactly by rank concatenation (weighted-delta test), and a 50/50 fusion of candidate A (wave32, net -4) and candidate B (300-trace pool, net 0) scores 121/241 vs 120 (+2 tasks, 1 regression) with canary KL 0.0327. Validation net +1 is below the +2 promotion gate, so a weight sweep (A at 0.25/0.40/0.60/0.75 and A+B at 0.6/0.4, 0.4/0.6) is running to find a +2 state; 147 tests, clippy clean",
-      "files_affected": [],
-      "impact_assessment": {
-        "benefits": "First net-positive Validation state since wave 14, with a pure weight-space mechanism that needs no new training signal",
-        "mitigation": "Bit-exact weighted-delta tests, rank-aware restore, 147-test suite, clippy, gates, and LockedTest confirmation before adopting any fused state",
-        "risks": "contract: additive flags/commands only; dependency: none; concurrency: GPU serial; state: fused checkpoints use the existing format and restore path now grows carrier rank",
-        "why": "Rejected candidates fix disjoint tasks; exact delta fusion can keep their improvements while averaging away regressions, unlike picking a single candidate"
-      },
-      "phase": "implementation",
-      "phase_num": 3,
-      "status": "in_progress",
-      "task_id": "thinking-core-merge-2026-12-08",
-      "timestamp": 1796726828.48972,
-      "timestamp_str": "2026-12-08 13:47:08"
-    },
     {
       "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
       "checklists": "passed",
@@ -363,6 +311,59 @@
       "task_id": "thinking-core-growth-search2-2026-12-08",
       "timestamp": 1796740262.60293,
       "timestamp_str": "2026-12-08 17:31:02"
+    },
+    {
+      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
+      "description": "[1/2] Fresh self-play search from wave33: four independent candidates with distinct train-offsets (21k-24k), task mixes (math-heavy, code-heavy, context-heavy, mixed) and budgets (6-8 steps, lr 3e-5..5e-5), each evaluated on 241 Validation against baseline_123. The top two by improve-minus-regress are then fused 50/50 exactly and re-evaluated, and any state above 123 is LockedTest-confirmed against baseline_109_locked before adoption",
+      "files_affected": [],
+      "impact_assessment": {
+        "benefits": "Explores unvisited self-play distributions at bounded cost with the existing gate, and exact fusion can preserve complementary fixes",
+        "mitigation": "Distinct offsets and mixes, top-two selection on the fixed baseline, exact rank-64 fusion, Validation net-gain plus LockedTest confirmation, docs and 6/6 gates",
+        "risks": "contract: none (existing flags); dependency: none; concurrency: GPU serial; state: wave33 remains adopted unless a fused state is confirmed above it",
+        "why": "Every engineered direction from the 123 state failed; fresh on-policy data with different mixes is the remaining source of candidate diversity before declaring the state saturated"
+      },
+      "phase": "planning",
+      "phase_num": 2,
+      "plan_digest": "eddd29db3c564f955633acadb6b11908141c288615b732e79afff29da6b54ccd",
+      "status": "in_progress",
+      "task_id": "thinking-core-gsearch-2026-12-08",
+      "timestamp": 1796740345.10137,
+      "timestamp_str": "2026-12-08 17:32:25"
+    },
+    {
+      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
+      "checklists": "passed",
+      "description": "[2/2] Fresh self-play sweep complete with no adoption. Four on-policy candidates from wave33: math 2 improve / 11 regress (net -9, 74 traces), code 4/14 (-10, 70 traces), context 3/12 (-9, 84 traces) and mixed 3/12 (-9, 58 traces). The 50/50 exact fusion of the best two (mixed + context, rank 64) scored 114/241 with 15 losses against 123. Fresh on-policy data at these budgets is strongly negative and fusion cannot rescue it, so no state was adopted. 152 tests, 6/6 gates",
+      "files_affected": [],
+      "handoff": {
+        "evidence": "v4/g_math.log, g_code.log, g_context.log, g_mixed.log, g_fused_correct.log, docs/self_improve_plateau.md",
+        "next": "retain wave33 as the delivered best and publish an honest methods/negative-results report, or add public benchmarks before any model-quality claim",
+        "open": "no on-policy or fused direction from 123 improves it",
+        "state": "four fresh candidates and their fusion all below 123"
+      },
+      "phase": "verification",
+      "phase_num": 4,
+      "status": "in_progress",
+      "task_id": "thinking-core-gsearch-2026-12-08",
+      "timestamp": 1796741854.09088,
+      "timestamp_str": "2026-12-08 17:57:34"
+    },
+    {
+      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
+      "delivery": {
+        "forced": false,
+        "roots": [
+          ""
+        ]
+      },
+      "description": "Task 'thinking-core-gsearch-2026-12-08' completed successfully.",
+      "head": "753ec0a1cbfdc3deb47888e939b0cbe7298bef99",
+      "phase": "completed",
+      "phase_num": 5,
+      "status": "completed",
+      "task_id": "thinking-core-gsearch-2026-12-08",
+      "timestamp": 1796741854.89045,
+      "timestamp_str": "2026-12-08 17:57:34"
     }
   ],
   "version": 1
