@@ -1,40 +1,19 @@
 {
   "active_task": {
-    "active_phase": 4,
+    "active_phase": 5,
+    "completed_at": 1796724668.7842,
+    "completed_head": "bbea079a74808d15cb9ec05ed9d300d7dab3d003",
+    "completed_tree": "45ad7c8368b75dee9c36c13b02a4a2679820815e",
     "continuations": [],
     "last_phase": "verification",
     "lease_until": 1796731863.68788,
     "owner": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
     "started_by": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
-    "status": "in_progress",
+    "status": "completed",
     "task_id": "thinking-core-accuracy-search-2026-12-08",
     "updated_at": 1796724663.68788
   },
   "checkpoints": [
-    {
-      "agent": "antigravity",
-      "description": "[1/4] Wave 18 statistical rigor + LoRA plan approved: M1 Wilson/Newcombe 95% CIs + Bonferroni peeking guard + 3-way splits, M2 33 disjoint Rust tasks + JSONL --suite + powered Wave-0 baseline, M3 verified-trace self-play collector, M4 exact analytical GPU LoRA backprop + McNemar promotion gate.",
-      "files_affected": [],
-      "impact_assessment": {
-        "benefits": "Statistically powered coding+math eval with exact 95% CIs and zero train/val/test leakage, plus McNemar-gated LoRA training.",
-        "mitigation": "Guard zero marginals in Newcombe CI, use char-by-char JSONL parser, keep Train/Val/LockedTest strictly disjoint, verify CPU+ROCm+clippy+aikit check after each milestone.",
-        "risks": "Contract: zero-I/O Functional Core + state_machines.md 72-char headroom; Dependency: zero new crates; Concurrency: timed rustc subprocesses; State: Newcombe zero-marginal NaN guard + B=0 LoRA step-1 dynamics.",
-        "why": "Close all 4 statistical rigor gaps (coding power N>=25, 95% CIs, multi-wave peeking correction, automated McNemar promotion) and wire real GPU LoRA gradients."
-      },
-      "phase": "2",
-      "phase_num": 2,
-      "plan_digest": "89e60cc6cb8c2f3212e3bcdec538d0de55bfe9411e98aae6a28ee01edfdbcbdf",
-      "status": "in_progress",
-      "task_id": "thinking-core-v1",
-      "timestamp": 1796557334.73258,
-      "timestamp_str": "2026-12-06 14:42:14",
-      "workspaces": [
-        {
-          "name": "thinking-core",
-          "path": "projects/thinking-core"
-        }
-      ]
-    },
     {
       "agent": "antigravity",
       "description": "[milestone 2/4] Statistical rigor upgrade complete (M1+M2): Wilson/Newcombe 95% CIs, Bonferroni peeking guard, 3-way Train/Val/LockedTest splits, 33 disjoint Rust tasks, JSONL --suite loader, and live 55-task RX 9060 XT Wave-0 Validation baseline saved (math 18/30=60.0% CI [42.3%,75.4%], pairs 3/10, Rust 1/15=6.7% CI [1.2%,29.8%], pure --no-pld 82.58 tok/s). 123/123 Windows, 0 clippy warnings, 5/5 AIKit gates.",
@@ -402,6 +381,23 @@
       "task_id": "thinking-core-accuracy-search-2026-12-08",
       "timestamp": 1796724663.68788,
       "timestamp_str": "2026-12-08 13:11:03"
+    },
+    {
+      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
+      "delivery": {
+        "forced": false,
+        "roots": [
+          ""
+        ]
+      },
+      "description": "Task 'thinking-core-accuracy-search-2026-12-08' completed successfully.",
+      "head": "bbea079a74808d15cb9ec05ed9d300d7dab3d003",
+      "phase": "completed",
+      "phase_num": 5,
+      "status": "completed",
+      "task_id": "thinking-core-accuracy-search-2026-12-08",
+      "timestamp": 1796724668.7842,
+      "timestamp_str": "2026-12-08 13:11:08"
     }
   ],
   "version": 1
