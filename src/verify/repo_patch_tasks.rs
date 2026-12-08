@@ -185,7 +185,7 @@ impl RepoPatchTask {
             .map(|(_, c)| c.as_str())
             .unwrap_or("");
         format!(
-            "The Rust crate below fails its test suite after a regression. The failing report test is:\n\n--- tests/report.rs ---\n{test}\n\nFix the bug in src/lib.rs. Reply with only the unified diff, in exactly this format and nothing else (no prose, no code fences):\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,1 +1,1 @@\n-old line\n+new line\nEach hunk must quote the real context and changed lines, and must modify only src/lib.rs.\n\n--- src/lib.rs ---\n{lib}",
+            "The Rust crate below fails its test suite after a regression. The failing report test is:\n\n--- tests/report.rs ---\n{test}\n\nFix the bug in src/lib.rs. Reply with exactly two lines and nothing else:\nOLD: <the exact buggy line copied verbatim from src/lib.rs, including indentation; never quote the report test>\nNEW: <the corrected replacement line>\n\n--- src/lib.rs ---\n{lib}",
             test = visible_test_source(self),
             lib = lib
         )

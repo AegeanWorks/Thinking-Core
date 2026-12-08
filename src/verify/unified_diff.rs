@@ -127,6 +127,59 @@ fn parse_range(text: &str) -> Result<(usize, usize), String> {
     Ok((start, len))
 }
 
+/// Builds a one-line hunk from an exact `OLD:` / `NEW:` pair (or a bare `-line` / `+line`
+/// pair) by locating the old line in `target`. The old line must match exactly once.
+pub fn parse_line_pair(text: &str, target: &str, path: &str) -> Result<FileDiff, String> {
+    let mut old = None;
+    let mut new = None;
+    let mut minus = None;
+    let mut plus = None;
+    for line in text.lines() {
+        let lead = line.trim_start();
+        if let Some(rest) = lead.strip_prefix("OLD:") {
+            old = Some(rest.strip_prefix(' ').unwrap_or(rest).to_string());
+        } else if let Some(rest) = lead.strip_prefix("NEW:") {
+            new = Some(rest.strip_prefix(' ').unwrap_or(rest).to_string());
+        } else if let Some(rest) = line.strip_prefix('-') {
+            if !line.starts_with("--- ") {
+                minus = Some(rest.to_string());
+            }
+        } else if let Some(rest) = line.strip_prefix('+') {
+            if !line.starts_with("+++ ") {
+                plus = Some(rest.to_string());
+            }
+        }
+    }
+    let old = old.or(minus).ok_or("no OLD line or -line found")?;
+    let new = new.or(plus).ok_or("no NEW line or +line found")?;
+    if old == new {
+        return Err("OLD and NEW are identical".to_string());
+    }
+    let matches: Vec<usize> = target
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| *line == old)
+        .map(|(i, _)| i)
+        .collect();
+    match matches.len() {
+        0 => Err(format!("OLD line not found verbatim in {path}: {old:?}")),
+        1 => {
+            let idx = matches[0];
+            Ok(FileDiff {
+                path: path.to_string(),
+                hunks: vec![Hunk {
+                    old_start: idx + 1,
+                    old_len: 1,
+                    new_start: idx + 1,
+                    new_len: 1,
+                    lines: vec![format!("-{old}"), format!("+{new}")],
+                }],
+            })
+        }
+        n => Err(format!("OLD line is ambiguous ({n} matches) in {path}")),
+    }
+}
+
 /// Applies parsed diffs to an in-memory file map. Every touched line must match exactly.
 pub fn apply_unified_diff(
     files: &[(String, String)],
@@ -241,6 +294,21 @@ mod tests {
         assert!(apply_unified_diff(&files(), &parse_unified_diff(stale).unwrap()).is_err());
         let unknown = "--- a/src/nope.rs\n+++ b/src/nope.rs\n@@ -1 +1 @@\n-x\n+y\n";
         assert!(apply_unified_diff(&files(), &parse_unified_diff(unknown).unwrap()).is_err());
+    }
+
+    #[test]
+    fn line_pair_builds_a_hunk_only_for_a_unique_exact_line() {
+        let target = "fn a() {}\nfn b() {}\nfn c() {}\n";
+        let diff = parse_line_pair("OLD: fn b() {}\nNEW: fn b() { 4 }", target, "src/lib.rs")
+            .expect("unique line");
+        assert_eq!(diff.hunks[0].old_start, 2);
+        let out = apply_unified_diff(&files(), &[diff]).expect("apply");
+        assert!(out[0].1.contains("fn b() { 4 }"));
+        assert!(parse_line_pair("OLD: nope\nNEW: x", target, "src/lib.rs").is_err());
+        let dup = "fn a() {}\nfn a() {}\n";
+        assert!(parse_line_pair("OLD: fn a() {}\nNEW: x", dup, "src/lib.rs").is_err());
+        let bare = parse_line_pair("-fn c() {}\n+fn c() { 9 }", target, "src/lib.rs");
+        assert!(bare.is_ok());
     }
 
     #[test]

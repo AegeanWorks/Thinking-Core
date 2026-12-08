@@ -361,7 +361,9 @@ pub fn verify_repo_patch_sandboxed(
     use crate::verify::repo_patch_tasks::{
         heck_snapshot, hidden_test_source, inject_bug, visible_test_source,
     };
-    use crate::verify::unified_diff::{apply_unified_diff, extract_diff_text, parse_unified_diff};
+    use crate::verify::unified_diff::{
+        apply_unified_diff, extract_diff_text, parse_line_pair, parse_unified_diff,
+    };
     let t0 = Instant::now();
     let fail = |msg: String| VerificationResult {
         passed: false,
@@ -369,12 +371,25 @@ pub fn verify_repo_patch_sandboxed(
         elapsed_ms: t0.elapsed().as_millis() as u64,
         diagnostics: msg,
     };
+    let mut files = heck_snapshot();
+    if !inject_bug(&mut files, task.bug) {
+        return fail(format!("unknown bug id {}", task.bug));
+    }
     let diff_text = extract_diff_text(response);
-    let diffs = match parse_unified_diff(&diff_text) {
-        Ok(d) if !d.is_empty() => d,
-        Ok(_) => return fail("no unified diff found".to_string()),
-        Err(e) => return fail(format!("diff parse failed: {e}")),
-    };
+    let mut diffs = parse_unified_diff(&diff_text).unwrap_or_default();
+    if diffs.is_empty() {
+        // Scaffold: accept an exact OLD/NEW line pair and construct the hunk here, so the
+        // task measures finding the fix rather than reproducing diff context.
+        let lib = files
+            .iter()
+            .find(|(p, _)| p == "src/lib.rs")
+            .map(|(_, c)| c.as_str())
+            .unwrap_or("");
+        match parse_line_pair(response, lib, "src/lib.rs") {
+            Ok(d) => diffs = vec![d],
+            Err(e) => return fail(format!("no unified diff or OLD/NEW pair: {e}")),
+        }
+    }
     if diffs.len() != 1 || diffs[0].path != "src/lib.rs" {
         return fail(format!(
             "diff must touch only src/lib.rs, got {:?}",
@@ -388,10 +403,6 @@ pub fn verify_repo_patch_sandboxed(
                 return fail("diff may not modify test code".to_string());
             }
         }
-    }
-    let mut files = heck_snapshot();
-    if !inject_bug(&mut files, task.bug) {
-        return fail(format!("unknown bug id {}", task.bug));
     }
     let patched = match apply_unified_diff(&files, &diffs) {
         Ok(f) => f,

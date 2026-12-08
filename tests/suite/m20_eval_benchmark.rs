@@ -96,17 +96,24 @@ fn repo_patch_verifier_accepts_the_reference_fix_and_rejects_a_missing_diff() {
     let task = &repo_patch_tasks()[0];
     let mut files = heck_snapshot();
     assert!(inject_bug(&mut files, task.bug));
-    let lib = &files.iter().find(|(p, _)| p == "src/lib.rs").unwrap().1;
-    let (_, from, to) = bug_mutations().into_iter().find(|(id, _, _)| *id == task.bug).unwrap();
-    let line_no = lib.lines().position(|l| l.contains(to)).expect("buggy line") + 1;
-    let buggy = lib.lines().nth(line_no - 1).unwrap();
+    let lib = files.iter().find(|(p, _)| p == "src/lib.rs").unwrap().1.clone();
+    let (_, from, to) = bug_mutations()
+        .into_iter()
+        .find(|(id, _, _)| *id == task.bug)
+        .unwrap();
+    let buggy = lib
+        .lines()
+        .find(|l| l.contains(to))
+        .expect("buggy line")
+        .to_string();
     let fixed = buggy.replace(to, from);
-    let diff = format!("--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -{line_no},1 +{line_no},1 @@\n-{buggy}\n+{fixed}\n");
-    let ok = verify_repo_patch_sandboxed(&diff, task);
-    assert!(ok.passed, "reference fix must pass: {}", ok.diagnostics);
+    let response = format!("OLD: {buggy}\nNEW: {fixed}");
+    let ok = verify_repo_patch_sandboxed(&response, task);
+    assert!(ok.passed, "OLD/NEW reference fix must pass: {}", ok.diagnostics);
     let empty = verify_repo_patch_sandboxed("I could not fix it.", task);
     assert!(!empty.passed);
 }
+
 #[test]
 fn first_test_module_keeps_the_complete_module_and_drops_trailing_junk() {
     use thinking_core::verify::test_author::first_test_module;
