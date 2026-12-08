@@ -120,6 +120,20 @@ one Python task lost, canary KL 0.0327. **LockedTest confirms it: 104 -> 109 / 2
 state (`v4/wave33_experts.tc`). This is the first confirmed gain since wave 14 and it
 comes from combining rejected deltas, not from a longer training run.
 
+## Additive growth (first experiment)
+
+`GatedExpertBank.additive` sums every unmasked slot with weight 1. Tests prove a one-slot
+bank is bit-identical to top-k gating and a newly spawned zero-B slot is exactly neutral at
+birth (ADR-004). GPU inference of multi-slot banks already works through the existing CPU
+delta fallback, so additive evaluation needed no backend change.
+
+A first additive experiment trained a fresh rank-16 slot from the **base** model on 62 new
+self-play traces (alone: 9 improve / 35 regress against W14) and summed it with wave33
+exactly through a rank-1 zero base (rank 49). The sum scored **121/241**, losing
+`proc-math-50002` and `proc-math-50026`: a slot learned out of context is strong enough to
+damage the fused state. The remaining milestone is in-context training of the new slot
+(multi-slot trainer + persisted mode), not adding a base-trained delta.
+
 ## Rank compaction
 
 `compact-experts` truncates a fused delta with QR(A) plus a one-sided Jacobi SVD of R*B
