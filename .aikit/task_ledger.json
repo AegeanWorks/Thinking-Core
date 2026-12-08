@@ -1,36 +1,22 @@
 {
   "active_task": {
-    "active_phase": 5,
-    "completed_at": 1796754246.91725,
-    "completed_head": "97b3b8553195e6e55598829844c89156b2f7034b",
-    "completed_tree": "8d827447a104f387cbbe13687634a1aa13e5f0a5",
+    "active_phase": 2,
     "continuations": [],
-    "last_phase": "delivery",
-    "lease_until": 1796761435.04641,
+    "impact_assessment": {
+      "benefits": "Validates the promotion rule on a live candidate and either adopts a measured gain or documents a clean rejection.",
+      "mitigation": "Gate against wave33 baselines on both internal splits and GSM8K, save candidates separately, and only overwrite adopted baselines after all gates pass",
+      "risks": "contract: no public API change; dependency: none new; concurrency: GPU runs are serial; state: checkpoints are written to new files only, adopted wave33 stays untouched",
+      "why": "The objective is continuous improvement, and the previous task closed with the benchmark built but no new candidate screened by its own promotion rule; this task exercises the rule end to end."
+    },
+    "last_phase": "planning",
+    "lease_until": 1796761563.00895,
     "owner": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
     "started_by": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
-    "status": "completed",
-    "task_id": "thinking-core-bench-v2-2026-12-08",
-    "updated_at": 1796754235.04641
+    "status": "in_progress",
+    "task_id": "thinking-core-wave34-2026-12-08",
+    "updated_at": 1796754363.00895
   },
   "checkpoints": [
-    {
-      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
-      "delivery": {
-        "forced": false,
-        "roots": [
-          ""
-        ]
-      },
-      "description": "Task 'thinking-core-growth-search2-2026-12-08' completed successfully.",
-      "head": "88913c2675cfc306c1fb8f55ec8d9fde5404d91d",
-      "phase": "completed",
-      "phase_num": 5,
-      "status": "completed",
-      "task_id": "thinking-core-growth-search2-2026-12-08",
-      "timestamp": 1796740262.60293,
-      "timestamp_str": "2026-12-08 17:31:02"
-    },
     {
       "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
       "description": "[1/2] Fresh self-play search from wave33: four independent candidates with distinct train-offsets (21k-24k), task mixes (math-heavy, code-heavy, context-heavy, mixed) and budgets (6-8 steps, lr 3e-5..5e-5), each evaluated on 241 Validation against baseline_123. The top two by improve-minus-regress are then fused 50/50 exactly and re-evaluated, and any state above 123 is LockedTest-confirmed against baseline_109_locked before adoption",
@@ -363,6 +349,30 @@
       "task_id": "thinking-core-bench-v2-2026-12-08",
       "timestamp": 1796754246.91725,
       "timestamp_str": "2026-12-08 21:24:06"
+    },
+    {
+      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
+      "description": "[1/4] Plan: advance the expert program past wave33 using the new benchmark-v2 promotion rule. M1 run two accuracy-aligned search waves from wave33 with LockedTest confirmation and a GSM8K no-regression gate against the wave33 baseline, saving every candidate checkpoint. M2 screen the best internal candidate on the six v2 categories plus HumanEval-164. M3 apply the category gate (--compare-categories vs wave33 outcomes) and adopt only if internal Validation improves, LockedTest confirms, no external regression, and no category drops beyond its baseline 95% CI. M4 record measured results, update plateau docs and checkpoint.",
+      "files_affected": [],
+      "handoff": {
+        "evidence": "v4/wave33_experts.tc, gsm8k200_wave33.tsv, baseline_109_locked.tsv",
+        "next": "run M1 search waves from wave33",
+        "open": "candidate quality unknown",
+        "state": "plan created"
+      },
+      "impact_assessment": {
+        "benefits": "Validates the promotion rule on a live candidate and either adopts a measured gain or documents a clean rejection.",
+        "mitigation": "Gate against wave33 baselines on both internal splits and GSM8K, save candidates separately, and only overwrite adopted baselines after all gates pass",
+        "risks": "contract: no public API change; dependency: none new; concurrency: GPU runs are serial; state: checkpoints are written to new files only, adopted wave33 stays untouched",
+        "why": "The objective is continuous improvement, and the previous task closed with the benchmark built but no new candidate screened by its own promotion rule; this task exercises the rule end to end."
+      },
+      "phase": "planning",
+      "phase_num": 2,
+      "plan_digest": "96d21242b6309c5dea1d172a09cec6425f26e310f5a98b453953755b6328d134",
+      "status": "in_progress",
+      "task_id": "thinking-core-wave34-2026-12-08",
+      "timestamp": 1796754363.00895,
+      "timestamp_str": "2026-12-08 21:26:03"
     }
   ],
   "version": 1
