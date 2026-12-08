@@ -1,37 +1,22 @@
 {
   "active_task": {
-    "active_phase": 5,
-    "completed_at": 1796756922.96703,
-    "completed_head": "52619a7452d6c1010f281eb85c9d53dfe62a8a3f",
-    "completed_tree": "67809fdadc747a93e9e5e50efe2d42cec302b908",
+    "active_phase": 2,
     "continuations": [],
-    "last_phase": "delivery",
-    "lease_until": 1796764115.03141,
+    "impact_assessment": {
+      "benefits": "Produces a non-zero, deterministic capability measure from the same generations without weakening the full-fix gate.",
+      "mitigation": "Localization requires an exact unique match with the injected buggy line; near-misses stay failures, and the full-fix verifier is unchanged.",
+      "risks": "contract: eval outcomes gain loc-* ids; dependency: none new; concurrency: GPU runs serial; state: new outcomes only, adopted checkpoints untouched",
+      "why": "The full-fix category is at 0/40 because the model cannot localize the bug; scoring localization separately turns a binary floor into a graded signal that a trainer or scaffold can target."
+    },
+    "last_phase": "planning",
+    "lease_until": 1796764156.66908,
     "owner": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
     "started_by": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
-    "status": "completed",
-    "task_id": "thinking-core-repopatch-scaffold-2026-12-08",
-    "updated_at": 1796756915.03141
+    "status": "in_progress",
+    "task_id": "thinking-core-localization-2026-12-08",
+    "updated_at": 1796756956.66908
   },
   "checkpoints": [
-    {
-      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
-      "checklists": "passed",
-      "description": "[2/2] HumanEval cross-check complete. Added a python external-suite kind reusing the sandboxed polyglot verifier (parser test included), converted all 164 HumanEval tasks with their test harness and entry-point check, and evaluated base, wave14 and wave33 under identical Q4 decoding: base 62/164 (37.8%), wave14 57 (34.8%), wave33 54 (32.9%). Together with GSM8K (148/146/143) the external decline is consistent and general: the internal 92->123 gain costs 2-13 tasks across two public benchmarks. This is suite overfitting, not capability growth. 153 tests, clippy clean, 6/6 gates",
-      "files_affected": [],
-      "handoff": {
-        "evidence": "v4/he_base|wave14|wave33 logs and TSVs, docs/self_improve_plateau.md",
-        "next": "include GSM8K/HumanEval in the acceptance gate or train on external data so internal gains cannot trade general capability",
-        "open": "no external gain from the expert program",
-        "state": "external decline confirmed on two suites"
-      },
-      "phase": "verification",
-      "phase_num": 4,
-      "status": "in_progress",
-      "task_id": "thinking-core-humaneval-2026-12-08",
-      "timestamp": 1796746678.05205,
-      "timestamp_str": "2026-12-08 19:17:58"
-    },
     {
       "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
       "delivery": {
@@ -376,6 +361,30 @@
       "task_id": "thinking-core-repopatch-scaffold-2026-12-08",
       "timestamp": 1796756922.96703,
       "timestamp_str": "2026-12-08 22:08:42"
+    },
+    {
+      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
+      "description": "[1/3] Plan: make repo-patch localization measurable. Add a loc-* outcome beside every patch-* task that passes when the model quotes the exact injected buggy line (OLD line or diff removed line), independently of whether the fix applies. Classify it as repo_localize, unit-test the exact/ambiguous/wrong cases, then re-measure base/wave14/wave33 and re-baseline the v2 card.",
+      "files_affected": [],
+      "handoff": {
+        "evidence": "v4/m4b_*.log",
+        "next": "implement buggy_line and verify_localization, then measure",
+        "open": "whether the model ever quotes the exact line",
+        "state": "plan created"
+      },
+      "impact_assessment": {
+        "benefits": "Produces a non-zero, deterministic capability measure from the same generations without weakening the full-fix gate.",
+        "mitigation": "Localization requires an exact unique match with the injected buggy line; near-misses stay failures, and the full-fix verifier is unchanged.",
+        "risks": "contract: eval outcomes gain loc-* ids; dependency: none new; concurrency: GPU runs serial; state: new outcomes only, adopted checkpoints untouched",
+        "why": "The full-fix category is at 0/40 because the model cannot localize the bug; scoring localization separately turns a binary floor into a graded signal that a trainer or scaffold can target."
+      },
+      "phase": "planning",
+      "phase_num": 2,
+      "plan_digest": "02753639ab9a8455e8279d415a0f4fb64698a8a71374308aba3d6031fa218fd9",
+      "status": "in_progress",
+      "task_id": "thinking-core-localization-2026-12-08",
+      "timestamp": 1796756956.66908,
+      "timestamp_str": "2026-12-08 22:09:16"
     }
   ],
   "version": 1
