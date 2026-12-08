@@ -132,7 +132,11 @@ every rank below 32 discards. Compaction cannot unlock another fusion. However, 
 adopted rank-32 state can still fuse once with a rank-16 candidate (rank 48) without any
 compaction. Small weights of the near-neutral d1 into it score 122 (0.10) and 121 (0.15),
 so even a 10% move away from the adopted point loses a task: the 123 optimum is sharp in
-weight space as well as in rank. No tested state beats it.
+weight space as well as in rank. A fresh self-play candidate from a new seed mix
+(`--train-offset 9000`) was also negative alone (5 improve / 12 regress), and fusing it
+into the best at 0.05 and 0.10 both land back at 123/241 with a different task mix
+(coding 41/40, reasoning 45/46): the total has plateaued at 123. No tested state beats the
+adopted `wave33_experts.tc` (123/241 Validation, 109/240 LockedTest).
 
 ## Pre-14 wave inventory
 
