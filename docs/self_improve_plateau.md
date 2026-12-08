@@ -1,0 +1,81 @@
+# Self-Improvement Plateau: Measured Diagnosis (2026-12-08)
+
+This note records why the GPU self-improvement loop stopped promoting between waves 17
+and 32, what controlled experiments showed, and which levers remain. It is a measurement
+record, not a benchmark claim: all numbers are internal, single-run greedy evaluations on
+the frozen 241-task Validation suite with SmolLM3-3B Q4 on one RX 9060 XT 16 GB.
+
+## Method
+
+Every wave starts from `wave14_experts.tc` (the last accepted expert checkpoint) and is
+compared with `wave14_241.tsv` (120/241) by the Bonferroni-adjusted exact McNemar gate:
+promote on a significant improvement, or on net gain `improve - regress >= 2` with
+`regress <= 3` inside the Wave-0 KL budget (0.05).
+
+Per-wave candidate outcomes were aligned by task ID against the accepted baseline and
+split into improve / regress / net.
+
+## Plateau
+
+Waves 17-32 (16 attempts) changed only 1-31 of 241 tasks; net was -11..0 and never
+positive enough to promote:
+
+| wave | changed | net | wave | changed | net |
+|---|---|---|---|---|---|
+| 17 | 12 | 0 | 25 | 7 | -1 |
+| 18 | 27 | -9 | 26 | 9 | -3 |
+| 19 | 9 | -1 | 27 | 1 | -1 |
+| 20 | 31 | -11 | 28 | 5 | -1 |
+| 21 | 8 | -2 | 29 | 2 | -2 |
+| 22 | 11 | -1 | 30 | 9 | -1 |
+| 23 | 11 | -1 | 31 | 14 | -4 |
+| 24 | 13 | -5 | 32 | 6 | 0 |
+
+The 6-step, 1-layer default is behaviorally tiny; the 8-step, 4-layer wave 19 improved
+train NLL 2.0615 -> 1.9193 yet still netted 0 on Validation.
+
+## Controlled experiments
+
+All runs reuse the same 128 verified traces (`wave32_traces.tsv`) unless noted, start
+from `wave14_experts.tc`, and differ only in the listed settings.
+
+| run | settings | train NLL | canary KL | improve / regress | net | math |
+|---|---|---|---|---|---|---|
+| wave 32 | 6 steps, 1 layer, lr 5e-5, 3 cycles | 2.2614 -> 2.2633 | 0.0073 | 3 / 3 (final cycle) | 0 | 21/30 |
+| A | 40 steps, 4 layers, lr 1e-4 | 2.2614 -> 2.4962 | **0.7548** | not evaluated (KL fast-fail) | - | - |
+| B | 12 steps, 4 layers, lr 6e-5 | 2.2614 -> 2.2033 | 0.0260 | 12 / 19 | -7 | 16/30 |
+| D | B + verifier-checked parity solutions for bare math targets | 2.4857 -> 2.4452 | 0.0225 | 8 / 17 | -9 | 16/30 |
+| E | B with all math traces removed from the batch | 2.3701 -> 2.3399 | 0.0233 | 8 / 16 | -8 | 18/30 |
+
+Findings:
+
+1. The update budget is not simply "too small". 40 steps at lr 1e-4 diverges (KL 0.75),
+   and 12 steps already maximise train NLL gains while regressing held-out accuracy.
+2. The 12-step regressions are concentrated in math (21 -> 16; 8 regressions) and Rust
+   (2 -> 0), while context and counterfactual pairs stay flat or gain one.
+3. Math regressions are **not caused by math supervision**: run E removed every math
+   trace and still lost 3 math tasks, while run D taught derivations and still lost 5.
+   Different runs flip different math tasks (B and D share only 12 differing outcomes in
+   total), i.e. the model sits on a brittle decision boundary and any LoRA step moves it.
+4. NLL on the training batch is therefore not aligned with task-level accuracy at this
+   scale: the loop optimises what it measures, and what it measures is not the gate.
+
+## What the fix does
+
+Unsolved Train math puzzles used to store a bare integer as `winning_reply` (32 of 128
+wave-32 traces, 34 of 95 pooled math traces). `math_logic::procedural_reference_solution`
+now builds a parity derivation, re-counts it against `exact_answer`, and `self_play` uses
+it for that family. The A/B (B vs D) shows no aggregate accuracy change at 12 steps; the
+value is that hard-example supervision no longer teaches "blurt a number", and every
+generated target is re-verified before it can enter the replay buffer.
+
+## Open levers
+
+1. **Accuracy-aligned search.** Accept expert deltas by verified accuracy (the daemon
+   micro-wave policy) instead of NLL/CPO gradients, so the optimised signal is the gate.
+2. **Capacity growth.** The LoRA loop overwrites one rank-16 slot per bank and never
+   trains the router, so `spawn_zero_init_expert_slot_top_half` cannot add usable
+   capacity; training a new slot plus its router bias would make growth additive.
+3. **Eval batched decode after training.** Self-improve evaluations frequently run at
+   b=2..19 after a 4-layer training call (wave 32 ran at b=32), roughly tripling eval
+   time; free-VRAM accounting after the trainer should be instrumented and fixed.
