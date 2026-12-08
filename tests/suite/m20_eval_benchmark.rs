@@ -10,6 +10,17 @@ use thinking_core::verify::rust_code::{
 };
 
 #[test]
+fn external_python_tasks_require_a_harness() {
+    use thinking_core::eval::benchmark::{parse_external_suite_jsonl, ExternalTaskKind};
+    let ok = r#"{"id":"he-0","kind":"python","prompt":"def f(): ...","harness":"check(f)"}"#;
+    let tasks = parse_external_suite_jsonl(ok).unwrap();
+    assert_eq!(tasks[0].kind, ExternalTaskKind::Python);
+    assert_eq!(tasks[0].harness.as_deref(), Some("check(f)"));
+    let missing = r#"{"id":"he-1","kind":"python","prompt":"def f(): ..."}"#;
+    assert!(parse_external_suite_jsonl(missing).is_err());
+}
+
+#[test]
 fn batched_kv_ceiling_tracks_the_generation_budget() {
     // Default 256-token generation: room for a 768-token common prompt (~95% of Validation).
     assert_eq!(batched_seq_ceiling(256), 1024);

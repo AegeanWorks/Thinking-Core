@@ -569,7 +569,7 @@ pub mod rocm_eval {
     use crate::shell::gpu_train::restore_experts;
     use crate::shell::model_loader::{load_gpu_resident, load_tokenizer_from_dir, GpuQuantMode};
     use crate::verify::mini_repo::mini_repo_tasks_for_split;
-    use crate::verify::polyglot_code::polyglot_tasks_for_split;
+    use crate::verify::polyglot_code::{polyglot_tasks_for_split, PolyglotLang};
     use crate::verify::rust_code::rust_tasks_for_split;
 
     use super::{
@@ -1508,6 +1508,14 @@ pub mod rocm_eval {
                         let ver = verify_rust_code_sandboxed(&resp, task.harness.as_deref().unwrap_or(""));
                         (ver.passed, ver.diagnostics)
                     }
+                    ExternalTaskKind::Python => {
+                        let ver = verify_polyglot_code_sandboxed(
+                            &resp,
+                            PolyglotLang::Python,
+                            task.harness.as_deref().unwrap_or(""),
+                        );
+                        (ver.passed, ver.diagnostics)
+                    }
                 };
                 outcomes.push((task.id.clone(), ok));
                 if ok {
@@ -1591,6 +1599,22 @@ pub mod rocm_eval {
                             failures.push(EvalFailure {
                                 task_id: task.id.clone(),
                                 category: "ext_rust",
+                                diagnostics: ver.diagnostics,
+                            });
+                        }
+                    }
+                    ExternalTaskKind::Python => {
+                        code_total += 1;
+                        let harness = task.harness.as_deref().unwrap_or("");
+                        let ver =
+                            verify_polyglot_code_sandboxed(&resp, PolyglotLang::Python, harness);
+                        outcomes.push((task.id.clone(), ver.passed));
+                        if ver.passed {
+                            code_passed += 1;
+                        } else {
+                            failures.push(EvalFailure {
+                                task_id: task.id.clone(),
+                                category: "ext_python",
                                 diagnostics: ver.diagnostics,
                             });
                         }

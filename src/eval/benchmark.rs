@@ -1069,6 +1069,8 @@ pub enum ExternalTaskKind {
     Math,
     Exact,
     Rust,
+    /// HumanEval/MBPP-style Python: run the response plus a test harness in the Python sandbox.
+    Python,
 }
 
 /// One external benchmark task loaded from JSONL (supports GSM8K, HumanEval-Rust, custom domains).
@@ -1217,9 +1219,10 @@ pub fn parse_external_suite_jsonl(text: &str) -> Result<Vec<ExternalSuiteTask>, 
             "math" => ExternalTaskKind::Math,
             "exact" => ExternalTaskKind::Exact,
             "rust" => ExternalTaskKind::Rust,
+            "python" => ExternalTaskKind::Python,
             other => {
                 return Err(format!(
-                    "JSONL suite line {} has unknown kind '{other}' (expected math|exact|rust).",
+                    "JSONL suite line {} has unknown kind '{other}' (expected math|exact|rust|python).",
                     idx + 1
                 ));
             }
@@ -1249,6 +1252,14 @@ pub fn parse_external_suite_jsonl(text: &str) -> Result<Vec<ExternalSuiteTask>, 
                 if harness.as_deref().unwrap_or("").trim().is_empty() {
                     return Err(format!(
                         "JSONL suite line {} (rust task '{id}') requires a non-empty 'harness' field.",
+                        idx + 1
+                    ));
+                }
+            }
+            ExternalTaskKind::Python => {
+                if harness.as_deref().unwrap_or("").trim().is_empty() {
+                    return Err(format!(
+                        "JSONL suite line {} (python task '{id}') requires a non-empty 'harness' field.",
                         idx + 1
                     ));
                 }
