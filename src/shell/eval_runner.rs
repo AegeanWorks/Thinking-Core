@@ -585,6 +585,8 @@ pub mod rocm_eval {
         pub split: EvalSplit,
         pub think: bool,
         pub math_count: usize,
+        /// Benchmark-v2 natural-language math tasks (separate ids nlm-*, exact integers).
+        pub nl_math_count: usize,
         pub reasoning_count: usize,
         pub pair_count: usize,
         pub code_count: usize,
@@ -936,6 +938,15 @@ pub mod rocm_eval {
         gpu.release_scratch();
         let mut caches = model.new_gpu_kv_caches(max_seq)?;
         let mut ws = GpuWorkspace::allocate(&model.config, 512)?;
+        let nlmath = crate::verify::nl_math::nl_math_tasks(
+            opts.nl_math_count,
+            match opts.split {
+                EvalSplit::Train => 50_000,
+                EvalSplit::Validation => 60_000,
+                EvalSplit::LockedTest => 70_000,
+                EvalSplit::AllHeldOut => 60_000,
+            },
+        );
         let std_pool_len = opts
             .math_count
             .saturating_add(opts.reasoning_count)
@@ -943,7 +954,8 @@ pub mod rocm_eval {
             .saturating_add(opts.code_count)
             .saturating_add(opts.polyglot_count)
             .saturating_add(opts.repo_count)
-            .saturating_add(opts.repo_proc_count);
+            .saturating_add(opts.repo_proc_count)
+            .saturating_add(nlmath.len());
         let short_pool_len = opts.context_count.saturating_add(anvil_tasks.len());
         let mut puzzles = math_puzzles_for_split(opts.split, opts.math_count);
         if opts.reasoning_count > 0 {
@@ -990,6 +1002,7 @@ pub mod rocm_eval {
             .chain(repo_tasks.iter().map(|t| t.prompt))
             .chain(context_tasks.iter().map(|t| t.prompt.as_str()))
             .chain(anvil_tasks.iter().map(|t| t.prompt.as_str()))
+            .chain(nlmath.iter().map(|t| t.prompt.as_str()))
             .map(|p| tok.encode(&format_smollm3_chat(None, p, opts.think)).len())
             .filter(|&len| len + opts.max_tokens + 16 <= 1536)
             .max()
@@ -1101,9 +1114,12 @@ pub mod rocm_eval {
             let n_poly = polyglot_tasks.len();
             let n_repo = repo_tasks.len();
             let mut std_prompts =
-                Vec::with_capacity(n_math + n_pair_prompts + n_rust + n_poly + n_repo);
+                Vec::with_capacity(n_math + n_pair_prompts + n_rust + n_poly + n_repo + nlmath.len());
             for p in &puzzles {
                 std_prompts.push(format_smollm3_chat(None, &p.task.prompt, opts.think));
+            }
+            for task in &nlmath {
+                std_prompts.push(format_smollm3_chat(None, &task.prompt, opts.think));
             }
             for (a, b) in &pairs {
                 std_prompts.push(format_smollm3_chat(None, &a.task.prompt, opts.think));
@@ -1138,6 +1154,25 @@ pub mod rocm_eval {
                     failures.push(EvalFailure {
                         task_id: p.task.id.clone(),
                         category: "math",
+                        diagnostics: ver.diagnostics,
+                    });
+                }
+            }
+
+            // 2b. Verify benchmark-v2 natural-language math (exact final integer).
+            let nl_res: Vec<_> = std_res.by_ref().take(nlmath.len()).collect();
+            for (task, (resp, n, s)) in nlmath.iter().zip(nl_res) {
+                total_toks += n;
+                total_secs += s;
+                if strip_think_block(&resp).is_none() {
+                    truncated_thoughts += 1;
+                }
+                let ver = verify_math_response(&resp, task.expected);
+                outcomes.push((task.id.clone(), ver.passed));
+                if !ver.passed {
+                    failures.push(EvalFailure {
+                        task_id: task.id.clone(),
+                        category: "nl_math",
                         diagnostics: ver.diagnostics,
                     });
                 }

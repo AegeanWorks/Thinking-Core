@@ -1,6 +1,7 @@
 pub mod actions;
 pub mod curriculum;
 pub mod math_logic;
+pub mod nl_math;
 pub mod mini_repo;
 pub mod patcher;
 pub mod polyglot_code;

@@ -10,6 +10,75 @@ use thinking_core::verify::rust_code::{
 };
 
 #[test]
+fn nl_math_generator_has_five_deterministic_templates_with_exact_answers() {
+    use thinking_core::verify::nl_math::{nl_math_task, nl_math_tasks};
+    let a = nl_math_task(123);
+    let b = nl_math_task(123);
+    assert_eq!(a, b, "generation must be deterministic");
+    let tasks = nl_math_tasks(50, 60_000);
+    assert_eq!(tasks.len(), 50);
+    let ids: std::collections::HashSet<_> = tasks.iter().map(|t| t.id.clone()).collect();
+    assert_eq!(ids.len(), 50, "task ids must be unique");
+    assert!(tasks.iter().all(|t| t.expected >= 0));
+    assert!(tasks.iter().all(|t| t.prompt.ends_with("End with the final integer.")));
+    let mut templates = std::collections::HashSet::new();
+    for t in &tasks {
+        let kind = if t.prompt.contains("pump") {
+            "rate"
+        } else if t.prompt.contains("carpet") {
+            "area"
+        } else if t.prompt.contains("jacket") {
+            "percent"
+        } else if t.prompt.contains("farmer") {
+            "totals"
+        } else if t.prompt.contains("train") {
+            "trip"
+        } else {
+            "unknown"
+        };
+        templates.insert(kind);
+    }
+    assert_eq!(templates.len(), 5, "all five templates must appear");
+}
+
+#[test]
+fn nl_math_prompts_do_not_overlap_the_parity_generator_or_each_other_by_eight_grams() {
+    use thinking_core::eval::manifest::contamination_hits;
+    use thinking_core::verify::math_logic::generate_procedural_puzzle;
+    use thinking_core::verify::nl_math::nl_math_tasks;
+    let parity: Vec<String> = (0..20u64)
+        .map(|s| generate_procedural_puzzle(s).task.prompt)
+        .collect();
+    let nl: Vec<String> = nl_math_tasks(20, 60_000).into_iter().map(|t| t.prompt).collect();
+    // Cross-generator phrasing overlap uses 8-grams; within a category the templates
+    // intentionally share boilerplate, so split integrity is exact-prompt equality.
+    let parity_hits = contamination_hits(&parity, &nl, 8);
+    if !parity_hits.is_empty() {
+        eprintln!(
+            "P8 {:?}\nA={}\nB={}",
+            parity_hits[0],
+            parity[parity_hits[0].1],
+            nl[parity_hits[0].0]
+        );
+    }
+    assert!(
+        parity_hits.is_empty(),
+        "nl-math must not share 8-grams with the parity generator"
+    );
+    let train: Vec<String> = nl_math_tasks(30, 50_000).into_iter().map(|t| t.prompt).collect();
+    let val: Vec<String> = nl_math_tasks(30, 60_000).into_iter().map(|t| t.prompt).collect();
+    assert!(
+        train.iter().all(|prompt| !val.contains(prompt)),
+        "train and validation prompts must not contain exact duplicates"
+    );
+    let mut seen = std::collections::HashSet::new();
+    assert!(
+        train.iter().chain(val.iter()).all(|p| seen.insert(p.clone())),
+        "all split prompts must be unique"
+    );
+}
+
+#[test]
 fn v2_manifest_is_consistent_and_ids_map_to_exactly_one_category() {
     use thinking_core::eval::manifest::{
         v2_category, v2_category_record, validate_v2_manifest, BENCHMARK_V2_CATEGORIES,

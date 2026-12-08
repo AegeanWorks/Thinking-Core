@@ -166,6 +166,25 @@ bypassing batched decode, and the batch cap ignored them. They now run through
 width; a 32-problem probe dropped from 89 s to 29 s with identical outcomes, making public
 benchmarks practical.
 
+## Benchmark v2 M2: natural-language math
+
+The first real-work category is live: five generator templates (rate x time, square-yard
+conversion, percentage discount, multi-step totals, trip minutes) with exact integer
+answers, split 40/30/30 over disjoint seed bands (50k/60k/70k), a SplitMix64 parameter
+stream to prevent cross-split collisions, and an 8-gram audit proving no phrasing overlap
+with the parity generator. On the 30-task Validation split, zero-shot at 256 tokens:
+
+| model state | nl-math Validation |
+|---|---|
+| raw SmolLM3-3B Q4 | 13/30 = 43.3% |
+| wave14 experts | 12/30 = 40.0% |
+| adopted wave33 | 13/30 = 43.3% |
+
+The experts are neutral on this unseen distribution: unlike the parity template (70% with
+wave14), natural-language math is hard for the 3B Q4 model and the internal delta neither
+helps nor hurts it. That is the expected shape for a category that is genuinely out of the
+training distribution.
+
 ## Fresh self-play sweep from wave33
 
 Four independent on-policy candidates were trained from the adopted 123 state with distinct
