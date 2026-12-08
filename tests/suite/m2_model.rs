@@ -23,6 +23,41 @@ fn bank_delta(bank: &GatedExpertBank, expert: usize) -> Vec<f32> {
 }
 
 #[test]
+fn additive_mode_is_bit_identical_for_one_slot_and_neutral_for_zero_birth() {
+    let b = CpuBackend;
+    let mut bank = GatedExpertBank::new(8, 6, 4, 1, 1);
+    let exp = &mut bank.experts[0];
+    for (j, v) in exp.a.data.iter_mut().enumerate() {
+        *v = ((j * 7) % 11) as f32 * 0.1 - 0.5;
+    }
+    for (j, v) in exp.b.data.iter_mut().enumerate() {
+        *v = ((j * 5) % 13) as f32 * 0.07 - 0.4;
+    }
+    let x = Tensor2D::seeded(3, 8, 5, 0.7);
+    let (routed, _) = bank.forward(&b, &x).unwrap();
+    let mut add = bank.clone();
+    add.set_additive(true);
+    let (additive, _) = add.forward(&b, &x).unwrap();
+    assert_eq!(routed.data, additive.data, "one-slot additive must match top-k gating");
+
+    let before = additive.data.clone();
+    add.spawn_zero_init("growth".to_string(), 7);
+    let (grown, _) = add.forward(&b, &x).unwrap();
+    assert_eq!(grown.data, before, "a zero-B growth slot must be exactly neutral at birth");
+
+    let last = add.experts.len() - 1;
+    for v in add.experts[last].b.data.iter_mut() {
+        *v = 0.5;
+    }
+    add.bump_revision();
+    let (live, _) = add.forward(&b, &x).unwrap();
+    assert!(
+        live.data.iter().zip(before.iter()).any(|(a, b)| a != b),
+        "the grown slot must contribute once its B is non-zero"
+    );
+}
+
+#[test]
 fn expert_rank_expansion_preserves_delta_and_seeds_new_directions() {
     let mut bank = GatedExpertBank::new(8, 6, 4, 1, 2);
     for (i, exp) in bank.experts.iter_mut().enumerate() {

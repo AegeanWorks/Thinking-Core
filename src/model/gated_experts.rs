@@ -29,6 +29,11 @@ pub struct GatedExpertBank {
     pub experts: Vec<LowRankExpert>,
     /// Optional masked slot for Tier 2 ablation non-interference checks.
     pub masked_slot: Option<usize>,
+    /// Additive growth mode: sum every unmasked slot with weight 1 instead of routing.
+    /// A newly spawned zero-B slot is then exactly output-neutral at birth and receives the
+    /// full gradient, so capacity can grow without the router hiding the new slot. For a
+    /// single-slot bank this is bit-identical to top-k gating (the only gate weight is 1).
+    pub additive: bool,
     /// Mutated whenever weights change; GPU mirrors rebuild when this moves.
     pub revision: u64,
     /// Cached result of scanning unmasked `b.data` for nonzero weights (O(1) hot-path check).
@@ -44,6 +49,7 @@ impl PartialEq for GatedExpertBank {
             && self.top_k == other.top_k
             && self.router_weight == other.router_weight
             && self.router_bias == other.router_bias
+            && self.additive == other.additive
             && self.experts == other.experts
             && self.masked_slot == other.masked_slot
     }
@@ -61,6 +67,7 @@ impl GatedExpertBank {
             router_bias: Vec::new(),
             experts: Vec::new(),
             masked_slot: None,
+            additive: false,
             revision: 0,
             b_nonzero: false,
         };
@@ -171,11 +178,20 @@ impl GatedExpertBank {
             router_bias,
             experts,
             masked_slot: None,
+            additive: false,
             revision,
             b_nonzero: false,
         };
         bank.b_nonzero = bank.recompute_nonzero_output();
         bank
+    }
+
+    /// Switches the bank between top-k routing and additive growth (see `additive`).
+    pub fn set_additive(&mut self, additive: bool) {
+        if self.additive != additive {
+            self.additive = additive;
+            self.bump_revision();
+        }
     }
 
     /// Returns `true` iff at least one unmasked expert has a non-zero output projection `b` (O(1) cached).
@@ -260,6 +276,7 @@ impl GatedExpertBank {
     }
 
     /// Computes router probabilities `[seq_len, num_slots]` and Top-K gated expert delta `[seq_len, out_dim]`.
+    #[allow(clippy::needless_range_loop)]
     pub fn forward<B: TensorBackend>(
         &mut self,
         backend: &B,
@@ -268,6 +285,35 @@ impl GatedExpertBank {
         let num_slots = self.experts.len();
         if num_slots == 0 {
             return Ok((Tensor2D::zeros(h.rows, self.out_dim), Tensor2D::zeros(h.rows, 0)));
+        }
+
+        if self.additive {
+            // Additive growth: every unmasked slot contributes with weight 1. A zero-B slot is
+            // exactly neutral at birth and trains with the full gradient, while a single-slot
+            // bank is bit-identical to top-k gating (the only gate weight there is 1).
+            let out_dim = self.out_dim;
+            let masked = self.masked_slot;
+            let mut delta = Tensor2D::zeros(h.rows, out_dim);
+            for slot in 0..num_slots {
+                if masked == Some(slot) {
+                    continue;
+                }
+                let exp = &mut self.experts[slot];
+                exp.meta.routing_hits = exp.meta.routing_hits.saturating_add(h.rows as u64);
+                for tok in 0..h.rows {
+                    let token_row = Tensor2D::new(
+                        1,
+                        h.cols,
+                        h.data[tok * h.cols..(tok + 1) * h.cols].to_vec(),
+                    )?;
+                    let hidden = backend.matmul(&token_row, &exp.a)?;
+                    let contrib = backend.matmul(&hidden, &exp.b)?;
+                    for c in 0..out_dim {
+                        delta.set(tok, c, delta.get(tok, c) + contrib.get(0, c));
+                    }
+                }
+            }
+            return Ok((delta, Tensor2D::zeros(h.rows, num_slots)));
         }
 
         let mut logits = backend.matmul(h, &self.router_weight)?;
