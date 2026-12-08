@@ -120,6 +120,20 @@ one Python task lost, canary KL 0.0327. **LockedTest confirms it: 104 -> 109 / 2
 state (`v4/wave33_experts.tc`). This is the first confirmed gain since wave 14 and it
 comes from combining rejected deltas, not from a longer training run.
 
+## Rank compaction
+
+`compact-experts` truncates a fused delta with QR(A) plus a one-sided Jacobi SVD of R*B
+(B' is derived as M^T U / sqrt(S), so no n x n V matrix is built). Compacting the adopted
+123 state at ranks 16, 24 and 28 all score **120/241**, losing exactly the same three tasks
+(`proc-math-50002`, `proc-reason-250021`, `val-cpp-count-vowels`). Ranks 30 and 31 also score 120 with the identical three losses, and an approximation test
+confirms the SVD itself is sound: a rank-4 delta compacted to rank 3 has a small relative
+error. The three fused gains therefore ride in the single weakest singular direction, which
+every rank below 32 discards. Compaction cannot unlock another fusion. However, the
+adopted rank-32 state can still fuse once with a rank-16 candidate (rank 48) without any
+compaction. Small weights of the near-neutral d1 into it score 122 (0.10) and 121 (0.15),
+so even a 10% move away from the adopted point loses a task: the 123 optimum is sharp in
+weight space as well as in rank. No tested state beats it.
+
 ## Pre-14 wave inventory
 
 Decoding every saved checkpoint's last-layer MLP `B` matrix shows waves 1-19 contain only
