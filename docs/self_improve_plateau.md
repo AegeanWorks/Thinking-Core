@@ -142,6 +142,24 @@ on the internal procedural families (parity counting, counterfactual pairs, cont
 and leave general grade-school arithmetic unchanged. Any publication must therefore frame the
 result as suite-internal, not as a general model improvement.
 
+### HumanEval cross-check
+
+A new `python` external-suite kind reuses the sandboxed Python verifier (response code plus
+the task's test harness and `check(entry_point)`). All 164 HumanEval tasks were evaluated
+zero-shot under the same decoded settings (512 tokens):
+
+| model state | HumanEval pass@1 |
+|---|---|
+| raw SmolLM3-3B Q4 | **62/164 = 37.8%** |
+| wave14 experts | 57/164 = 34.8% |
+| adopted wave33 fused | 54/164 = 32.9% |
+
+Combined with GSM8K (148 -> 146 -> 143), the external picture is consistent and general:
+the internal 92 -> 123 gain costs **2-13 tasks across two independent public benchmarks**,
+monotonically from base to wave14 to wave33. The loop's acceptance metric rewards the custom
+procedural families and selects against general math and coding. This is suite overfitting,
+not capability growth, and it must be the headline of any write-up.
+
 Harness finding: external suites were decoded **one task at a time** in their scoring loop,
 bypassing batched decode, and the batch cap ignored them. They now run through
 `generate_batch` with the cap counting external tasks and allocation retries halving the
