@@ -120,6 +120,22 @@ one Python task lost, canary KL 0.0327. **LockedTest confirms it: 104 -> 109 / 2
 state (`v4/wave33_experts.tc`). This is the first confirmed gain since wave 14 and it
 comes from combining rejected deltas, not from a longer training run.
 
+## Fresh self-play sweep from wave33
+
+Four independent on-policy candidates were trained from the adopted 123 state with distinct
+seeds, mixes and budgets, then ranked against `baseline_123`:
+
+| candidate | self-play mix | improve / regress | net |
+|---|---|---|---|
+| math | 12 math / 8 reasoning / 4 code / 4 context, offset 21k | 2 / 11 | -9 |
+| code | 2 math / 2 reasoning / 12 code / 8 polyglot / 6 repo, offset 22k | 4 / 14 | -10 |
+| context | 2 math / 4 code / 16 context, offset 23k | 3 / 12 | -9 |
+| mixed | 6/6/6/4/4/8 + 5 samples, offset 24k | 3 / 12 | -9 |
+
+A 50/50 exact fusion of the best two (mixed + context) scored **114/241**, losing 15 tasks
+against 123. Fresh on-policy data from the adopted state is therefore strongly negative at
+these budgets, and fusion cannot rescue it.
+
 ## Additive growth (first experiment)
 
 `GatedExpertBank.additive` sums every unmasked slot with weight 1. Tests prove a one-slot
