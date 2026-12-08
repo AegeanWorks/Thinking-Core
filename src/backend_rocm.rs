@@ -2779,6 +2779,23 @@ impl GpuResidentModel {
         Ok(self.top_half_expert_slots())
     }
 
+    /// Expands every top-half expert bank to `new_rank`, preserving each output delta exactly.
+    ///
+    /// Used for capacity growth: the accepted delta is embedded in the first `rank` columns/
+    /// rows, new `A` columns are seeded at the slot scale and new `B` rows stay zero, so the
+    /// model output at birth is bit-identical while the extra directions become trainable.
+    pub fn expand_top_half_expert_rank(&mut self, new_rank: usize) -> Result<usize, String> {
+        let split = self.blocks.len() / 2;
+        for block in self.blocks.iter_mut().skip(split) {
+            let base = (block.layer_idx as u64 + 1) * 1009;
+            block.q_experts.expand_rank(new_rank, base + 1)?;
+            block.o_experts.expand_rank(new_rank, base + 2)?;
+            block.mlp_experts.expand_rank(new_rank, base + 3)?;
+            block.gpu_experts = GpuBlockExpertCache::default();
+        }
+        Ok(self.top_half_expert_slots())
+    }
+
     /// Trims top-half GPU expert banks back to `target_slots` on daemon `ROLLBACK`.
     pub fn trim_top_half_expert_slots(&mut self, target_slots: usize) -> usize {
         let split = self.blocks.len() / 2;

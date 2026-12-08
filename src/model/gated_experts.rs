@@ -184,6 +184,59 @@ impl GatedExpertBank {
         self.b_nonzero
     }
 
+    /// Grows every expert slot to `new_rank`, preserving its output delta exactly at birth.
+    ///
+    /// The first `rank` columns of `A` and rows of `B` are copied, new `A` columns are
+    /// seeded at the 0.02 slot scale, and new `B` rows stay zero, so `A@B` is unchanged
+    /// while the extra directions become trainable. Capacity growth therefore needs no
+    /// router change: routing and the model output are untouched until the new rows learn.
+    pub fn expand_rank(&mut self, new_rank: usize, seed: u64) -> Result<(), String> {
+        if new_rank < self.rank {
+            return Err(format!(
+                "Cannot shrink expert rank from {} to {new_rank}.",
+                self.rank
+            ));
+        }
+        if new_rank > 64 {
+            return Err(format!("Expert rank {new_rank} exceeds the 64 ceiling."));
+        }
+        if new_rank == self.rank {
+            return Ok(());
+        }
+        let extra = new_rank - self.rank;
+        for (i, exp) in self.experts.iter_mut().enumerate() {
+            let mut a = Tensor2D::zeros(self.in_dim, new_rank);
+            for r in 0..self.in_dim {
+                for c in 0..self.rank {
+                    a.set(r, c, exp.a.get(r, c));
+                }
+            }
+            let seeded = Tensor2D::seeded(
+                self.in_dim,
+                extra,
+                seed.wrapping_add(i as u64),
+                0.02,
+            );
+            for r in 0..self.in_dim {
+                for c in 0..extra {
+                    a.set(r, self.rank + c, seeded.get(r, c));
+                }
+            }
+            let mut b = Tensor2D::zeros(new_rank, self.out_dim);
+            for r in 0..self.rank {
+                for c in 0..self.out_dim {
+                    b.set(r, c, exp.b.get(r, c));
+                }
+            }
+            exp.a = a;
+            exp.b = b;
+            exp.meta.rank = new_rank;
+        }
+        self.rank = new_rank;
+        self.bump_revision();
+        Ok(())
+    }
+
     /// Freezes all existing experts during a newly spawned expert's warmup phase.
     pub fn freeze_existing_for_warmup(&mut self, active_slot: usize) -> Result<(), String> {
         if active_slot >= self.experts.len() {

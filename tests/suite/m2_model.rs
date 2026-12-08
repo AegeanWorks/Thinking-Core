@@ -4,6 +4,63 @@ use thinking_core::model::loader::parse_safetensors_header;
 use thinking_core::model::parts::ThinkingCoreModel;
 use thinking_core::types::ModelConfig;
 
+#[allow(clippy::needless_range_loop)]
+fn bank_delta(bank: &GatedExpertBank, expert: usize) -> Vec<f32> {
+    let exp = &bank.experts[expert];
+    let mut hidden = vec![0.0f32; bank.rank];
+    for i in 0..bank.in_dim {
+        for r in 0..bank.rank {
+            hidden[r] += exp.a.get(i, r);
+        }
+    }
+    let mut out = vec![0.0f32; bank.out_dim];
+    for r in 0..bank.rank {
+        for j in 0..bank.out_dim {
+            out[j] += hidden[r] * exp.b.get(r, j);
+        }
+    }
+    out
+}
+
+#[test]
+fn expert_rank_expansion_preserves_delta_and_seeds_new_directions() {
+    let mut bank = GatedExpertBank::new(8, 6, 4, 1, 2);
+    for (i, exp) in bank.experts.iter_mut().enumerate() {
+        for (j, v) in exp.a.data.iter_mut().enumerate() {
+            *v = ((i * 7 + j) % 11) as f32 * 0.1 - 0.5;
+        }
+        for (j, v) in exp.b.data.iter_mut().enumerate() {
+            *v = ((i * 5 + j) % 13) as f32 * 0.07 - 0.4;
+        }
+    }
+    let before: Vec<Vec<f32>> = (0..bank.experts.len()).map(|e| bank_delta(&bank, e)).collect();
+    bank.expand_rank(8, 99).unwrap();
+    assert_eq!(bank.rank, 8, "bank rank must grow");
+    assert!(bank.experts.iter().all(|e| e.meta.rank == 8));
+    for (e, expected) in before.iter().enumerate() {
+        assert_eq!(
+            &bank_delta(&bank, e),
+            expected,
+            "expanded slot {e} must keep its output delta bit-exactly at birth"
+        );
+        let exp = &bank.experts[e];
+        assert!(
+            !(4..8).any(|r| (0..exp.b.cols).any(|j| exp.b.get(r, j) != 0.0)),
+            "new B rows must start at zero"
+        );
+        assert!(
+            (0..exp.a.rows).any(|i| (4..8).any(|r| exp.a.get(i, r) != 0.0)),
+            "new A columns must be seeded so the new directions can train"
+        );
+    }
+    assert!(
+        bank.expand_rank(2, 1).is_err(),
+        "rank expansion must never shrink a bank"
+    );
+    bank.expand_rank(8, 1).unwrap();
+    assert_eq!(bank.rank, 8, "idempotent at the same rank");
+}
+
 #[test]
 fn zero_init_expert_birth_produces_exact_zero_output_delta() {
     let b = CpuBackend;

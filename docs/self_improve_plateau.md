@@ -100,6 +100,22 @@ KL-stable radius is flat. The search mode remains useful infrastructure (in-proc
 baseline, strict accuracy acceptance, cumulative KL, LockedTest confirmation), but it
 does not break the plateau on its own.
 
+## Rank-expanded capacity (first result)
+
+`--grow-rank R` embeds the accepted rank-16 delta into a rank-R slot bit-exactly (new A
+columns seeded at 0.02, new B rows zero) so the model output at birth is unchanged while
+the trainer gains directions that did not exist. A rank-32 wave on the standard 128 traces
+(6 steps, 1 layer) scored **3 improve / 9 regress (net -6)**, NLL 2.2614 -> 2.2626,
+`kl=0.0084`: the extra capacity does not create an accuracy direction on its own. Capacity
+growth is now available as a mechanism (ADR-003) but is not a plateau fix at this strength.
+
+## Thinking mode is not the missing capability
+
+The same frozen `wave14_experts.tc` evaluated with `--think` (512-token cap) scored
+**56/241 (23.2%)** versus 120/241 without thinking, with 189 truncated replies and math at
+1/60. The model's native reasoning is longer than the 512-token budget, so thinking mode
+is unusable under the project's speed/context targets and cannot be the improvement path.
+
 ## Open levers
 
 1. **Accuracy-aligned search.** Accept expert deltas by verified accuracy (the daemon
