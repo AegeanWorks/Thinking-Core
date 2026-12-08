@@ -75,6 +75,28 @@ pub fn inject_bug(files: &mut [(String, String)], bug: &str) -> bool {
     true
 }
 
+/// The exact line in the bug-injected snapshot that carries the regression.
+pub fn buggy_line(bug: &str) -> Option<String> {
+    let mut files = heck_snapshot();
+    if !inject_bug(&mut files, bug) {
+        return None;
+    }
+    let (_, _, to) = bug_mutations().into_iter().find(|(id, _, _)| *id == bug)?;
+    let lib = files.iter().find(|(p, _)| p == "src/lib.rs")?.1.clone();
+    lib.lines().find(|line| line.contains(to)).map(str::to_string)
+}
+
+/// Localization score: the response quotes the exact injected buggy line, independent of
+/// whether the fix applies. This separates "found the bug" from "wrote a working patch".
+pub fn verify_localization(response: &str, task: &RepoPatchTask) -> bool {
+    let Some(want) = buggy_line(task.bug) else {
+        return false;
+    };
+    crate::verify::unified_diff::extract_old_line(response)
+        .map(|got| got == want)
+        .unwrap_or(false)
+}
+
 /// The correct source line for a bug id (used by the reference-patch test).
 pub fn fixed_source_for(bug: &str) -> Option<(&'static str, &'static str)> {
     bug_mutations()

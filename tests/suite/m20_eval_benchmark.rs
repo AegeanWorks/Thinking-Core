@@ -55,6 +55,7 @@ fn benchmark_v2_ids_classify_to_their_own_categories() {
     assert_eq!(classify_outcome_category("refac-00"), "refactor");
     assert_eq!(classify_outcome_category("tsta-00"), "test_author");
     assert_eq!(classify_outcome_category("patch-00"), "repo_patch");
+    assert_eq!(classify_outcome_category("loc-00"), "repo_localize");
     assert_eq!(classify_outcome_category("doc-00"), "long_doc");
     assert_eq!(classify_outcome_category("schema-00"), "schema");
     assert_eq!(classify_outcome_category("repo-3"), "mini_repo");
@@ -72,6 +73,21 @@ fn category_gate_flags_only_drops_beyond_the_baseline_interval() {
     let changes = category_paired_changes(&base, &mk(8));
     assert_eq!(changes, vec![("long_doc".to_string(), 0, 1)]);
 }
+#[test]
+fn localization_scoring_requires_the_exact_buggy_line() {
+    use thinking_core::verify::repo_patch_tasks::{
+        buggy_line, repo_patch_tasks, verify_localization,
+    };
+    let task = &repo_patch_tasks()[0];
+    let buggy = buggy_line(task.bug).expect("buggy line");
+    assert!(buggy.contains("next.is_lowercase()"), "{buggy}");
+    assert!(verify_localization(&format!("OLD: {buggy}\nNEW: fixed"), task));
+    assert!(!verify_localization("OLD: totally unrelated\nNEW: fixed", task));
+    let near_miss = format!("OLD: {} \nNEW: fixed", buggy.trim_end());
+    assert!(!verify_localization(&near_miss, task));
+    assert!(!verify_localization("no pair here", task));
+}
+
 #[test]
 fn repo_patch_tasks_are_forty_with_ten_per_bug_and_valid_apis() {
     use thinking_core::verify::repo_patch_tasks::{api_method, repo_patch_tasks};

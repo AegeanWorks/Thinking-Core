@@ -287,8 +287,14 @@ sound. Measurement over all 40 tasks:
 
 The failure moved from diff formatting to **localization**: the model does quote real source
 lines, but the wrong ones (or emits an unchanged pair). No attempt reached the apply, compile
-or hidden-test stage. The category therefore measures bug localization, which the 3B model
-does not have zero-shot; it stays at the floor and is documented as such.
+or hidden-test stage. To measure that separately, every repo-patch task now also emits a
+`loc-*` outcome that passes only when the quoted OLD line equals the exact injected buggy
+line. All three states score **0/40** on localization as well. Inspecting the misses shows
+two behaviours: some responses echo the placeholder text back, and others quote an adjacent
+real line (for example `let mut char_indices = word.char_indices().peekable();` when the
+regression is the `init` initialization). The 3B model can name nearby code but cannot pick
+the mutated line zero-shot. `repo_localize` is therefore a measured zero, kept as a separate
+signal for a stronger model or a trainer that targets localization.
 
 ## Fresh self-play sweep from wave33
 

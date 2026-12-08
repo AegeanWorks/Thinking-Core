@@ -1679,6 +1679,8 @@ pub mod rocm_eval {
             for (task, (resp, n, s)) in repo_patch_tasks.iter().zip(repo_res) {
                 total_toks += n;
                 total_secs += s;
+                let localized = crate::verify::repo_patch_tasks::verify_localization(&resp, task);
+                outcomes.push((format!("loc-{}", task.id.trim_start_matches("patch-")), localized));
                 let ver = verify_repo_patch_sandboxed(&resp, task);
                 outcomes.push((task.id.clone(), ver.passed));
                 if !ver.passed {

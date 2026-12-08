@@ -740,6 +740,8 @@ pub fn classify_outcome_category(task_id: &str) -> &'static str {
         "test_author"
     } else if task_id.starts_with("patch-") {
         "repo_patch"
+    } else if task_id.starts_with("loc-") {
+        "repo_localize"
     } else if task_id.starts_with("doc-") {
         "long_doc"
     } else if task_id.starts_with("schema-") {
@@ -792,7 +794,7 @@ pub fn classify_outcome_category(task_id: &str) -> &'static str {
 
 /// Aggregates `(task_id, passed)` outcomes into canonical capability buckets `(name, passed, total)`.
 pub fn summarize_outcomes_by_category(outcomes: &[(String, bool)]) -> Vec<(&'static str, usize, usize)> {
-    const ORDER: [&str; 20] = [
+    const ORDER: [&str; 21] = [
         "math",
         "nl_math",
         "reasoning",
@@ -803,6 +805,7 @@ pub fn summarize_outcomes_by_category(outcomes: &[(String, bool)]) -> Vec<(&'sta
         "html",
         "mini_repo",
         "repo_patch",
+        "repo_localize",
         "refactor",
         "test_author",
         "long_doc",
@@ -814,7 +817,7 @@ pub fn summarize_outcomes_by_category(outcomes: &[(String, bool)]) -> Vec<(&'sta
         "ood_reasoning",
         "other",
     ];
-    let mut counts = [(0usize, 0usize); 20];
+    let mut counts = [(0usize, 0usize); 21];
     for (tid, passed) in outcomes {
         let cat = classify_outcome_category(tid);
         if let Some(idx) = ORDER.iter().position(|&k| k == cat) {
@@ -953,6 +956,7 @@ pub fn classify_outcome_pillar(task_id: &str) -> (&'static str, &'static str) {
         "rust" | "python" | "cpp" | "html" => ("Coding & SWE", "code-gen"),
         "mini_repo" => ("Coding & SWE", "repo-patch"),
         "repo_patch" => ("Coding & SWE", "repo-fix"),
+        "repo_localize" => ("Coding & SWE", "localize"),
         "refactor" => ("Coding & SWE", "refactor"),
         "test_author" => ("Coding & SWE", "test-author"),
         "ood_code_read" => ("Coding & SWE", "code-trace"),

@@ -127,6 +127,22 @@ fn parse_range(text: &str) -> Result<(usize, usize), String> {
     Ok((start, len))
 }
 
+/// Extracts the first quoted old line: an `OLD:` value or a bare `-line` (not a `---` header).
+pub fn extract_old_line(text: &str) -> Option<String> {
+    for line in text.lines() {
+        let lead = line.trim_start();
+        if let Some(rest) = lead.strip_prefix("OLD:") {
+            return Some(rest.strip_prefix(' ').unwrap_or(rest).to_string());
+        }
+        if !line.starts_with("--- ") {
+            if let Some(rest) = line.strip_prefix('-') {
+                return Some(rest.to_string());
+            }
+        }
+    }
+    None
+}
+
 /// Builds a one-line hunk from an exact `OLD:` / `NEW:` pair (or a bare `-line` / `+line`
 /// pair) by locating the old line in `target`. The old line must match exactly once.
 pub fn parse_line_pair(text: &str, target: &str, path: &str) -> Result<FileDiff, String> {
