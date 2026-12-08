@@ -1,37 +1,22 @@
 {
   "active_task": {
-    "active_phase": 5,
-    "completed_at": 1796755976.61387,
-    "completed_head": "b2589a5ef2841805096aa7f5e1bbb21ea039c638",
-    "completed_tree": "f0e3b1b5537ccc33eddba17f1e86dcc4bbe4d0d0",
+    "active_phase": 2,
     "continuations": [],
-    "last_phase": "delivery",
-    "lease_until": 1796763169.69735,
+    "impact_assessment": {
+      "benefits": "Turns repo-patch from 0/40 into a discriminating category without weakening the hidden test or the fix requirement.",
+      "mitigation": "The constructed hunk must match an exact unique old line and still pass the crate tests plus the hidden case; ambiguous matches are rejected.",
+      "risks": "contract: verifier output contract widens, task ids unchanged; dependency: none new; concurrency: GPU runs serial; state: only new scaffold code and outcome TSVs, adopted wave33 untouched",
+      "why": "repo-patch is the last zero-signal v2 category, and its failure is format fidelity rather than bug reasoning, so a narrower output contract should convert model capability into a measurable score."
+    },
+    "last_phase": "planning",
+    "lease_until": 1796763208.66605,
     "owner": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
     "started_by": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
-    "status": "completed",
-    "task_id": "thinking-core-wave34-2026-12-08",
-    "updated_at": 1796755969.69735
+    "status": "in_progress",
+    "task_id": "thinking-core-repopatch-scaffold-2026-12-08",
+    "updated_at": 1796756008.66605
   },
   "checkpoints": [
-    {
-      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
-      "checklists": "passed",
-      "description": "[2/2] Public GSM8K cross-check complete. Converted the first 200 GSM8K test problems to the external JSONL math suite and evaluated base, wave14 and wave33 under identical all-batched Q4 decoding (256 tokens, same chat template): base 148/200 (74.0%), wave14 146/200 (73.0%), wave33 143/200 (71.5%). The internal +31-task gain does not transfer externally; the 2-5 task differences are inside the ~6 pp CI for n=200 and read as a small specialisation cost. Also fixed external-suite decoding: external prompts now go through generate_batch, the batch cap counts them, and allocation retries halve the width, cutting a 32-problem probe from 89 s to 29 s with identical scores. 152 tests, clippy clean, 6/6 gates",
-      "files_affected": [],
-      "handoff": {
-        "evidence": "v4/gsm8k200_base|wave14|wave33 logs and TSVs, docs/self_improve_plateau.md",
-        "next": "treat the internal suite as suite-specific and either add HumanEval/MBPP with a Python sandbox or reframe the project as a methods/negative-results study",
-        "open": "internal gains do not transfer to GSM8K",
-        "state": "no external gain, wave33 remains the internal best"
-      },
-      "phase": "verification",
-      "phase_num": 4,
-      "status": "in_progress",
-      "task_id": "thinking-core-public-bench-2026-12-08",
-      "timestamp": 1796745307.51763,
-      "timestamp_str": "2026-12-08 18:55:07"
-    },
     {
       "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
       "delivery": {
@@ -370,6 +355,30 @@
       "task_id": "thinking-core-wave34-2026-12-08",
       "timestamp": 1796755976.61387,
       "timestamp_str": "2026-12-08 21:52:56"
+    },
+    {
+      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
+      "description": "[1/4] Plan: remove the repo-patch floor. The 3B model produces syntactically valid diffs with hallucinated context, so every task fails at apply time. M1 accept an exact OLD/NEW line pair as an alternative to a unified diff and construct the hunk verifier-side by locating the old line in src/lib.rs; reject ambiguous or missing lines. M2 unit and end-to-end tests for the line-pair path. M3 re-measure repo-patch on base/wave14/wave33 and run the category gate. M4 record results and adopt or reject the scaffold.",
+      "files_affected": [],
+      "handoff": {
+        "evidence": "v4/m4_*.log (all diff apply failures)",
+        "next": "implement OLD/NEW line-pair parsing in the repo-patch verifier",
+        "open": "whether the 3B can quote the buggy line",
+        "state": "plan created"
+      },
+      "impact_assessment": {
+        "benefits": "Turns repo-patch from 0/40 into a discriminating category without weakening the hidden test or the fix requirement.",
+        "mitigation": "The constructed hunk must match an exact unique old line and still pass the crate tests plus the hidden case; ambiguous matches are rejected.",
+        "risks": "contract: verifier output contract widens, task ids unchanged; dependency: none new; concurrency: GPU runs serial; state: only new scaffold code and outcome TSVs, adopted wave33 untouched",
+        "why": "repo-patch is the last zero-signal v2 category, and its failure is format fidelity rather than bug reasoning, so a narrower output contract should convert model capability into a measurable score."
+      },
+      "phase": "planning",
+      "phase_num": 2,
+      "plan_digest": "89cc7409852df36b98749f9b0e6531cc6c353676da97be80733609e506cd62d5",
+      "status": "in_progress",
+      "task_id": "thinking-core-repopatch-scaffold-2026-12-08",
+      "timestamp": 1796756008.66605,
+      "timestamp_str": "2026-12-08 21:53:28"
     }
   ],
   "version": 1
