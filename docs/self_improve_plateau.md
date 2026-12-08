@@ -293,8 +293,14 @@ line. All three states score **0/40** on localization as well. Inspecting the mi
 two behaviours: some responses echo the placeholder text back, and others quote an adjacent
 real line (for example `let mut char_indices = word.char_indices().peekable();` when the
 regression is the `init` initialization). The 3B model can name nearby code but cannot pick
-the mutated line zero-shot. `repo_localize` is therefore a measured zero, kept as a separate
-signal for a stronger model or a trainer that targets localization.
+the mutated line zero-shot. A graded version was then measured with four outcomes per task:
+exact (mutated line), near (within 3 lines), band (4-10 lines) and same-function. All four
+were **0/40 for base, wave14 and wave33**. The inspection explains why: the model does quote
+real lines from the buggy function (`let mut char_indices = word.char_indices().peekable();`)
+but re-indents them (4 spaces instead of the source's 8), so even whitespace-sensitive matching
+at function scope fails. The next fix is whitespace-insensitive line matching; the capability
+gap itself is indentation and line identity, not just bug finding. `repo_localize` remains a
+measured zero and a separate signal for a stronger model or a localization-focused dataset.
 
 ## Fresh self-play sweep from wave33
 

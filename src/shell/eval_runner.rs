@@ -1679,8 +1679,21 @@ pub mod rocm_eval {
             for (task, (resp, n, s)) in repo_patch_tasks.iter().zip(repo_res) {
                 total_toks += n;
                 total_secs += s;
-                let localized = crate::verify::repo_patch_tasks::verify_localization(&resp, task);
-                outcomes.push((format!("loc-{}", task.id.trim_start_matches("patch-")), localized));
+                let dist = crate::verify::repo_patch_tasks::localization_distance(&resp, task);
+                let suffix = task.id.trim_start_matches("patch-").to_string();
+                outcomes.push((format!("loc-{suffix}"), dist == Some(0)));
+                outcomes.push((
+                    format!("locnear-{suffix}"),
+                    matches!(dist, Some(d) if d > 0 && d <= crate::verify::repo_patch_tasks::NEAR_LINES),
+                ));
+                outcomes.push((
+                    format!("locband-{suffix}"),
+                    matches!(dist, Some(d) if d > crate::verify::repo_patch_tasks::NEAR_LINES && d <= crate::verify::repo_patch_tasks::BAND_LINES),
+                ));
+                outcomes.push((
+                    format!("locfunc-{suffix}"),
+                    crate::verify::repo_patch_tasks::same_function(&resp, task),
+                ));
                 let ver = verify_repo_patch_sandboxed(&resp, task);
                 outcomes.push((task.id.clone(), ver.passed));
                 if !ver.passed {

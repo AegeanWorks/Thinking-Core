@@ -740,6 +740,12 @@ pub fn classify_outcome_category(task_id: &str) -> &'static str {
         "test_author"
     } else if task_id.starts_with("patch-") {
         "repo_patch"
+    } else if task_id.starts_with("locnear-") {
+        "repo_localize_near"
+    } else if task_id.starts_with("locband-") {
+        "repo_localize_band"
+    } else if task_id.starts_with("locfunc-") {
+        "repo_localize_func"
     } else if task_id.starts_with("loc-") {
         "repo_localize"
     } else if task_id.starts_with("doc-") {
@@ -794,7 +800,7 @@ pub fn classify_outcome_category(task_id: &str) -> &'static str {
 
 /// Aggregates `(task_id, passed)` outcomes into canonical capability buckets `(name, passed, total)`.
 pub fn summarize_outcomes_by_category(outcomes: &[(String, bool)]) -> Vec<(&'static str, usize, usize)> {
-    const ORDER: [&str; 21] = [
+    const ORDER: [&str; 24] = [
         "math",
         "nl_math",
         "reasoning",
@@ -806,6 +812,9 @@ pub fn summarize_outcomes_by_category(outcomes: &[(String, bool)]) -> Vec<(&'sta
         "mini_repo",
         "repo_patch",
         "repo_localize",
+        "repo_localize_near",
+        "repo_localize_band",
+        "repo_localize_func",
         "refactor",
         "test_author",
         "long_doc",
@@ -817,7 +826,7 @@ pub fn summarize_outcomes_by_category(outcomes: &[(String, bool)]) -> Vec<(&'sta
         "ood_reasoning",
         "other",
     ];
-    let mut counts = [(0usize, 0usize); 21];
+    let mut counts = [(0usize, 0usize); 24];
     for (tid, passed) in outcomes {
         let cat = classify_outcome_category(tid);
         if let Some(idx) = ORDER.iter().position(|&k| k == cat) {
@@ -957,6 +966,9 @@ pub fn classify_outcome_pillar(task_id: &str) -> (&'static str, &'static str) {
         "mini_repo" => ("Coding & SWE", "repo-patch"),
         "repo_patch" => ("Coding & SWE", "repo-fix"),
         "repo_localize" => ("Coding & SWE", "localize"),
+        "repo_localize_near" => ("Coding & SWE", "localize-near"),
+        "repo_localize_band" => ("Coding & SWE", "localize-band"),
+        "repo_localize_func" => ("Coding & SWE", "localize-func"),
         "refactor" => ("Coding & SWE", "refactor"),
         "test_author" => ("Coding & SWE", "test-author"),
         "ood_code_read" => ("Coding & SWE", "code-trace"),

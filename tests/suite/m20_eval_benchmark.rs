@@ -74,6 +74,36 @@ fn category_gate_flags_only_drops_beyond_the_baseline_interval() {
     assert_eq!(changes, vec![("long_doc".to_string(), 0, 1)]);
 }
 #[test]
+fn localization_grades_exact_near_and_miss() {
+    use thinking_core::verify::repo_patch_tasks::{
+        buggy_index, heck_snapshot, inject_bug, localization_distance, repo_patch_tasks,
+    };
+    let task = &repo_patch_tasks()[0];
+    let mut files = heck_snapshot();
+    assert!(inject_bug(&mut files, task.bug));
+    let lib = files.iter().find(|(p, _)| p == "src/lib.rs").unwrap().1.clone();
+    let idx = buggy_index(task.bug).expect("index");
+    let buggy = lib.lines().nth(idx).unwrap();
+    assert_eq!(localization_distance(&format!("OLD: {buggy}"), task), Some(0));
+    assert_eq!(localization_distance(&format!("OLD: {buggy}   "), task), Some(0));
+    let near = lib.lines().nth(idx + 1).unwrap();
+    let nd = localization_distance(&format!("OLD: {near}"), task);
+    assert!(
+        matches!(nd, Some(d) if d > 0 && d <= 3),
+        "adjacent line must grade near: {nd:?}"
+    );
+    let far = lib.lines().next().unwrap();
+    let fd = localization_distance(&format!("OLD: {far}"), task);
+    assert!(fd.is_none_or(|d| d > 3), "header line must not grade near: {fd:?}");
+    use thinking_core::verify::repo_patch_tasks::same_function;
+    assert!(same_function(
+        "OLD:         let mut char_indices = word.char_indices().peekable();",
+        task
+    ));
+    assert!(!same_function("OLD:     let mut chars = s.chars().peekable();", task));
+}
+
+#[test]
 fn localization_scoring_requires_the_exact_buggy_line() {
     use thinking_core::verify::repo_patch_tasks::{
         buggy_line, repo_patch_tasks, verify_localization,
@@ -83,7 +113,7 @@ fn localization_scoring_requires_the_exact_buggy_line() {
     assert!(buggy.contains("next.is_lowercase()"), "{buggy}");
     assert!(verify_localization(&format!("OLD: {buggy}\nNEW: fixed"), task));
     assert!(!verify_localization("OLD: totally unrelated\nNEW: fixed", task));
-    let near_miss = format!("OLD: {} \nNEW: fixed", buggy.trim_end());
+    let near_miss = format!("OLD: {}x\nNEW: fixed", buggy);
     assert!(!verify_localization(&near_miss, task));
     assert!(!verify_localization("no pair here", task));
 }

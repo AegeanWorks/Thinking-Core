@@ -86,15 +86,78 @@ pub fn buggy_line(bug: &str) -> Option<String> {
     lib.lines().find(|line| line.contains(to)).map(str::to_string)
 }
 
-/// Localization score: the response quotes the exact injected buggy line, independent of
-/// whether the fix applies. This separates "found the bug" from "wrote a working patch".
-pub fn verify_localization(response: &str, task: &RepoPatchTask) -> bool {
-    let Some(want) = buggy_line(task.bug) else {
+/// A quoted line counts as "near" when it lies within this many physical lines of the bug.
+pub const NEAR_LINES: usize = 3;
+/// A wider "band" grade (likely same function) for a coarser localization signal.
+pub const BAND_LINES: usize = 10;
+
+/// Index of the mutated line inside the bug-injected `src/lib.rs`.
+pub fn buggy_index(bug: &str) -> Option<usize> {
+    let mut files = heck_snapshot();
+    if !inject_bug(&mut files, bug) {
+        return None;
+    }
+    let (_, _, to) = bug_mutations().into_iter().find(|(id, _, _)| *id == bug)?;
+    let lib = files.iter().find(|(p, _)| p == "src/lib.rs")?.1.clone();
+    lib.lines().position(|line| line.contains(to))
+}
+
+/// Distance between the quoted OLD line and the mutated line: `Some(0)` is exact, any
+/// `Some(d)` with `d <= NEAR_LINES` is near, and `None` is a miss. Trailing whitespace is
+/// ignored, indentation is not; a repeated line resolves to its nearest occurrence.
+pub fn localization_distance(response: &str, task: &RepoPatchTask) -> Option<usize> {
+    let want = buggy_index(task.bug)?;
+    let quoted = crate::verify::unified_diff::extract_old_line(response)?;
+    let quoted = quoted.trim_end();
+    let files = heck_snapshot();
+    let mut injected = files.clone();
+    if !inject_bug(&mut injected, task.bug) {
+        return None;
+    }
+    let lib = injected.iter().find(|(p, _)| p == "src/lib.rs")?.1.clone();
+    lib.lines()
+        .enumerate()
+        .filter(|(_, line)| line.trim_end() == quoted)
+        .map(|(i, _)| i.abs_diff(want))
+        .min()
+}
+
+/// True when the quoted line lies inside the same top-level function as the bug, which is a
+/// coarser "found the function" grade than line proximity.
+pub fn same_function(response: &str, task: &RepoPatchTask) -> bool {
+    let Some(want) = buggy_index(task.bug) else {
         return false;
     };
-    crate::verify::unified_diff::extract_old_line(response)
-        .map(|got| got == want)
-        .unwrap_or(false)
+    let Some(quoted) = crate::verify::unified_diff::extract_old_line(response) else {
+        return false;
+    };
+    let quoted = quoted.trim_end();
+    let mut injected = heck_snapshot();
+    if !inject_bug(&mut injected, task.bug) {
+        return false;
+    }
+    let lib = injected.iter().find(|(p, _)| p == "src/lib.rs").unwrap().1.clone();
+    let lines: Vec<&str> = lib.lines().collect();
+    let is_fn = |line: &str| line.starts_with("fn ") || line.starts_with("pub fn ");
+    let start = lines[..=want]
+        .iter()
+        .rposition(|l| is_fn(l))
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    let end = lines[want + 1..]
+        .iter()
+        .position(|l| is_fn(l))
+        .map(|i| want + 1 + i)
+        .unwrap_or(lines.len());
+    lines
+        .iter()
+        .enumerate()
+        .any(|(i, l)| l.trim_end() == quoted && i >= start && i < end)
+}
+
+/// Exact localization: the quoted line is the mutated line.
+pub fn verify_localization(response: &str, task: &RepoPatchTask) -> bool {
+    localization_distance(response, task) == Some(0)
 }
 
 /// The correct source line for a bug id (used by the reference-patch test).
