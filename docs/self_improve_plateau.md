@@ -195,17 +195,20 @@ of four mutants).
 
 | state | refactor 20 | test-author 20 |
 |---|---|---|
-| raw SmolLM3-3B Q4 | 9/20 (45%) | 0/20 |
-| wave14 experts | 12/20 (60%) | 0/20 |
-| adopted wave33 | 12/20 (60%) | 0/20 |
+| raw SmolLM3-3B Q4 | 9/20 (45%) | 15/20 (75%) |
+| wave14 experts | 12/20 (60%) | 14/20 (70%) |
+| adopted wave33 | 12/20 (60%) | 14/20 (70%) |
 
 **This is the first new category where the expert delta improves a real-work task**: +3
 tasks (15 pp, n=20, wide CI) on multi-file Rust refactoring, which is close to the Rust
-code-editing distribution the experts were trained on. Test authoring is at the floor: with a
+code-editing distribution the experts were trained on. Test authoring was initially at the floor: with a
 384-token cap, a prompt that forbids benchmarks, robust extraction of the first balanced
-module and an injected `use super::*`, the 3B model still omits `!` on `assert_eq` or
-hallucinates tokens inside the module, so the category currently discriminates nothing and
-needs a stronger scaffold or a larger model. The contrast with
+module and an injected `use super::*`, the 3B model still omitted `!` on `assert_eq` or
+hallucinated tokens inside the module. A one-shot output-contract example (a complete test
+module for a different function `add_two`) fixed the format: the category now measures
+mutation-killing quality (base 15/20, wave14 14/20, wave33 14/20) instead of format fidelity,
+and slightly favours the raw model. The updated v2 totals are base 73/160, wave14 74/160 and
+wave33 75/160. The contrast with
 GSM8K/HumanEval (slight loss) supports the specialisation story: the delta transfers to
 Rust code edits, not to general math or Python algorithms.
 
@@ -259,9 +262,9 @@ mini-repo `repo-*` classifier), and every category reports a 95% Wilson interval
 
 | state | nl-math | refactor | test-author | repo-patch | long-doc | schema | v2 total |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| base | 13/30 | 9/20 | 0/20 | 0/40 | 16/25 | 20/25 | 58/160 |
-| wave14 | 12/30 | 12/20 | 0/20 | 0/40 | 17/25 | 19/25 | 60/160 |
-| wave33 | 13/30 | 12/20 | 0/20 | 0/40 | 17/25 | 19/25 | 61/160 |
+| base | 13/30 | 9/20 | 15/20 | 0/40 | 16/25 | 20/25 | 73/160 |
+| wave14 | 12/30 | 12/20 | 14/20 | 0/40 | 17/25 | 19/25 | 74/160 |
+| wave33 | 13/30 | 12/20 | 14/20 | 0/40 | 17/25 | 19/25 | 75/160 |
 
 Promotion is now gated on internal Validation plus LockedTest, external no-regression, and
 no category below its baseline's lower 95% Wilson bound (`--compare-categories`). The full

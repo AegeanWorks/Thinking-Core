@@ -46,7 +46,7 @@ impl TestAuthorTask {
     /// Prompt shown to the model: spec plus source; tests must be a single Rust block.
     pub fn prompt(&self) -> String {
         format!(
-            "Write Rust unit tests for the function below. {}\nReply with only a ```rust block containing `#[cfg(test)] mod tests` with plain `#[test]` functions. Do not write benchmarks or `#[bench]` functions, and do not repeat the function itself.\n\nSource:\n{}\n",
+            "Write Rust unit tests for the function below. {}\nReply with only one \u{0060}\u{0060}\u{0060}rust block containing \u{0060}#[cfg(test)] mod tests\u{0060} with plain \u{0060}#[test]\u{0060} functions. Do not write benchmarks or \u{0060}#[bench]\u{0060} functions, and do not repeat the function itself.\n\nExample shape for a different function \u{0060}add_two\u{0060}:\n\u{0060}\u{0060}\u{0060}rust\n#[cfg(test)]\nmod tests {{\n    use super::add_two;\n    #[test]\n    fn adds_two() {{ assert_eq!(add_two(3), 5); }}\n}}\n\u{0060}\u{0060}\u{0060}\n\nSource:\n{}\n",
             self.spec, self.source
         )
     }

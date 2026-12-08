@@ -37,20 +37,22 @@ v2 total: **160 tasks** (30 + 20 + 20 + 40 + 25 + 25). Legacy internal total: 48
 
 | State | Internal Val | Internal Locked | nl-math | refactor | test-author | repo-patch | long-doc | schema | v2 total |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| raw base | 92/241 | 97/240 | 13/30 | 9/20 | 0/20 | 0/40 | 16/25 | 20/25 | **58/160 (36.3%)** |
-| wave14 | 123/241 | 109/240 | 12/30 | 12/20 | 0/20 | 0/40 | 17/25 | 19/25 | **60/160 (37.5%)** |
-| wave33 (adopted) | 123/241 | 109/240 | 13/30 | 12/20 | 0/20 | 0/40 | 17/25 | 19/25 | **61/160 (38.1%)** |
+| raw base | 92/241 | 97/240 | 13/30 | 9/20 | 15/20 | 0/40 | 16/25 | 20/25 | **73/160 (45.6%)** |
+| wave14 | 123/241 | 109/240 | 12/30 | 12/20 | 14/20 | 0/40 | 17/25 | 19/25 | **74/160 (46.3%)** |
+| wave33 (adopted) | 123/241 | 109/240 | 13/30 | 12/20 | 14/20 | 0/40 | 17/25 | 19/25 | **75/160 (46.9%)** |
 
 External cross-checks: GSM8K-200 base 148 -> wave33 143; HumanEval-164 base 62 -> wave33 54.
 
 ## Interpretation
 
 - The expert delta is a **Rust code-edit specialist**: +3 refactor tasks, +1 long-doc, 0
-  nl-math/repo-patch, -1 schema. Net +3/160 on v2 (95% CI spans roughly +/-7 points at these
-  counts), against +31/241 internally and -5/-8 on the external general benchmarks.
-- The two floor categories (test-author, repo-patch) fail on output-contract fidelity, not on
-  reasoning: malformed test modules and hallucinated diff context. They are kept as realistic
-  baselines and targets for a stronger model or a scaffold.
+  nl-math/repo-patch, -1 schema, -1 test-author. Net +2/160 on v2 (95% CI spans roughly +/-7
+  points at these counts), against +31/241 internally and -5/-8 on the external general
+  benchmarks.
+- Test authoring needed a one-shot output-contract example to leave the floor (0/20 -> 15/20
+  base, 14/20 experts); the category now measures test quality rather than format fidelity.
+  Repo-patch remains at the floor because the model hallucinates unified-diff context lines,
+  and is kept as a realistic baseline and a target for a stronger model or scaffold.
 - Legacy internal gains therefore do not imply general capability. Promotions require
   external and per-category checks, not internal Validation alone.
 
