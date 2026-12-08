@@ -1,60 +1,22 @@
 {
   "active_task": {
-    "active_phase": 5,
-    "completed_at": 1796722611.58187,
-    "completed_head": "dc96187e47dadaac6a7c3f57545a34c61c8a0bf1",
-    "completed_tree": "280c5220d0330497d2afaac0266787dc3ffdd967",
+    "active_phase": 3,
     "continuations": [],
-    "last_phase": "verification",
-    "lease_until": 1796729798.38135,
+    "impact_assessment": {
+      "benefits": "The loop can now hill-climb matched accuracy with in-process baselines, bit-exact restore, cumulative KL bounding and LockedTest confirmation instead of NLL",
+      "mitigation": "Pure next_search_scale tests, strict-gain test, cumulative KL from the original anchor, 145-test suite and clippy, then a measured 3-wave run before delivery",
+      "risks": "contract: additive --search-waves/--search-scale flags and mode=search JSON; dependency: none; concurrency: GPU evals serial; state: only confirmed accepted states persist through the checksummed checkpoint",
+      "why": "Gradient and objective variants all net negative, so acceptance must use the gate metric directly; the first search wave proved radius 0.01 is behaviorally inert"
+    },
+    "last_phase": "implementation",
+    "lease_until": 1796730829.62733,
     "owner": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
     "started_by": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
-    "status": "completed",
-    "task_id": "thinking-core-eval-vram-2026-12-08",
-    "updated_at": 1796722598.38135
+    "status": "in_progress",
+    "task_id": "thinking-core-accuracy-search-2026-12-08",
+    "updated_at": 1796723629.62733
   },
   "checkpoints": [
-    {
-      "agent": "antigravity",
-      "description": "[milestone 6/6] Completed Wave 15-16 remediation plan: M1 P0 decode perf recovery (69.43 tok/s baseline, 53.00 tok/s active 54 experts), M2 TRAIN/GROW/ROLLBACK coherence + exact snapshot undo + checkpoint/atomic-.bak hardening, M3 pre-RoPE strided q_experts + full-layer GpuDecodeGraph guard, M4 streaming/spec_decode/daemon/CLI hardening, M5 Wave-0 KL anchor + rotating task seeds, M6 ByteLevel tokenizer parity + special-token injection guard. Verified 127/127 ROCm, 117/117 Windows, 0 clippy warnings, 5/5 AIKit gates.",
-      "files_affected": [],
-      "phase": "4",
-      "phase_num": 4,
-      "status": "in_progress",
-      "task_id": "thinking-core-v1",
-      "timestamp": 1796547727.30214,
-      "timestamp_str": "2026-12-06 12:02:07",
-      "workspaces": [
-        {
-          "name": "thinking-core",
-          "path": "projects/thinking-core"
-        }
-      ]
-    },
-    {
-      "agent": "antigravity",
-      "description": "[1/5] Wave 17-18 plan approved: M1 pure-Rust eval suite + Rust code verifier, M2 sandboxed eval runner + thinking-core eval CLI, M3 live RX 9060 XT Wave-0 baseline scorecard, M4 verified-trace self-play collector, M5 exact analytical GPU LoRA backprop + eval promotion gate.",
-      "files_affected": [],
-      "impact_assessment": {
-        "benefits": "Objective before/after pass@1 scorecard, Wave-0 failure taxonomy on SmolLM3-3B, and orders-of-magnitude higher learning SNR per wave.",
-        "mitigation": "Keep all I/O in src/shell/eval_runner.rs, use try_wait deadline + kill/wait, leave state_machines.md within budget, verify CPU+ROCm+clippy+aikit check after each milestone.",
-        "risks": "Contract: zero-I/O Functional Core purity + state_machines.md 72-char budget; Dependency: zero new crates; Concurrency: timed rustc subprocesses in RAII temp dirs; State: final-layer LoRA backprop verified vs finite differences.",
-        "why": "Replace low-SNR 2-task NLL checks with a free-form held-out math+Rust+KL+tok/s eval harness and exact analytical GPU LoRA gradients on verified traces."
-      },
-      "phase": "2",
-      "phase_num": 2,
-      "plan_digest": "436847f10203c952047a09909e1fab05902a687fbd639611815045325df938e4",
-      "status": "in_progress",
-      "task_id": "thinking-core-v1",
-      "timestamp": 1796550694.14116,
-      "timestamp_str": "2026-12-06 12:51:34",
-      "workspaces": [
-        {
-          "name": "thinking-core",
-          "path": "projects/thinking-core"
-        }
-      ]
-    },
     {
       "agent": "antigravity",
       "description": "[milestone 3/5] Wave 17 complete: built thinking-core eval (held-out math, counterfactual pairs, sandboxed rustc coding, Wave-0 KL, pure --no-pld tok/s) and captured live RX 9060 XT Wave-0 baseline (no-think: 4/6 math, 0/3 pairs, 2/8 Rust, 80.05 tok/s; think@512: 20/20 truncated). 121/121 Windows, 0 clippy warnings, 5/5 AIKit gates.",
@@ -410,6 +372,41 @@
       "task_id": "thinking-core-eval-vram-2026-12-08",
       "timestamp": 1796722611.58187,
       "timestamp_str": "2026-12-08 12:36:51"
+    },
+    {
+      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
+      "description": "[1/4] Add an accuracy-aligned antithetic expert search to self-improve: evaluate Validation in-process, perturb the active slot B with an adaptive Rademacher radius, accept only a strict matched-accuracy gain inside the KL budget, confirm on LockedTest when a baseline is supplied, and persist only confirmed states; tests first, then a measured search wave",
+      "files_affected": [],
+      "impact_assessment": {
+        "benefits": "Search acceptance is the same matched-accuracy signal the gate uses, baseline and candidate are evaluated in one process so geometry is identical, and unchanged states are bit-exactly restored",
+        "mitigation": "Reuse run_micro_wave and its mock tests, add a validation-evaluator test with a fake scorer, require LockedTest confirmation for any promotion, 143-test suite plus 6/6 gates, and a measured search wave before delivery",
+        "risks": "contract: new optional CLI flags and JSON fields, existing self-improve path unchanged when disabled; dependency: none (existing GpuResidentModel perturb/snapshot/restore); concurrency: GPU evals stay serial inside one process; state: accepted deltas persist through the existing checksummed expert checkpoint, rejected ones restore exactly",
+        "why": "Every gradient/mix/data variant nets -9..0 on Validation while the daemon micro-wave already accepts accuracy-gated expert deltas, so the loop must optimise the gate metric itself instead of NLL"
+      },
+      "phase": "planning",
+      "phase_num": 2,
+      "plan_digest": "ca26ca1cdec121692f8a6847161bb5bf3d3bd43f6e8492310bd051412677fd71",
+      "status": "in_progress",
+      "task_id": "thinking-core-accuracy-search-2026-12-08",
+      "timestamp": 1796722858.96348,
+      "timestamp_str": "2026-12-08 12:40:58"
+    },
+    {
+      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
+      "description": "[2/4] Accuracy-aligned search implemented: --search-waves N evaluates the live Validation suite in-process, perturbs the active slot B with an antithetic Rademacher pair, accepts only a strict matched-accuracy gain inside the KL budget, confirms accepted waves on LockedTest via --confirm-baseline, and persists only confirmed state; --search-scale plus next_search_scale adapts the radius to KL headroom (first wave at 0.01 scored 120/241 on both sides with kl=0.0016, so the old halve-on-reject grew smaller). 145 tests, clippy clean; a 3-wave run at 0.04 is in flight",
+      "files_affected": [],
+      "impact_assessment": {
+        "benefits": "The loop can now hill-climb matched accuracy with in-process baselines, bit-exact restore, cumulative KL bounding and LockedTest confirmation instead of NLL",
+        "mitigation": "Pure next_search_scale tests, strict-gain test, cumulative KL from the original anchor, 145-test suite and clippy, then a measured 3-wave run before delivery",
+        "risks": "contract: additive --search-waves/--search-scale flags and mode=search JSON; dependency: none; concurrency: GPU evals serial; state: only confirmed accepted states persist through the checksummed checkpoint",
+        "why": "Gradient and objective variants all net negative, so acceptance must use the gate metric directly; the first search wave proved radius 0.01 is behaviorally inert"
+      },
+      "phase": "implementation",
+      "phase_num": 3,
+      "status": "in_progress",
+      "task_id": "thinking-core-accuracy-search-2026-12-08",
+      "timestamp": 1796723629.62733,
+      "timestamp_str": "2026-12-08 12:53:49"
     }
   ],
   "version": 1
