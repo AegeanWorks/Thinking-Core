@@ -150,7 +150,10 @@ Searching again around the original 120 baseline produced one near-neutral candi
 (d1: 195-trace merged pool, 3 improve / 2 regress) and one negative (d2: wave27, 0/2).
 Three-way fusions diluted the winning pair: (A+B+d1)/3 scored 118, (A+B+d2)/3 scored 119,
 and AB-best + 0.25*d1 scored 121. The 123 optimum is narrow; adding a third independent
-delta costs more than it contributes.
+delta costs more than it contributes. A fine sweep around the winning weights confirms it:
+0.35/0.65 -> 121, 0.45/0.55 -> 121, 0.30/0.70 -> 120, versus 123 at 0.40/0.60. The peak is
+sharp and single-point, so the best confirmed state remains `wave33_experts.tc`
+(123/241 Validation, 109/240 LockedTest), built from two rank-16 candidates fused exactly.
 
 Iterative fusion from the new 123 state was tested too: a fresh candidate trained on the
 same 128 traces regressed 2 improve / 12 regress against `baseline_123` (`kl=0.0116`), and
