@@ -10,6 +10,18 @@ use thinking_core::verify::rust_code::{
 };
 
 #[test]
+fn first_test_module_keeps_the_complete_module_and_drops_trailing_junk() {
+    use thinking_core::verify::test_author::first_test_module;
+    let text = "```rust\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn ok() { assert_eq!(target(1), 2); }\n}\nscéi broken\n```";
+    let got = first_test_module(text).expect("module must be found");
+    assert!(got.starts_with("mod tests {"), "{got}");
+    assert!(got.ends_with('}'), "{got}");
+    assert!(!got.contains("scéi"), "trailing junk must be dropped: {got}");
+    assert!(first_test_module("no module here").is_none());
+    let scoped = thinking_core::verify::test_author::scope_test_module(&got);
+    assert!(scoped.contains("use super::*;"), "{scoped}");
+}
+#[test]
 fn refactor_verifier_accepts_full_rename_and_rejects_stale_symbols() {
     use thinking_core::shell::eval_runner::verify_refactor_sandboxed;
     use thinking_core::verify::refactor_tasks::refactor_tasks;

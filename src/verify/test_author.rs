@@ -46,9 +46,91 @@ impl TestAuthorTask {
     /// Prompt shown to the model: spec plus source; tests must be a single Rust block.
     pub fn prompt(&self) -> String {
         format!(
-            "Write Rust tests for the function below. {}\nReply with only a ```rust block containing `#[cfg(test)] mod tests`; do NOT repeat the function itself.\n\nSource:\n{}\n",
+            "Write Rust unit tests for the function below. {}\nReply with only a ```rust block containing `#[cfg(test)] mod tests` with plain `#[test]` functions. Do not write benchmarks or `#[bench]` functions, and do not repeat the function itself.\n\nSource:\n{}\n",
             self.spec, self.source
         )
+    }
+}
+
+/// Returns the first balanced `mod tests { ... }` block in `code`, ignoring trailing prose or
+/// further blocks the model emits after it. Returns `None` when no module opens.
+pub fn first_test_module(code: &str) -> Option<String> {
+    let start = code.find("mod tests")?;
+    let open = start + code[start..].find('{')?;
+    let bytes: Vec<char> = code.chars().collect();
+    let start_idx = code[..start].chars().count();
+    let open_idx = code[..=open].chars().count() - 1;
+    let mut depth = 0i32;
+    let mut i = open_idx;
+    let mut in_line_comment = false;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if in_line_comment {
+            if c == '\n' {
+                in_line_comment = false;
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            '/' if bytes.get(i + 1) == Some(&'/') => {
+                in_line_comment = true;
+                i += 1;
+            }
+            '"' => {
+                i += 1;
+                while i < bytes.len() {
+                    match bytes[i] {
+                        '\\' => i += 1,
+                        '"' => break,
+                        _ => {}
+                    }
+                    i += 1;
+                }
+            }
+            '\'' => {
+                // Skip a single-quoted char literal, but not a lifetime like `'a`.
+                let next = bytes.get(i + 1).copied();
+                let after = bytes.get(i + 2).copied();
+                let is_char_literal = match (next, after) {
+                    (Some('\\'), _) => true,
+                    (Some(ch), Some('\'')) => ch != '\n',
+                    _ => false,
+                };
+                if is_char_literal {
+                    i += 2;
+                    while i < bytes.len() && bytes[i] != '\'' {
+                        i += 1;
+                    }
+                }
+            }
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    let end = i + 1;
+                    return Some(bytes[start_idx..end].iter().collect());
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Injects `use super::*;` at the top of the module body so the function under test is in
+/// scope. A model-supplied `use super::*` may also exist; overlapping glob imports compile.
+pub fn scope_test_module(module: &str) -> String {
+    match module.find('{') {
+        Some(open) => {
+            let mut out = String::with_capacity(module.len() + 24);
+            out.push_str(&module[..=open]);
+            out.push_str("\nuse super::*;\n");
+            out.push_str(&module[open + 1..]);
+            out
+        }
+        None => module.to_string(),
     }
 }
 

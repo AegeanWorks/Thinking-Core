@@ -201,9 +201,11 @@ of four mutants).
 
 **This is the first new category where the expert delta improves a real-work task**: +3
 tasks (15 pp, n=20, wide CI) on multi-file Rust refactoring, which is close to the Rust
-code-editing distribution the experts were trained on. Test authoring is at the floor: the
-3B model emits unstable or malformed test modules zero-shot, so the category currently
-discriminates nothing and needs few-shot exemplars or an easier format. The contrast with
+code-editing distribution the experts were trained on. Test authoring is at the floor: with a
+384-token cap, a prompt that forbids benchmarks, robust extraction of the first balanced
+module and an injected `use super::*`, the 3B model still omits `!` on `assert_eq` or
+hallucinates tokens inside the module, so the category currently discriminates nothing and
+needs a stronger scaffold or a larger model. The contrast with
 GSM8K/HumanEval (slight loss) supports the specialisation story: the delta transfers to
 Rust code edits, not to general math or Python algorithms.
 

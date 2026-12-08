@@ -286,7 +286,11 @@ pub fn verify_test_author_sandboxed(
         }
         cleaned.push(line);
     }
-    let tests = cleaned.join("\n");
+    let joined = cleaned.join("\n");
+    // Keep only the first complete test module: models often append prose or a second,
+    // broken block after valid tests, and the benchmark scores the tests, not the prose.
+    let tests = crate::verify::test_author::first_test_module(&joined).unwrap_or(joined);
+    let tests = crate::verify::test_author::scope_test_module(&tests);
     let tmp = match TempEvalDir::create() {
         Ok(d) => d,
         Err(e) => return fail(e),
