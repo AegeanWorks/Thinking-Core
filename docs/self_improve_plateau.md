@@ -131,8 +131,14 @@ A first additive experiment trained a fresh rank-16 slot from the **base** model
 self-play traces (alone: 9 improve / 35 regress against W14) and summed it with wave33
 exactly through a rank-1 zero base (rank 49). The sum scored **121/241**, losing
 `proc-math-50002` and `proc-math-50026`: a slot learned out of context is strong enough to
-damage the fused state. The remaining milestone is in-context training of the new slot
-(multi-slot trainer + persisted mode), not adding a base-trained delta.
+damage the fused state. In-context training is now implemented end to end: checkpoint v2 persists the additive mode
+(v1 still reads as routed), `grow-experts` appends zero-B slots, and the top-K trainer trains
+the **last** slot of a multi-slot additive bank while older slots stay frozen (the GPU path
+falls back to the CPU delta bridge for multi-slot banks). A 6-step run from wave33 on the
+standard 128 traces scored **122/241** against 123 (1 improve / 2 regress: lost
+proc-math-50018 and proc-reason-250008, gained val-py-group-anagrams). The new slot trains
+safely but adds no gain at this budget; additive growth is now infrastructure-ready for a
+search over slots, radii and data rather than a missing capability.
 
 ## Rank compaction
 
