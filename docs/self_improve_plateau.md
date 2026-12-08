@@ -271,6 +271,25 @@ no category below its baseline's lower 95% Wilson bound (`--compare-categories`)
 composition, provenance, splits and limitations are in
 [`BENCHMARK_CARD.md`](BENCHMARK_CARD.md).
 
+## Repo-patch scaffold experiment
+
+The repo-patch floor was attacked with a narrower output contract: instead of a unified diff
+the model may reply with an exact OLD/NEW line pair, and the verifier constructs the hunk by
+locating the old line in `src/lib.rs`. The reference OLD/NEW fix passes end to end (the
+integration test compiles the patched crate plus the hidden case), so the scaffold itself is
+sound. Measurement over all 40 tasks:
+
+| state | repo-patch 40 | failure mode |
+|---|---:|---|
+| raw base | 0/40 | 31 wrong line, 7 identical OLD/NEW |
+| wave14 | 0/40 | 39 wrong line, 1 identical |
+| wave33 | 0/40 | 37 wrong line, 3 identical |
+
+The failure moved from diff formatting to **localization**: the model does quote real source
+lines, but the wrong ones (or emits an unchanged pair). No attempt reached the apply, compile
+or hidden-test stage. The category therefore measures bug localization, which the 3B model
+does not have zero-shot; it stays at the floor and is documented as such.
+
 ## Fresh self-play sweep from wave33
 
 Four independent on-policy candidates were trained from the adopted 123 state with distinct

@@ -51,8 +51,10 @@ External cross-checks: GSM8K-200 base 148 -> wave33 143; HumanEval-164 base 62 -
   benchmarks.
 - Test authoring needed a one-shot output-contract example to leave the floor (0/20 -> 15/20
   base, 14/20 experts); the category now measures test quality rather than format fidelity.
-  Repo-patch remains at the floor because the model hallucinates unified-diff context lines,
-  and is kept as a realistic baseline and a target for a stronger model or scaffold.
+  Repo-patch remains at the floor: a narrower OLD/NEW line contract removed the diff-format
+  failure, and all 40 tasks then failed at localization (the model quotes a real but wrong
+  source line, or an unchanged pair). It is kept as a realistic baseline and a target for a
+  stronger model.
 - Legacy internal gains therefore do not imply general capability. Promotions require
   external and per-category checks, not internal Validation alone.
 
