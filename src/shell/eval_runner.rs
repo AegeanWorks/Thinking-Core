@@ -989,8 +989,16 @@ pub mod rocm_eval {
             .filter(|&len| len + opts.max_tokens + 16 <= 1536)
             .max()
             .unwrap_or(256);
+        // Size the batched KV cache for the *common short pool*, not the longest prompt in the
+        // suite. Measured Validation prompt+generation lengths are p50=374, p90=706 and ~95% of
+        // tasks stay within `max_tokens + 768`; sizing every slot for a 1514-token outlier halves
+        // the batch (per-slot KV scales linearly with sequence length). Longer prompts already fall
+        // back to exact sequential decode in `generate_batch`, so outcomes are unchanged while the
+        // batch grows (b=23 -> 32 at 5.4 GiB free on a 16 GiB RX 9060 XT).
+        let batched_ceiling = crate::eval::profile::batched_seq_ceiling(opts.max_tokens);
+        let batched_floor = opts.max_tokens.saturating_add(32);
         let batched_max_seq = (max_batchable_prompt + opts.max_tokens + 16)
-            .clamp(opts.max_tokens + 32, 1536);
+            .clamp(batched_floor, batched_ceiling.max(batched_floor));
         let per_slot_bytes = model
             .config
             .num_hidden_layers

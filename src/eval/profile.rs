@@ -92,3 +92,19 @@ pub fn profile_preset(name: &str) -> Option<ProfilePreset> {
 
 /// Total number of Validation tasks the `full` eval preset requests.
 pub const FULL_EVAL_TASKS: usize = 241;
+
+/// Upper bound for the batched KV sequence length during evaluation decode.
+///
+/// The batched pool is sized for the common short prompt (measured Validation
+/// prompt+generation lengths: p50=374, p90=706, p99=2020), not for the longest outlier.
+/// A slot's KV cache grows linearly with sequence length, so sizing every slot for a
+/// ~1500-token prompt halves the batch on a 16 GiB card. Prompts that exceed the ceiling
+/// already fall back to exact sequential decode, so this only changes batch geometry,
+/// never the decoded tokens: it keeps the ~95th percentile in the batch, and the ceiling
+/// never falls below the generation floor.
+pub fn batched_seq_ceiling(max_tokens: usize) -> usize {
+    max_tokens
+        .saturating_add(768)
+        .min(1536)
+        .max(max_tokens.saturating_add(32))
+}

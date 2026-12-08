@@ -4,9 +4,22 @@ use thinking_core::eval::benchmark::{
     held_out_math_puzzles, held_out_perturbation_pairs, strip_think_block, verify_math_response,
     EvalScorecard, HOLDOUT_MATH_BASE_SEED,
 };
+use thinking_core::eval::profile::batched_seq_ceiling;
 use thinking_core::verify::rust_code::{
     assemble_test_source, extract_rust_code, held_out_rust_tasks,
 };
+
+#[test]
+fn batched_kv_ceiling_tracks_the_generation_budget() {
+    // Default 256-token generation: room for a 768-token common prompt (~95% of Validation).
+    assert_eq!(batched_seq_ceiling(256), 1024);
+    assert_eq!(batched_seq_ceiling(128), 896);
+    assert_eq!(batched_seq_ceiling(512), 1280);
+    // Never below the generation floor, and capped for review-sized budgets.
+    assert_eq!(batched_seq_ceiling(1024), 1536);
+    assert_eq!(batched_seq_ceiling(0), 768);
+    assert_eq!(batched_seq_ceiling(1600), 1632);
+}
 
 #[test]
 fn strip_think_block_handles_closed_unclosed_and_plain_responses() {

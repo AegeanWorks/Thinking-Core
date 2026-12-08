@@ -86,7 +86,30 @@ generated target is re-verified before it can enter the replay buffer.
 2. **Capacity growth.** The LoRA loop overwrites one rank-16 slot per bank and never
    trains the router, so `spawn_zero_init_expert_slot_top_half` cannot add usable
    capacity; training a new slot plus its router bias would make growth additive.
-3. **Eval batched decode after training.** Self-improve evaluations frequently run at
-   b=2..13 after training (wave 32 ran at b=32), roughly tripling eval time; free-VRAM
-   accounting after the trainer should be instrumented and fixed. This is now the highest
-   value loop change because it multiplies the number of gated trials per hour.
+3. **Eval batched decode under memory pressure.** Self-improve evaluations run at
+   b=2..23 depending on free VRAM, which triples eval time when the desktop holds memory.
+   Instrumentation on 2026-12-08 cleared the suspected trainer leak: free VRAM after
+   training is 6479 MiB (1 layer) vs 6461 MiB (4 layers) on a tiny eval, and 4171 vs 4153
+   MiB on the full suite, with the model at 1652 MiB. The cause is external GPU pressure,
+   not a retained allocation. The batched KV ceiling was reduced from 1536 to
+   `max_tokens + 768` so slot size follows the measured p90 (706) instead of a 1514-token
+   outlier. Controlled A/B on the same `wave14_experts.tc` and 5.4 GiB free: old ceiling
+   1536 ran 11 groups at b=25 in 151 s; new ceiling 1024 ran 8 groups at b=32 in 146 s,
+   both **120/241 with 0/241 outcome differences**. Under the memory pressure that
+   produced b=2..6, halving per-slot KV raises the batch by ~1.4-1.5x instead.
+
+## Evaluation reproducibility check
+
+The gate compares a fresh candidate against a stored baseline TSV, so the metric must not
+depend on batch geometry or the shell environment. Two controls on 2026-12-08:
+
+- The same `wave14_experts.tc` evaluated at b=23 and b=32 produced **0 differing outcomes**
+  in 241 tasks (118/241 both times). Batch geometry does not change decoded tokens.
+- The same file evaluated with `rustc` absent from `PATH` scored 118/241: the two missing
+  tasks were exactly `rust-merge-sorted` and `rust-two-sum-indices`, both failing with
+  `Failed spawning subprocess: No such file or directory`. With `~/.cargo/bin` on `PATH`
+  the file scored **120/241, identical to the stored `wave14_241.tsv`**.
+
+The baseline is therefore sound and the wave-17..32 plateau is a real weight effect, not
+measurement drift. Evaluation runs must use a login shell (or export `~/.cargo/bin`), or
+Rust and polyglot tasks silently fail.

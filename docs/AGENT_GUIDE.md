@@ -44,6 +44,7 @@ cargo run --release --features rocm -- generate ~/.thinking-core/models/SmolLM3-
 - **Never** run `git add .` — always stage files explicitly by name.
 - **Never** run raw `git push` — always push from the AIKit root via `aikit push thinking-core` (and only when the user explicitly asks to push).
 - If you add or rename any top-level file or directory, update the tree in `README.md` in the same commit (`aikit check` enforces this).
+- Rust and polyglot eval tasks shell out to `rustc`. Run eval/self-improve from a login shell or `export PATH="$HOME/.cargo/bin:$PATH"`; without it those tasks fail with `Failed spawning subprocess` and the same expert file scores about two tasks lower.
 
 ---
 
