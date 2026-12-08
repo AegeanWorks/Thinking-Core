@@ -1021,13 +1021,22 @@ pub mod rocm_eval {
             .checked_div(per_slot_bytes)
             .unwrap_or(0)
             .min(max_batch);
-        let batched_caches = if fit_batch >= 2 && opts.max_tokens + 2 < batched_max_seq {
-            model
-                .new_gpu_batched_kv_caches(fit_batch, batched_max_seq)
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
+        // Retry at smaller widths instead of dropping straight to sequential decode: a failed
+        // allocation at the theoretical fit (fragmentation, desktop pressure) would otherwise
+        // make an external-only benchmark run ~5-10x slower with no batching at all.
+        let mut batched_caches = Vec::new();
+        if opts.max_tokens + 2 < batched_max_seq {
+            let mut width = fit_batch;
+            while width >= 2 {
+                match model.new_gpu_batched_kv_caches(width, batched_max_seq) {
+                    Ok(caches) => {
+                        batched_caches = caches;
+                        break;
+                    }
+                    Err(_) => width /= 2,
+                }
+            }
+        }
         let d_batch_pos =
             DeviceBuf::alloc_bytes(batched_caches.first().map_or(1, |c| c.batch_size) * std::mem::size_of::<i32>())?;
         let mut graph: Option<GpuDecodeGraph> = None;
@@ -1513,9 +1522,23 @@ pub mod rocm_eval {
             }
 
             // 4c. Optional custom external JSONL benchmark suite tasks (--suite <path.jsonl>).
-            for task in &external_tasks {
-                let prompt = format_smollm3_chat(None, &task.prompt, opts.think);
-                let (resp, n, s) = ctx.generate(&prompt, opts.max_tokens)?;
+            // Decode the whole suite through the batched path; per-task generate here made
+            // external benchmarks 5-10x slower than the standard pools.
+            let external_prompts: Vec<String> = external_tasks
+                .iter()
+                .map(|task| format_smollm3_chat(None, &task.prompt, opts.think))
+                .collect();
+            let external_replies = if external_prompts.is_empty() {
+                Vec::new()
+            } else {
+                ctx.generate_batch(
+                    &external_prompts,
+                    opts.max_tokens,
+                    &batched_caches,
+                    &d_batch_pos,
+                )?
+            };
+            for (task, (resp, n, s)) in external_tasks.iter().zip(external_replies) {
                 total_toks += n;
                 total_secs += s;
                 if strip_think_block(&resp).is_none() {

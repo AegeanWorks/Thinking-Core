@@ -120,6 +120,31 @@ one Python task lost, canary KL 0.0327. **LockedTest confirms it: 104 -> 109 / 2
 state (`v4/wave33_experts.tc`). This is the first confirmed gain since wave 14 and it
 comes from combining rejected deltas, not from a longer training run.
 
+## Public cross-check: GSM8K does not transfer
+
+The internal 241-task suite cannot support an external model-quality claim, so the first
+200 GSM8K test problems were converted to the external JSONL math suite (final integer
+after `####`, commas stripped) and evaluated zero-shot under identical Q4 decoding
+(256 tokens, same chat template):
+
+| model state | GSM8K first-200 |
+|---|---|
+| raw SmolLM3-3B Q4 | **145/200 = 72.5%** |
+| wave14 experts | 144/200 = 72.0% |
+| adopted wave33 fused | 143/200 = 71.5% |
+
+The +31-task internal gain (92 -> 123) **does not transfer** to GSM8K; the two expert states
+are within one task of the base (a small, non-significant loss). The expert deltas specialise
+on the internal procedural families (parity counting, counterfactual pairs, context routing)
+and leave general grade-school arithmetic unchanged. Any publication must therefore frame the
+result as suite-internal, not as a general model improvement.
+
+Harness finding: external suites were decoded **one task at a time** in their scoring loop,
+bypassing batched decode, and the batch cap ignored them. They now run through
+`generate_batch` with the cap counting external tasks and allocation retries halving the
+width; a 32-problem probe dropped from 89 s to 29 s with identical outcomes, making public
+benchmarks practical.
+
 ## Fresh self-play sweep from wave33
 
 Four independent on-policy candidates were trained from the adopted 123 state with distinct
