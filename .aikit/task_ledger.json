@@ -1,34 +1,16 @@
 {
   "active_task": {
-    "active_phase": 3,
+    "active_phase": 4,
     "continuations": [],
-    "last_phase": "implementation",
-    "lease_until": 1796744444.69036,
+    "last_phase": "verification",
+    "lease_until": 1796745089.50166,
     "owner": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
     "started_by": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
     "status": "in_progress",
     "task_id": "thinking-core-additive-growth-2026-12-08",
-    "updated_at": 1796737244.69036
+    "updated_at": 1796737889.50166
   },
   "checkpoints": [
-    {
-      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
-      "description": "[1/4] Add an accuracy-aligned antithetic expert search to self-improve: evaluate Validation in-process, perturb the active slot B with an adaptive Rademacher radius, accept only a strict matched-accuracy gain inside the KL budget, confirm on LockedTest when a baseline is supplied, and persist only confirmed states; tests first, then a measured search wave",
-      "files_affected": [],
-      "impact_assessment": {
-        "benefits": "Search acceptance is the same matched-accuracy signal the gate uses, baseline and candidate are evaluated in one process so geometry is identical, and unchanged states are bit-exactly restored",
-        "mitigation": "Reuse run_micro_wave and its mock tests, add a validation-evaluator test with a fake scorer, require LockedTest confirmation for any promotion, 143-test suite plus 6/6 gates, and a measured search wave before delivery",
-        "risks": "contract: new optional CLI flags and JSON fields, existing self-improve path unchanged when disabled; dependency: none (existing GpuResidentModel perturb/snapshot/restore); concurrency: GPU evals stay serial inside one process; state: accepted deltas persist through the existing checksummed expert checkpoint, rejected ones restore exactly",
-        "why": "Every gradient/mix/data variant nets -9..0 on Validation while the daemon micro-wave already accepts accuracy-gated expert deltas, so the loop must optimise the gate metric itself instead of NLL"
-      },
-      "phase": "planning",
-      "phase_num": 2,
-      "plan_digest": "ca26ca1cdec121692f8a6847161bb5bf3d3bd43f6e8492310bd051412677fd71",
-      "status": "in_progress",
-      "task_id": "thinking-core-accuracy-search-2026-12-08",
-      "timestamp": 1796722858.96348,
-      "timestamp_str": "2026-12-08 12:40:58"
-    },
     {
       "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
       "description": "[2/4] Accuracy-aligned search implemented: --search-waves N evaluates the live Validation suite in-process, perturbs the active slot B with an antithetic Rademacher pair, accepts only a strict matched-accuracy gain inside the KL budget, confirms accepted waves on LockedTest via --confirm-baseline, and persists only confirmed state; --search-scale plus next_search_scale adapts the radius to KL headroom (first wave at 0.01 scored 120/241 on both sides with kl=0.0016, so the old halve-on-reject grew smaller). 145 tests, clippy clean; a 3-wave run at 0.04 is in flight",
@@ -361,6 +343,23 @@
       "task_id": "thinking-core-additive-growth-2026-12-08",
       "timestamp": 1796737244.69036,
       "timestamp_str": "2026-12-08 16:40:44"
+    },
+    {
+      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
+      "description": "[3/4] In-context additive growth delivered end to end: checkpoint v2 persists the per-bank additive byte with v1 read compatibility, grow-experts appends zero-B slots, and the top-K trainer now trains the last slot of a multi-slot additive bank (older slots frozen, CPU delta fallback on GPU). A 6-step run from wave33 on 128 traces scores 122/241 vs 123 (1 improve / 2 regress), canary KL 0.0079: the slot trains safely but adds no gain at this budget. 152 tests, clippy clean, 6/6 gates",
+      "files_affected": [],
+      "handoff": {
+        "evidence": "v4/grown2.log, v4/grown2_cand.tsv, docs/self_improve_plateau.md",
+        "next": "search growth configurations (slot count, data pool, lr/step budget) for a state above 123, or stop growth and retain wave33",
+        "open": "no growth config has beaten 123 yet",
+        "state": "additive infrastructure complete, first in-context run 122"
+      },
+      "phase": "verification",
+      "phase_num": 4,
+      "status": "in_progress",
+      "task_id": "thinking-core-additive-growth-2026-12-08",
+      "timestamp": 1796737889.50166,
+      "timestamp_str": "2026-12-08 16:51:29"
     }
   ],
   "version": 1
