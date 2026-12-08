@@ -1,6 +1,9 @@
 {
   "active_task": {
-    "active_phase": 3,
+    "active_phase": 5,
+    "completed_at": 1796717066.49501,
+    "completed_head": "bd3b873a6756e97050432e10a2f1179723fef8ca",
+    "completed_tree": "d96004e09217f85ffe3dc818bc33bdc4c0b62aa3",
     "continuations": [
       {
         "agent": "kilo",
@@ -22,7 +25,7 @@
     "lease_until": 1796723655.73506,
     "owner": "opencode",
     "started_by": "antigravity:1",
-    "status": "in_progress",
+    "status": "completed",
     "task_id": "thinking-core-v1",
     "updated_at": 1796716455.73506,
     "workspaces": [
@@ -673,6 +676,23 @@
           "path": "projects/thinking-core"
         }
       ]
+    },
+    {
+      "agent": "opencode",
+      "delivery": {
+        "forced": false,
+        "roots": [
+          ""
+        ]
+      },
+      "description": "Task 'thinking-core-v1' completed successfully.",
+      "head": "bd3b873a6756e97050432e10a2f1179723fef8ca",
+      "phase": "completed",
+      "phase_num": 5,
+      "status": "completed",
+      "task_id": "thinking-core-v1",
+      "timestamp": 1796717066.49501,
+      "timestamp_str": "2026-12-08 11:04:26"
     }
   ],
   "version": 1
