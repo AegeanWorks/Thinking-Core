@@ -3,32 +3,14 @@
     "active_phase": 3,
     "continuations": [],
     "last_phase": "implementation",
-    "lease_until": 1796755876.2078,
+    "lease_until": 1796758520.45478,
     "owner": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
     "started_by": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
     "status": "in_progress",
     "task_id": "thinking-core-bench-v2-2026-12-08",
-    "updated_at": 1796748676.2078
+    "updated_at": 1796751320.45478
   },
   "checkpoints": [
-    {
-      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
-      "checklists": "passed",
-      "description": "[4/4] Additive growth complete and measured but not adopted. Infrastructure: additive bank mode with bit-exact neutrality tests, checkpoint v2 with the persisted mode byte and v1 read compatibility, grow-experts zero-slot append, and a top-K trainer that trains the last slot of a multi-slot additive bank. Three in-context runs from wave33: 122/241 (6 steps, 1 layer), 121/241 (fresh pool, 8 steps, lr 3e-5) and 122/241 (wave29, 6 steps, 2 layers, lr 4e-5). No growth configuration beats the adopted wave33 at 123/241 Validation and 109/240 LockedTest, so no adoption. 152 tests, clippy clean, 6/6 gates",
-      "files_affected": [],
-      "handoff": {
-        "evidence": "v4/grown2.log, grown3.log, grown4.log, docs/self_improve_plateau.md",
-        "next": "growth is infrastructure-ready for a wider search over slot count, radius and data, or retain wave33 as the delivered best",
-        "open": "every update and growth direction from 123 lands at or below it",
-        "state": "no growth run above 123, adopted state unchanged"
-      },
-      "phase": "verification",
-      "phase_num": 4,
-      "status": "in_progress",
-      "task_id": "thinking-core-additive-growth-2026-12-08",
-      "timestamp": 1796738582.16891,
-      "timestamp_str": "2026-12-08 17:03:02"
-    },
     {
       "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
       "delivery": {
@@ -362,6 +344,23 @@
       "task_id": "thinking-core-bench-v2-2026-12-08",
       "timestamp": 1796748676.2078,
       "timestamp_str": "2026-12-08 19:51:16"
+    },
+    {
+      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
+      "description": "[4/6] M3 complete: 20 multi-file Rust refactor tasks (full-file rename, stale-symbol/API check, compile+canonical tests) and 20 mutation-scored test-authoring tasks, wired via --refactor/--testauthor. Measured at 384 tokens: refactor base 9/20, wave14 12/20, wave33 12/20 (+3 for both expert states, first real-work transfer); test-author 0/20 for all states after prompt/scoping/extraction hardening. 161 tests, clippy clean, 6/6 gates. Harness fix proves the delta transfers to Rust code edits but not to general math.",
+      "files_affected": [],
+      "handoff": {
+        "evidence": "v4/m3h_base|wave14|wave33 TSVs and logs, src/verify/refactor_tasks.rs, src/verify/test_author.rs, docs/self_improve_plateau.md",
+        "next": "M4 repo-patch v2 (vendored MIT/Apache snapshots, injected bugs, unified-diff apply, hidden tests, 40 tasks)",
+        "open": "test-author scaffold, M4-M6",
+        "state": "refactor category discriminates and favors experts"
+      },
+      "phase": "implementation",
+      "phase_num": 3,
+      "status": "in_progress",
+      "task_id": "thinking-core-bench-v2-2026-12-08",
+      "timestamp": 1796751320.45478,
+      "timestamp_str": "2026-12-08 20:35:20"
     }
   ],
   "version": 1
