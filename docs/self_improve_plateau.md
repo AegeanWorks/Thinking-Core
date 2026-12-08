@@ -141,7 +141,12 @@ safely but adds no gain at this budget. Two more growth configurations were also
 best: grown3 (fresh 62-trace pool, 8 steps, lr 3e-5) 121/241 (1 improve / 3 regress) and
 grown4 (wave29 traces, 6 steps, 2 layers, lr 4e-5) 122/241 (1 improve / 2 regress).
 Additive growth is now infrastructure-ready for a search over slots, radii and data, but no
-tested growth configuration beats the adopted 123/241 / 109/240 state.
+tested growth configuration beats the adopted 123/241 / 109/240 state. A second sweep with
+larger budgets and more slots continued the pattern: deep12 (2 slots, 12 steps, lr 3e-5,
+mixed wave26+29 pool of 243 traces) 122/241 (1 improve / 2 regress), slot3 (3 additive
+slots, 6 steps, 2 layers, lr 4e-5, same pool) 120/241 (1 improve / 4 regress), and deepslow
+(2 slots, 12 steps, lr 2e-5, wave32 traces) 122/241 (1 improve / 2 regress). No growth
+configuration, budget or slot count tested beats the adopted 123/241 / 109/240 state.
 
 ## Rank compaction
 
