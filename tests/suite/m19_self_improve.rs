@@ -412,6 +412,16 @@ fn ckpt_delta(ck: &ExpertCheckpoint) -> Vec<Vec<f32>> {
 }
 
 #[test]
+fn zero_checkpoint_has_exact_zero_delta_at_requested_rank() {
+    use thinking_core::model::expert_merge::zero_expert_checkpoint;
+    let ck = tiny_ckpt(0.3, 18);
+    let zero = zero_expert_checkpoint(&ck, 1).unwrap();
+    assert_eq!(zero.banks[0].bank.rank, 1);
+    assert!(ckpt_delta(&zero)[0].iter().all(|v| *v == 0.0));
+    assert!(zero_expert_checkpoint(&ck, 0).is_err());
+}
+
+#[test]
 fn compaction_truncates_rank_and_preserves_low_rank_deltas() {
     use thinking_core::model::expert_merge::compact_expert_checkpoint;
     let mut bank = GatedExpertBank::new(6, 5, 4, 1, 1);

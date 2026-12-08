@@ -148,6 +148,54 @@ pub fn same_kind(a: ExpertBankKind, b: ExpertBankKind) -> bool {
     a == b
 }
 
+/// Builds a zero-delta checkpoint with the same banks/routers at the requested rank.
+///
+/// Used as the neutral base for summing independent deltas: fusing it with weight 1
+/// alongside two checkpoints yields the exact additive combination of their deltas.
+pub fn zero_expert_checkpoint(
+    input: &ExpertCheckpoint,
+    rank: usize,
+) -> Result<ExpertCheckpoint, String> {
+    if rank == 0 || rank > 64 {
+        return Err(format!("Zero checkpoint rank {rank} is outside 1..=64."));
+    }
+    let mut banks = Vec::with_capacity(input.banks.len());
+    for record in &input.banks {
+        let bank = &record.bank;
+        let expert = LowRankExpert {
+            meta: ExpertSlot {
+                id: 0,
+                label: "zero".to_string(),
+                rank,
+                frozen: false,
+                routing_hits: 0,
+            },
+            a: Tensor2D::zeros(bank.in_dim, rank),
+            b: Tensor2D::zeros(rank, bank.out_dim),
+        };
+        banks.push(TopHalfExpertBank {
+            layer_idx: record.layer_idx,
+            kind: record.kind,
+            bank: GatedExpertBank::from_checkpoint_parts(
+                bank.in_dim,
+                bank.out_dim,
+                rank,
+                bank.top_k,
+                bank.router_weight.clone(),
+                bank.router_bias.clone(),
+                vec![expert],
+                0,
+            ),
+        });
+    }
+    Ok(ExpertCheckpoint {
+        waves: 0,
+        accepted: 0,
+        scale: 0.0,
+        banks,
+    })
+}
+
 /// Compacts every active slot to target_rank with a truncated SVD of its delta.
 ///
 /// delta = A@B has rank at most A.cols. QR of A gives A = Q R, so the delta is

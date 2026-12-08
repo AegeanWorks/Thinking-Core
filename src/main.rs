@@ -999,6 +999,68 @@ fn main() -> ExitCode {
                 }
             }
         }
+        "zero-experts" => {
+            use thinking_core::model::expert_merge::zero_expert_checkpoint;
+            use thinking_core::shell::expert_store::{load_expert_checkpoint, save_expert_checkpoint};
+            let mut input: Option<PathBuf> = None;
+            let mut out: Option<PathBuf> = None;
+            let mut rank = 1usize;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--json" => i += 1,
+                    "--in" | "--out" => {
+                        let Some(v) = args.get(i + 1) else {
+                            eprintln!("Error: missing path for '{}'.\nWhy: 'zero-experts' needs --in and --out.\nFix: pass '--in <file> --out <file> --rank 1'.", args[i]);
+                            return ExitCode::from(2);
+                        };
+                        let slot = if args[i] == "--in" { &mut input } else { &mut out };
+                        *slot = Some(PathBuf::from(v));
+                        i += 2;
+                    }
+                    "--rank" => {
+                        let Some(raw) = args.get(i + 1) else {
+                            eprintln!("Error: missing value for '--rank'.\nWhy: expected 1..=64.\nFix: pass '--rank 1'.");
+                            return ExitCode::from(2);
+                        };
+                        let Some(v) = raw.parse::<usize>().ok().filter(|v| (1..=64).contains(v)) else {
+                            eprintln!("Error: invalid '--rank' value '{raw}'.\nWhy: expected 1..=64.\nFix: pass '--rank 1'.");
+                            return ExitCode::from(2);
+                        };
+                        rank = v;
+                        i += 2;
+                    }
+                    other => {
+                        eprintln!("Error: unrecognized argument '{other}'.\nWhy: 'zero-experts' accepts --in, --out, --rank and --json.\nFix: run 'thinking-core zero-experts --in <file> --out <file> --rank 1'.");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            let (Some(input), Some(out)) = (input, out) else {
+                eprintln!("Error: missing checkpoint path.\nWhy: 'zero-experts' needs --in and --out.\nFix: pass '--in wave33.tc --out zero.tc --rank 1'.");
+                return ExitCode::from(2);
+            };
+            let run = (|| -> Result<usize, String> {
+                let ck = load_expert_checkpoint(&input)?.ok_or_else(|| format!("No expert checkpoint at '{}'.", input.display()))?;
+                let zero = zero_expert_checkpoint(&ck, rank)?;
+                save_expert_checkpoint(&out, &zero)?;
+                Ok(zero.banks.len())
+            })();
+            match run {
+                Ok(banks) => {
+                    if json_mode {
+                        println!("{{\"out\":\"{}\",\"banks\":{},\"rank\":{},\"delta\":\"zero\"}}", json_escape(&out.display().to_string()), banks, rank);
+                    } else {
+                        println!("ZeroExperts out={} banks={} rank={} delta=zero", out.display(), banks, rank);
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
         "compact-experts" => {
             use thinking_core::model::expert_checkpoint::ExpertCheckpoint;
             use thinking_core::model::expert_merge::compact_expert_checkpoint;
