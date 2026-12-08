@@ -732,6 +732,18 @@ fn escape_json_str(s: &str) -> String {
 pub fn classify_outcome_category(task_id: &str) -> &'static str {
     if task_id.contains('+') {
         "pairs"
+    } else if task_id.starts_with("nlm-") {
+        "nl_math"
+    } else if task_id.starts_with("refac-") {
+        "refactor"
+    } else if task_id.starts_with("tsta-") {
+        "test_author"
+    } else if task_id.starts_with("patch-") {
+        "repo_patch"
+    } else if task_id.starts_with("doc-") {
+        "long_doc"
+    } else if task_id.starts_with("schema-") {
+        "schema"
     } else if task_id.starts_with("proc-math-") {
         "math"
     } else if task_id.starts_with("proc-reason-") || task_id.starts_with("proc-reas-") {
@@ -780,8 +792,9 @@ pub fn classify_outcome_category(task_id: &str) -> &'static str {
 
 /// Aggregates `(task_id, passed)` outcomes into canonical capability buckets `(name, passed, total)`.
 pub fn summarize_outcomes_by_category(outcomes: &[(String, bool)]) -> Vec<(&'static str, usize, usize)> {
-    const ORDER: [&str; 14] = [
+    const ORDER: [&str; 20] = [
         "math",
+        "nl_math",
         "reasoning",
         "pairs",
         "rust",
@@ -789,6 +802,11 @@ pub fn summarize_outcomes_by_category(outcomes: &[(String, bool)]) -> Vec<(&'sta
         "cpp",
         "html",
         "mini_repo",
+        "repo_patch",
+        "refactor",
+        "test_author",
+        "long_doc",
+        "schema",
         "context",
         "ood_code_read",
         "ood_recall",
@@ -796,7 +814,7 @@ pub fn summarize_outcomes_by_category(outcomes: &[(String, bool)]) -> Vec<(&'sta
         "ood_reasoning",
         "other",
     ];
-    let mut counts = [(0usize, 0usize); 14];
+    let mut counts = [(0usize, 0usize); 20];
     for (tid, passed) in outcomes {
         let cat = classify_outcome_category(tid);
         if let Some(idx) = ORDER.iter().position(|&k| k == cat) {
@@ -832,6 +850,101 @@ pub fn format_category_breakdown_json(cats: &[(&'static str, usize, usize)]) -> 
     format!("{{{inner}}}")
 }
 
+
+/// Wilson 95% score interval for a pass rate (z = 1.96). Returns (low, high) in [0, 1].
+pub fn wilson_interval(passed: usize, total: usize) -> (f64, f64) {
+    if total == 0 {
+        return (0.0, 1.0);
+    }
+    let n = total as f64;
+    let p = passed as f64 / n;
+    let z = 1.96;
+    let denom = 1.0 + (z * z) / n;
+    let center = (p + (z * z) / (2.0 * n)) / denom;
+    let margin = z * ((p * (1.0 - p) / n + (z * z) / (4.0 * n * n)).sqrt()) / denom;
+    ((center - margin).max(0.0), (center + margin).min(1.0))
+}
+
+/// Category line with per-category 95% Wilson intervals, e.g. `math=12/20 (60.0%, CI 38.7-78.1%)`.
+pub fn format_category_breakdown_ci_line(cats: &[(&'static str, usize, usize)]) -> String {
+    cats.iter()
+        .map(|(name, p, t)| {
+            let (lo, hi) = wilson_interval(*p, *t);
+            format!(
+                "{name}={p}/{t} ({:.1}%, CI {:.1}-{:.1}%)",
+                (*p as f64 / *t as f64) * 100.0,
+                lo * 100.0,
+                hi * 100.0
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Pairs two outcome sets by task id and returns per-category (name, improved, regressed).
+pub fn category_paired_changes(
+    baseline: &[(String, bool)],
+    candidate: &[(String, bool)],
+) -> Vec<(String, usize, usize)> {
+    let mut cats: Vec<(String, usize, usize)> = Vec::new();
+    for (id, base_ok) in baseline {
+        let Some((_, cand_ok)) = candidate.iter().find(|(cid, _)| cid == id) else {
+            continue;
+        };
+        if base_ok == cand_ok {
+            continue;
+        }
+        let cat = classify_outcome_category(id).to_string();
+        match cats.iter_mut().find(|(c, _, _)| c == &cat) {
+            Some((_, imp, reg)) => {
+                if *cand_ok {
+                    *imp += 1;
+                } else {
+                    *reg += 1;
+                }
+            }
+            None => {
+                let entry = if *cand_ok { (cat, 1, 0) } else { (cat, 0, 1) };
+                cats.push(entry);
+            }
+        }
+    }
+    cats
+}
+
+/// First category whose candidate accuracy falls below the baseline's lower 95% Wilson bound.
+pub fn first_category_drop_beyond_ci(
+    baseline: &[(String, bool)],
+    candidate: &[(String, bool)],
+) -> Option<(String, usize, usize)> {
+    let mut seen: Vec<String> = Vec::new();
+    for (id, _) in baseline {
+        let cat = classify_outcome_category(id);
+        if seen.iter().any(|c| c == cat) {
+            continue;
+        }
+        seen.push(cat.to_string());
+        let base: Vec<&(String, bool)> = baseline
+            .iter()
+            .filter(|(i, _)| classify_outcome_category(i) == cat)
+            .collect();
+        let cand: Vec<&(String, bool)> = candidate
+            .iter()
+            .filter(|(i, _)| classify_outcome_category(i) == cat)
+            .collect();
+        if cand.len() != base.len() || base.is_empty() {
+            continue;
+        }
+        let base_passed = base.iter().filter(|entry| entry.1).count();
+        let cand_passed = cand.iter().filter(|entry| entry.1).count();
+        let (lower, _) = wilson_interval(base_passed, base.len());
+        if (cand_passed as f64) < lower * base.len() as f64 {
+            return Some((cat.to_string(), base_passed, cand_passed));
+        }
+    }
+    None
+}
+
 /// Maps any benchmark `task_id` into one of the 3 top-level capability pillars and a readable
 /// sub-skill label (`code-gen`, `repo-patch`, `code-trace`, `math`, `reasoning`, `counterfactual`,
 /// `long-context`, `recall`).
@@ -839,11 +952,17 @@ pub fn classify_outcome_pillar(task_id: &str) -> (&'static str, &'static str) {
     match classify_outcome_category(task_id) {
         "rust" | "python" | "cpp" | "html" => ("Coding & SWE", "code-gen"),
         "mini_repo" => ("Coding & SWE", "repo-patch"),
+        "repo_patch" => ("Coding & SWE", "repo-fix"),
+        "refactor" => ("Coding & SWE", "refactor"),
+        "test_author" => ("Coding & SWE", "test-author"),
         "ood_code_read" => ("Coding & SWE", "code-trace"),
         "math" => ("Reasoning & Math", "math"),
+        "nl_math" => ("Reasoning & Math", "nl-math"),
         "reasoning" | "ood_reasoning" => ("Reasoning & Math", "reasoning"),
         "pairs" => ("Reasoning & Math", "counterfactual"),
         "context" | "ood_context" => ("Context & Recall", "long-context"),
+        "long_doc" => ("Context & Recall", "long-doc"),
+        "schema" => ("Context & Recall", "schema"),
         "ood_recall" => ("Context & Recall", "recall"),
         _ => ("Other", "other"),
     }

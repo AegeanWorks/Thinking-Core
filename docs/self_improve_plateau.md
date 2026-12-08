@@ -250,6 +250,24 @@ The 3B model can copy a supporting sentence and emit mostly valid JSON zero-shot
 measure format and grounding fidelity rather than deep reasoning, which is what makes them
 stable regression shields for real work.
 
+## Benchmark v2 M6: re-baseline and promotion rule
+
+The six categories are aggregated over the same three states (zero-shot, 384 tokens). The
+category map now distinguishes `nl_math`, `refactor`, `test_author`, `repo_patch`,
+`long_doc` and `schema` (repo-patch ids are `patch-*` so they do not collide with the legacy
+mini-repo `repo-*` classifier), and every category reports a 95% Wilson interval.
+
+| state | nl-math | refactor | test-author | repo-patch | long-doc | schema | v2 total |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| base | 13/30 | 9/20 | 0/20 | 0/40 | 16/25 | 20/25 | 58/160 |
+| wave14 | 12/30 | 12/20 | 0/20 | 0/40 | 17/25 | 19/25 | 60/160 |
+| wave33 | 13/30 | 12/20 | 0/20 | 0/40 | 17/25 | 19/25 | 61/160 |
+
+Promotion is now gated on internal Validation plus LockedTest, external no-regression, and
+no category below its baseline's lower 95% Wilson bound (`--compare-categories`). The full
+composition, provenance, splits and limitations are in
+[`BENCHMARK_CARD.md`](BENCHMARK_CARD.md).
+
 ## Fresh self-play sweep from wave33
 
 Four independent on-policy candidates were trained from the adopted 123 state with distinct

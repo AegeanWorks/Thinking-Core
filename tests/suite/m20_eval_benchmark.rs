@@ -38,6 +38,41 @@ fn long_doc_verifier_requires_answer_and_verbatim_quote() {
     assert!(!verify_long_doc_sandboxed("ANSWER: 14:05 UTC", task).passed);
 }
 #[test]
+fn wilson_interval_brackets_rates_and_is_monotone_at_extremes() {
+    use thinking_core::eval::benchmark::wilson_interval;
+    let (lo0, hi0) = wilson_interval(0, 10);
+    assert!(lo0 < 0.01 && hi0 > 0.25, "{lo0} {hi0}");
+    let (lo10, hi10) = wilson_interval(10, 10);
+    assert!(hi10 > 0.99 && lo10 < 0.75, "{lo10} {hi10}");
+    let (lo5, hi5) = wilson_interval(5, 10);
+    assert!(lo5 > 0.2 && lo5 < 0.3 && hi5 > 0.7 && hi5 < 0.8, "{lo5} {hi5}");
+}
+
+#[test]
+fn benchmark_v2_ids_classify_to_their_own_categories() {
+    use thinking_core::eval::benchmark::classify_outcome_category;
+    assert_eq!(classify_outcome_category("nlm-60001"), "nl_math");
+    assert_eq!(classify_outcome_category("refac-00"), "refactor");
+    assert_eq!(classify_outcome_category("tsta-00"), "test_author");
+    assert_eq!(classify_outcome_category("patch-00"), "repo_patch");
+    assert_eq!(classify_outcome_category("doc-00"), "long_doc");
+    assert_eq!(classify_outcome_category("schema-00"), "schema");
+    assert_eq!(classify_outcome_category("repo-3"), "mini_repo");
+}
+
+#[test]
+fn category_gate_flags_only_drops_beyond_the_baseline_interval() {
+    use thinking_core::eval::benchmark::{category_paired_changes, first_category_drop_beyond_ci};
+    let mk = |passes: usize| -> Vec<(String, bool)> {
+        (0..10).map(|i| (format!("doc-{i}"), i < passes)).collect()
+    };
+    let base = mk(9);
+    assert!(first_category_drop_beyond_ci(&base, &mk(8)).is_none(), "8/10 stays inside");
+    assert!(first_category_drop_beyond_ci(&base, &mk(3)).is_some(), "3/10 is a real drop");
+    let changes = category_paired_changes(&base, &mk(8));
+    assert_eq!(changes, vec![("long_doc".to_string(), 0, 1)]);
+}
+#[test]
 fn repo_patch_tasks_are_forty_with_ten_per_bug_and_valid_apis() {
     use thinking_core::verify::repo_patch_tasks::{api_method, repo_patch_tasks};
     let tasks = repo_patch_tasks();

@@ -1721,6 +1721,7 @@ fn main() -> ExitCode {
             let mut audit_log_path: Option<PathBuf> = None;
             let mut compare_path: Option<PathBuf> = None;
             let mut compare_files: Option<(PathBuf, PathBuf)> = None;
+            let mut compare_categories: Option<(PathBuf, PathBuf)> = None;
             let mut alpha: f64 = 0.05;
             let mut comparisons: usize = 1;
             let mut think = false;
@@ -1854,6 +1855,14 @@ fn main() -> ExitCode {
                         };
                         compare_path = Some(PathBuf::from(p));
                         i += 1;
+                    }
+                    "--compare-categories" => {
+                        let (Some(a), Some(b)) = (args.get(i + 1), args.get(i + 2)) else {
+                            eprintln!("Error: '--compare-categories' requires two outcomes files.\nWhy: missing paths.\nFix: pass '--compare-categories base.tsv cand.tsv'.");
+                            return ExitCode::from(2);
+                        };
+                        compare_categories = Some((PathBuf::from(a), PathBuf::from(b)));
+                        i += 2;
                     }
                     "--compare-files" => {
                         let (Some(a), Some(b)) = (args.get(i + 1), args.get(i + 2)) else {
@@ -2043,6 +2052,40 @@ fn main() -> ExitCode {
             }
             if think && !max_tokens_set {
                 max_tokens = 512;
+            }
+            if let Some((base_p, cand_p)) = compare_categories {
+                use thinking_core::eval::benchmark::{
+                    category_paired_changes, first_category_drop_beyond_ci,
+                    format_category_breakdown_ci_line, summarize_outcomes_by_category,
+                };
+                use thinking_core::shell::eval_runner::load_eval_outcomes;
+                let base = match load_eval_outcomes(&base_p) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("Error: {e}");
+                        return ExitCode::from(1);
+                    }
+                };
+                let cand = match load_eval_outcomes(&cand_p) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("Error: {e}");
+                        return ExitCode::from(1);
+                    }
+                };
+                let cats = summarize_outcomes_by_category(&cand);
+                println!("candidate: {}", format_category_breakdown_ci_line(&cats));
+                for (cat, imp, reg) in category_paired_changes(&base, &cand) {
+                    println!("  {cat}: +{imp} / -{reg}");
+                }
+                if let Some((cat, before, after)) = first_category_drop_beyond_ci(&base, &cand) {
+                    eprintln!(
+                        "[gate] category '{cat}' dropped beyond its baseline 95% CI: {before} -> {after} passing"
+                    );
+                    return ExitCode::from(1);
+                }
+                println!("[gate] no category dropped beyond its baseline 95% CI");
+                return ExitCode::from(0);
             }
             if let Some((base_p, cand_p)) = compare_files {
                 use thinking_core::eval::mcnemar::mcnemar_by_task_id_adjusted;
@@ -2336,7 +2379,7 @@ fn main() -> ExitCode {
             }
             #[cfg(not(feature = "rocm"))]
             {
-                let _ = (dir_str, quant_str, experts_path, suite_path, split, save_outcomes, audit_log_path, compare_path, alpha, comparisons, think, math_count, nl_math_count, refactor_count, test_author_count, repo_patch_count, long_doc_count, schema_count, reasoning_count, pair_count, code_count, polyglot_count, repo_count, repo_proc_count, context_count, anvil_count, repair_turns, max_tokens);
+                let _ = (dir_str, quant_str, experts_path, suite_path, split, save_outcomes, audit_log_path, compare_path, compare_categories, alpha, comparisons, think, math_count, nl_math_count, refactor_count, test_author_count, repo_patch_count, long_doc_count, schema_count, reasoning_count, pair_count, code_count, polyglot_count, repo_count, repo_proc_count, context_count, anvil_count, repair_turns, max_tokens);
                 eprintln!("Error: 'eval' requires a ROCm-enabled build.\nWhy: live 3B held-out evaluation runs on GPU (use '--compare-files <base.tsv> <cand.tsv>' for offline McNemar tests).\nFix: build and run in WSL2 Ubuntu 24.04 with 'cargo build --release --features rocm'.");
                 ExitCode::from(2)
             }

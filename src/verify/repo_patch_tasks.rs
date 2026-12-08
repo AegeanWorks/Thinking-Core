@@ -164,7 +164,7 @@ pub fn repo_patch_tasks() -> Vec<RepoPatchTask> {
         .into_iter()
         .enumerate()
         .map(|(i, (bug, api, vi, ve, hi, he))| RepoPatchTask {
-            id: format!("repo-{i:02}"),
+            id: format!("patch-{i:02}"),
             bug,
             api,
             visible_input: vi,
