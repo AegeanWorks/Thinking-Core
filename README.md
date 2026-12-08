@@ -64,6 +64,7 @@ thinking-core/
 ├── kernels/                  <- Optional `--features rocm` fused RDNA 4 (`gfx1200`) HIP kernels
 ├── scripts/                  <- WSL2 Ubuntu 24.04 + ROCm 7.2+ (`librocdxg`) verify script
 ├── benchmarks/               <- Disjoint Anvil JSONL validation & locked_test suites
+├── bench_v2/                 <- Pinned vendored crates (license, PIN, SHA256) for repo-patch tasks
 ├── src/                      <- Rust core: model/, engine/, verify/, data/, eval/
 ├── tests/                    <- Consolidated `all.rs` + `suite/` (<100ms CPU tests)
 └── .aikit/                   <- AIKit project memory: record, ledger, guidelines, ADRs
