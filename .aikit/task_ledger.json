@@ -3,31 +3,14 @@
     "active_phase": 3,
     "continuations": [],
     "last_phase": "implementation",
-    "lease_until": 1796755172.40056,
+    "lease_until": 1796755876.2078,
     "owner": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
     "started_by": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
     "status": "in_progress",
     "task_id": "thinking-core-bench-v2-2026-12-08",
-    "updated_at": 1796747972.40056
+    "updated_at": 1796748676.2078
   },
   "checkpoints": [
-    {
-      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
-      "description": "[3/4] In-context additive growth delivered end to end: checkpoint v2 persists the per-bank additive byte with v1 read compatibility, grow-experts appends zero-B slots, and the top-K trainer now trains the last slot of a multi-slot additive bank (older slots frozen, CPU delta fallback on GPU). A 6-step run from wave33 on 128 traces scores 122/241 vs 123 (1 improve / 2 regress), canary KL 0.0079: the slot trains safely but adds no gain at this budget. 152 tests, clippy clean, 6/6 gates",
-      "files_affected": [],
-      "handoff": {
-        "evidence": "v4/grown2.log, v4/grown2_cand.tsv, docs/self_improve_plateau.md",
-        "next": "search growth configurations (slot count, data pool, lr/step budget) for a state above 123, or stop growth and retain wave33",
-        "open": "no growth config has beaten 123 yet",
-        "state": "additive infrastructure complete, first in-context run 122"
-      },
-      "phase": "verification",
-      "phase_num": 4,
-      "status": "in_progress",
-      "task_id": "thinking-core-additive-growth-2026-12-08",
-      "timestamp": 1796737889.50166,
-      "timestamp_str": "2026-12-08 16:51:29"
-    },
     {
       "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
       "checklists": "passed",
@@ -362,6 +345,23 @@
       "task_id": "thinking-core-bench-v2-2026-12-08",
       "timestamp": 1796747972.40056,
       "timestamp_str": "2026-12-08 19:39:32"
+    },
+    {
+      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
+      "description": "[3/6] M2 complete: natural-language math category with five unseen templates (rate x time, square-yard conversion, percentage discount, multi-step totals, trip minutes), exact integer answers, SplitMix64 parameters, disjoint 50k/60k/70k seed bands for Train/Validation/LockedTest, and an 8-gram cross-generator audit proving no parity-template overlap. Wired into the eval pool via --nlmath N (nlm-* ids, exact final integer) and measured on the 30-task Validation split: base 13/30 (43.3%), wave14 12/30, wave33 13/30, i.e. neutral on this unseen distribution. 158 tests, clippy clean, 6/6 gates",
+      "files_affected": [],
+      "handoff": {
+        "evidence": "v4/nl_base|wave14|wave33 logs and TSVs, src/verify/nl_math.rs, docs/self_improve_plateau.md",
+        "next": "M3 multi-file refactor and mutation-scored test authoring (40 tasks)",
+        "open": "M3-M6",
+        "state": "NL math live and neutral for the expert delta"
+      },
+      "phase": "implementation",
+      "phase_num": 3,
+      "status": "in_progress",
+      "task_id": "thinking-core-bench-v2-2026-12-08",
+      "timestamp": 1796748676.2078,
+      "timestamp_str": "2026-12-08 19:51:16"
     }
   ],
   "version": 1
