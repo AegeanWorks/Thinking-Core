@@ -1,37 +1,22 @@
 {
   "active_task": {
-    "active_phase": 5,
-    "completed_at": 1796735750.28932,
-    "completed_head": "ce206ca208a8e7bbb1e89a0581ae5b09110ed1c5",
-    "completed_tree": "4d1e6b23f63ed0bf337effb4c981ce94eb286092",
+    "active_phase": 2,
     "continuations": [],
-    "last_phase": "verification",
-    "lease_until": 1796742938.32202,
+    "impact_assessment": {
+      "benefits": "New capacity is output-neutral at birth and trainable with full gradient, while existing single-slot checkpoints remain bit-identical",
+      "mitigation": "Bit-exact single-slot and neutral-birth tests, ADR-004, staged milestones, 150 tests and 6/6 gates before any GPU adoption",
+      "risks": "contract: additive bank state and eventual checkpoint v2; dependency: none; concurrency: pure bank mode is CPU-only; state: mode persistence and multi-slot restore/training must stay backward compatible",
+      "why": "Top-k=1 cannot select a zero-bias slot, so the loop cannot add capacity and the fused 123 state is a sharp local optimum in every local search"
+    },
+    "last_phase": "planning",
+    "lease_until": 1796743849.66399,
     "owner": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
     "started_by": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
-    "status": "completed",
-    "task_id": "thinking-core-compact-2026-12-08",
-    "updated_at": 1796735738.32202
+    "status": "in_progress",
+    "task_id": "thinking-core-additive-growth-2026-12-08",
+    "updated_at": 1796736649.66399
   },
   "checkpoints": [
-    {
-      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
-      "checklists": "passed",
-      "description": "[3/3] Eval VRAM investigation complete: no trainer leak (free VRAM identical after 1 vs 4 train layers: 6479 vs 6461 MiB tiny eval, 4171 vs 4153 MiB full suite; model 1652 MiB); baseline sound (same expert file = 120/241 with rustc on PATH, 118 without because two Rust tasks failed to spawn rustc); batch geometry outcome-stable (b=23 vs b=32: 0/241 differences). Capped batched KV at max_tokens+768 (p90=706): b 25->32, 11->8 groups, 151s->146s, 0/241 outcome differences. 143 tests, clippy clean, 6/6 gates",
-      "files_affected": [],
-      "handoff": {
-        "evidence": "v4/before_old.log, after_path.log, before_cap.tsv/after_path.tsv, docs/self_improve_plateau.md",
-        "next": "rerun self-improve waves with the faster eval and pin batch geometry if future pressure returns",
-        "open": "wave-level promotions still 0 because the update direction, not eval throughput, is the limit",
-        "state": "cap committed, outcomes identical"
-      },
-      "phase": "verification",
-      "phase_num": 4,
-      "status": "in_progress",
-      "task_id": "thinking-core-eval-vram-2026-12-08",
-      "timestamp": 1796722598.38135,
-      "timestamp_str": "2026-12-08 12:36:38"
-    },
     {
       "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
       "delivery": {
@@ -364,6 +349,24 @@
       "task_id": "thinking-core-compact-2026-12-08",
       "timestamp": 1796735750.28932,
       "timestamp_str": "2026-12-08 16:15:50"
+    },
+    {
+      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
+      "description": "[1/3] Additive expert growth: GatedExpertBank.additive sums every unmasked slot with weight 1, proven bit-identical for one slot and exactly neutral for a zero-B growth slot, with a dedicated test and ADR-004. Next milestones: persist the mode in the checkpoint (v2, v1 read compatibility) and relax the top-K LoRA trainer plus GPU expert mirror from exactly-one-slot to multi-slot, then grow a slot on wave33 and gate Validation 123/241 plus LockedTest 109/240",
+      "files_affected": [],
+      "impact_assessment": {
+        "benefits": "New capacity is output-neutral at birth and trainable with full gradient, while existing single-slot checkpoints remain bit-identical",
+        "mitigation": "Bit-exact single-slot and neutral-birth tests, ADR-004, staged milestones, 150 tests and 6/6 gates before any GPU adoption",
+        "risks": "contract: additive bank state and eventual checkpoint v2; dependency: none; concurrency: pure bank mode is CPU-only; state: mode persistence and multi-slot restore/training must stay backward compatible",
+        "why": "Top-k=1 cannot select a zero-bias slot, so the loop cannot add capacity and the fused 123 state is a sharp local optimum in every local search"
+      },
+      "phase": "planning",
+      "phase_num": 2,
+      "plan_digest": "887579c707298de2c7adebe26e85443bf4f3168bbd70a1522204a8d869634671",
+      "status": "in_progress",
+      "task_id": "thinking-core-additive-growth-2026-12-08",
+      "timestamp": 1796736649.66399,
+      "timestamp_str": "2026-12-08 16:30:49"
     }
   ],
   "version": 1
