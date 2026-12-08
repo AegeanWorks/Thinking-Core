@@ -1,71 +1,19 @@
 {
   "active_task": {
-    "active_phase": 2,
+    "active_phase": 5,
+    "completed_at": 1796725648.79832,
+    "completed_head": "a287036ec20b7b2b94377fba4b3009bba53682ab",
+    "completed_tree": "36aa02015dd4b18a6d78c56c065229868ab18d35",
     "continuations": [],
-    "impact_assessment": {
-      "benefits": "Output is bit-identical at birth, the router and checkpoint format are unchanged, and only the trainer gains new directions; capacity scales with rank/16",
-      "mitigation": "Pure bit-exact delta test, 146-test suite, clippy, 6/6 gates, then a measured rank-32 Validation gated wave before delivery",
-      "risks": "contract: additive --grow-rank flag, no format change; dependency: none; concurrency: GPU serial; state: expanded rank persists in the existing checksummed checkpoint, failures roll back",
-      "why": "Gradients, objectives, data, strength, accuracy search and thinking mode all fail on the single rank-16 slot; growth needs capacity that does not exist in that subspace"
-    },
-    "last_phase": "planning",
-    "lease_until": 1796732603.79709,
+    "last_phase": "verification",
+    "lease_until": 1796732844.98484,
     "owner": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
     "started_by": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
-    "status": "in_progress",
+    "status": "completed",
     "task_id": "thinking-core-rank-growth-2026-12-08",
-    "updated_at": 1796725403.79709
+    "updated_at": 1796725644.98484
   },
   "checkpoints": [
-    {
-      "agent": "opencode:ses_dade481bbffdJYm4yhtREmWsLw",
-      "continued_from": "antigravity",
-      "description": "[1/5] Verified-gap + measurement plan: M1 instrument self-play phases and run a controlled old/new A/B; M2 single profile table, JSON pillars, procedural compile/diversity, profile corner cases; M3 scheduling decision from M1; M4 speed-aware promotion gate; M5 procedural-pipeline 241 wave + delivery.",
-      "files_affected": [],
-      "impact_assessment": {
-        "benefits": "A trustworthy speed/quality baseline, one source of truth for profile presets, machine-readable pillar output, compiled procedural references, and a promotion gate that does not accept throughput regressions.",
-        "mitigation": "Failing-first tests for pure code, identical flags/seeds/baseline for the A/B with 3 repeats and recorded commands, no behavior change in M1 instrumentation, and aikit check 5/5 after each milestone.",
-        "risks": "contract: eval --json adds pillars/subskills and the profile table must preserve the exact 241 mix; dependency: none; concurrency: old/new A/B and pure no-PLD probes share the GPU and must run serially; state: takeover from antigravity and new self-play counters must not change scheduling or sampled traces.",
-        "why": "The 241 re-baseline is significant (+28, p=9e-5), but the self-play 3-5x claim is not supported by a controlled A/B, the new procedural pipeline has no quality result, and verified preset/test gaps remain."
-      },
-      "phase": "planning",
-      "phase_num": 2,
-      "plan_digest": "482d8700881a4384c0df42c12fca4a8036f25c55832a161672ed82174990f5ae",
-      "status": "in_progress",
-      "task_id": "thinking-core-v1",
-      "timestamp": 1796678980.54816,
-      "timestamp_str": "2026-12-08 00:29:40",
-      "workspaces": [
-        {
-          "name": "thinking-core",
-          "path": "projects/thinking-core"
-        }
-      ]
-    },
-    {
-      "agent": "opencode:ses_dade481bbffdJYm4yhtREmWsLw",
-      "description": "[1/5] Benchmark v2: M1 freeze v1 with benchmark card, generated block manifest and provenance audit; M2 skill x source taxonomy, Anvil sub-block naming and reporting; M3 power analysis + supplemental suite for underpowered blocks; M4 full LockedTest final gate + public-anchor decision; M5 re-baseline, per-block CIs, docs and delivery.",
-      "files_affected": [],
-      "impact_assessment": {
-        "benefits": "A reproducible v1 benchmark card and manifest, clear custom-vs-Anvil reporting, a power-based policy for block claims, a supplemental suite for repo/recall/reasoning, and a full LockedTest final gate.",
-        "mitigation": "Generate the block manifest from code and test it against the 241 generators; freeze v1 before adding tasks; report n, CIs and discordants per block; re-baseline only under a new benchmark version.",
-        "risks": "contract: keep anvil-* IDs, --anvil and existing JSON keys for v1 baseline compatibility; dependency: none; concurrency: the background GPU A/B is separate and benchmark work is docs/tests; state: v1 must stay frozen and no saved baseline may be mutated.",
-        "why": "The 241 task composite is the promotion benchmark, but it is 100% internal, several blocks are too small for inference, Anvil is an opaque internal suite, and LockedTest is not the final gate. The benchmark must be frozen and documented before more waves or benchmark claims."
-      },
-      "phase": "planning",
-      "phase_num": 2,
-      "plan_digest": "73c2cf4025b7fcd9a194b815980ec9a877f9498654415d3a8c1af91feb581466",
-      "status": "in_progress",
-      "task_id": "thinking-core-v1",
-      "timestamp": 1796680338.70674,
-      "timestamp_str": "2026-12-08 00:52:18",
-      "workspaces": [
-        {
-          "name": "thinking-core",
-          "path": "projects/thinking-core"
-        }
-      ]
-    },
     {
       "agent": "opencode:ses_dade481bbffdJYm4yhtREmWsLw",
       "checklists": "passed",
@@ -402,6 +350,41 @@
       "task_id": "thinking-core-rank-growth-2026-12-08",
       "timestamp": 1796725403.79709,
       "timestamp_str": "2026-12-08 13:23:23"
+    },
+    {
+      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
+      "checklists": "passed",
+      "description": "[2/3] Rank growth implemented and measured: GatedExpertBank::expand_rank preserves A@B bit-exactly at birth (new A seeded 0.02, new B zero) with a dedicated test; GpuResidentModel::expand_top_half_expert_rank plus --grow-rank R expose it (ADR-003). Rank-32 wave: 3 improve / 9 regress, net -6, NLL 2.2614->2.2626, KL 0.0084, rolled back. Capacity alone does not create an accuracy direction at this strength. 146 tests, clippy clean, 6/6 gates",
+      "files_affected": [],
+      "handoff": {
+        "evidence": "v4/grow32.log, docs/self_improve_plateau.md, ADR-003",
+        "next": "decide whether to attempt full-parameter/reference-model DPO outside the rank/slot constraint, or accept the documented plateau",
+        "open": "no mechanism among gradients, objectives, data, search, think mode or rank has produced a net gain",
+        "state": "rank growth delivered but net -6"
+      },
+      "phase": "verification",
+      "phase_num": 4,
+      "status": "in_progress",
+      "task_id": "thinking-core-rank-growth-2026-12-08",
+      "timestamp": 1796725644.98484,
+      "timestamp_str": "2026-12-08 13:27:24"
+    },
+    {
+      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
+      "delivery": {
+        "forced": false,
+        "roots": [
+          ""
+        ]
+      },
+      "description": "Task 'thinking-core-rank-growth-2026-12-08' completed successfully.",
+      "head": "a287036ec20b7b2b94377fba4b3009bba53682ab",
+      "phase": "completed",
+      "phase_num": 5,
+      "status": "completed",
+      "task_id": "thinking-core-rank-growth-2026-12-08",
+      "timestamp": 1796725648.79832,
+      "timestamp_str": "2026-12-08 13:27:28"
     }
   ],
   "version": 1
