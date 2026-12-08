@@ -127,14 +127,17 @@ The internal 241-task suite cannot support an external model-quality claim, so t
 after `####`, commas stripped) and evaluated zero-shot under identical Q4 decoding
 (256 tokens, same chat template):
 
-| model state | GSM8K first-200 |
+| model state | GSM8K first-200 (all-batched) |
 |---|---|
-| raw SmolLM3-3B Q4 | **145/200 = 72.5%** |
-| wave14 experts | 144/200 = 72.0% |
+| raw SmolLM3-3B Q4 | **148/200 = 74.0%** |
+| wave14 experts | 146/200 = 73.0% |
 | adopted wave33 fused | 143/200 = 71.5% |
 
-The +31-task internal gain (92 -> 123) **does not transfer** to GSM8K; the two expert states
-are within one task of the base (a small, non-significant loss). The expert deltas specialise
+The +31-task internal gain (92 -> 123) **does not transfer** to GSM8K. The expert states are
+2-5 tasks below the base (well inside the ~±6 pp 95% interval for n=200): a small, not
+significant specialisation cost rather than a gain. (The earlier sequential-decode run gave
+145/144/143, so absolute GSM8K numbers carry ~2% batch-geometry drift; the three states above
+share the same batched geometry, which is what makes their comparison valid.) The expert deltas specialise
 on the internal procedural families (parity counting, counterfactual pairs, context routing)
 and leave general grade-school arithmetic unchanged. Any publication must therefore frame the
 result as suite-internal, not as a general model improvement.
