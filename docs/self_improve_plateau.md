@@ -120,6 +120,32 @@ one Python task lost, canary KL 0.0327. **LockedTest confirms it: 104 -> 109 / 2
 state (`v4/wave33_experts.tc`). This is the first confirmed gain since wave 14 and it
 comes from combining rejected deltas, not from a longer training run.
 
+## Pre-14 wave inventory
+
+Decoding every saved checkpoint's last-layer MLP `B` matrix shows waves 1-19 contain only
+five distinct deltas:
+
+| state | waves | B norm | Validation (241) |
+|---|---|---|---|
+| I | 1, 2 | 0.242-0.257 | 93 |
+| II | 3 | 0.4665 | 104 |
+| III | 4 | 0.5128 | 110 |
+| IV | 5-13 (8 is absent) | 0.3726 | 113 |
+| V | 14-19 | 0.3793 | 120 |
+
+Within each group the B cosine is 1.00, so replaying those waves was evaluating the same
+checkpoint. Mixing the best early state (W4) into the fused 123 state at 0.2 and 0.35
+weight produced 116 and 113: the early deltas are near-orthogonal to the later ones
+(cosine -0.1) but much weaker, so they dilute rather than complement. The pre-14 waves
+are therefore not a source of extra gains.
+
+Iterative fusion from the new 123 state was tested too: a fresh candidate trained on the
+same 128 traces regressed 2 improve / 12 regress against `baseline_123` (`kl=0.0116`), and
+fusing it back at 0.40 and 0.55 weight scored 117 and 114. One fusion pass extracted the
+available complementarity between independent candidates; refining the same point further
+does not compound. The confirmed best remains the adopted `wave33_experts.tc`
+(123/241 Validation, 109/240 LockedTest).
+
 ## Rank-expanded capacity (first result)
 
 `--grow-rank R` embeds the accepted rank-16 delta into a rank-R slot bit-exactly (new A
