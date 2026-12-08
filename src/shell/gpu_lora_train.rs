@@ -22,7 +22,8 @@ use crate::engine::lora_grad::{
 };
 use crate::engine::micro_trainer::{run_micro_wave, MicroWaveEvaluator};
 use crate::engine::self_improve::{
-    kl_divergence_logits, next_search_scale, MicroWavePolicy, WaveScore,
+    first_failed_external_gate, kl_divergence_logits, next_search_scale, MicroWavePolicy,
+    WaveScore,
 };
 use crate::engine::trace_buffer::{TraceBuffer, VerifiedTrace};
 use crate::eval::benchmark::EvalSplit;
@@ -907,6 +908,10 @@ pub struct SelfImproveCycleOptions {
     pub confirm_baseline: Option<std::path::PathBuf>,
     /// Initial Rademacher radius for `--search-waves` accuracy search.
     pub search_scale: f32,
+    /// Mandatory external regression gates: `(suite.jsonl, baseline outcomes.tsv)` pairs.
+    /// A candidate is promoted only when every suite has `improvements >= regressions`
+    /// against its fixed baseline, so internal gains cannot be bought with external loss.
+    pub external_gates: Vec<(std::path::PathBuf, std::path::PathBuf)>,
 }
 
 impl Default for SelfImproveCycleOptions {
@@ -933,6 +938,7 @@ impl Default for SelfImproveCycleOptions {
             promote_min_net_gain: None,
             confirm_baseline: None,
             search_scale: 0.01,
+            external_gates: Vec::new(),
         }
     }
 }
@@ -1017,6 +1023,39 @@ fn eval_options_for_split(opts: &SelfImproveCycleOptions, split: EvalSplit) -> E
         max_tokens: opts.eval_max_tokens,
         skip_probes: !matches!(split, EvalSplit::Validation) || opts.min_tps.is_none(),
     }
+}
+
+/// Evaluates the current model on every external gate suite and compares it with the fixed
+/// baseline outcomes, returning `(suite, improvements, regressions)` per gate.
+fn external_gate_counts(
+    model: &mut GpuResidentModel,
+    gpu: &RocmBackend,
+    tok: &BpeTokenizer,
+    opts: &SelfImproveCycleOptions,
+) -> Result<Vec<(String, usize, usize)>, String> {
+    let mut out = Vec::with_capacity(opts.external_gates.len());
+    for (suite, baseline) in &opts.external_gates {
+        let mut eval_opts = eval_options_for_split(opts, EvalSplit::Validation);
+        eval_opts.suite_path = Some(suite.clone());
+        eval_opts.math_count = 0;
+        eval_opts.reasoning_count = 0;
+        eval_opts.pair_count = 0;
+        eval_opts.code_count = 0;
+        eval_opts.polyglot_count = 0;
+        eval_opts.repo_count = 0;
+        eval_opts.repo_proc_count = 0;
+        eval_opts.context_count = 0;
+        eval_opts.anvil_count = 0;
+        let cand = run_gpu_eval_on_loaded(model, gpu, tok, &eval_opts)?;
+        let base = load_eval_outcomes(baseline)?;
+        let mc = mcnemar_by_task_id_adjusted(&base, &cand.outcomes, opts.alpha, 1)?;
+        out.push((
+            suite.display().to_string(),
+            mc.counts.improvements,
+            mc.counts.regressions,
+        ));
+    }
+    Ok(out)
 }
 
 /// Evaluates the candidate on LockedTest and compares it with the fixed confirmation baseline.
@@ -1251,6 +1290,22 @@ pub fn run_self_improve_cycle(
             } else {
                 None
             };
+            // Mandatory external-regression gate: never trade public capability for internal tasks.
+            let gates = external_gate_counts(model, gpu, tok, opts)?;
+            if let Some((suite, imp, reg)) = first_failed_external_gate(&gates) {
+                rollback(model, &snapshot_ab)?;
+                return Ok(SelfImproveCycleReport {
+                    traces_collected: traces.len(),
+                    train_report: Some(train_report),
+                    canary_kl,
+                    mcnemar: Some(mc),
+                    confirmation,
+                    promoted: false,
+                    reason: format!(
+                        "Rolled back: external gate '{suite}' lost ground ({reg} regressions vs {imp} improvements); internal gains cannot buy external capability."
+                    ),
+                });
+            }
             if let Some(p) = experts_path {
                 let ckpt = model.export_top_half_expert_banks(1, 1);
                 save_expert_checkpoint(p, &ckpt)?;
@@ -1876,6 +1931,23 @@ pub fn run_continuous_self_improve(
                 } else {
                     None
                 };
+                // Mandatory external-regression gate (same rule as the single-cycle path).
+                let gates = external_gate_counts(model, gpu, tok, opts)?;
+                if let Some((suite, imp, reg)) = first_failed_external_gate(&gates) {
+                    rollback(model, &snapshot_ab)?;
+                    let rep = SelfImproveCycleReport {
+                        traces_collected: replay_buffer.len(),
+                        train_report: Some(train_report),
+                        canary_kl,
+                        mcnemar: Some(mc),
+                        confirmation,
+                        promoted: false,
+                        reason: format!(
+                            "Rolled back: external gate '{suite}' lost ground ({reg} regressions vs {imp} improvements); internal gains cannot buy external capability."
+                        ),
+                    };
+                    return Ok((rep, false, true, None));
+                }
                 if let Some(p) = experts_path {
                     let ckpt = model.export_top_half_expert_banks(cycle as u64, next_promos as u64);
                     save_expert_checkpoint(p, &ckpt)?;

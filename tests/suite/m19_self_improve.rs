@@ -536,6 +536,17 @@ fn fused_checkpoints_represent_the_weighted_delta_sum_exactly() {
 }
 
 #[test]
+fn external_gate_rejects_any_net_external_loss() {
+    use thinking_core::engine::self_improve::first_failed_external_gate;
+    let ok = [("gsm8k".to_string(), 3usize, 2usize), ("humaneval".to_string(), 1, 1)];
+    assert!(first_failed_external_gate(&ok).is_none(), "net zero or better must pass");
+    let bad = [("a".to_string(), 3, 0), ("b".to_string(), 2, 4)];
+    let failed = first_failed_external_gate(&bad).expect("a net loss must fail");
+    assert_eq!(failed.0, "b");
+    assert!(first_failed_external_gate(&[]).is_none());
+}
+
+#[test]
 fn accuracy_search_radius_follows_kl_headroom() {
     use thinking_core::engine::self_improve::next_search_scale;
     // Far below budget: the trial was too small, grow.

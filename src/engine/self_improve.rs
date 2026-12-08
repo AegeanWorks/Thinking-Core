@@ -318,6 +318,15 @@ impl AdaptivePerturbScale {
     }
 }
 
+/// Returns the first external gate that lost net tasks (`regressions > improvements`).
+///
+/// Used by the promotion path so internal gains cannot be bought with public-benchmark loss.
+pub fn first_failed_external_gate(
+    gates: &[(String, usize, usize)],
+) -> Option<&(String, usize, usize)> {
+    gates.iter().find(|(_, imp, reg)| reg > imp)
+}
+
 /// Adaptive radius for accuracy-aligned search, driven by KL headroom rather than luck.
 ///
 /// A rejected trial whose KL stayed far below budget was too *small* to move any task, so

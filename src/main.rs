@@ -236,7 +236,7 @@ fn print_help() {
     println!("  train [waves] [port]            Run verified-task expert micro-waves on a running daemon");
     println!("  inspect-model <dir> [--json]    Inspect downloaded HF safetensors model directory");
     println!("  eval <dir> [opts]               Run held-out math + Rust + KL + tok/s scorecard (--profile full|fast --quant q4|bf16 --experts P --think --json)");
-    println!("  self-improve <dir> [opts]       Run Train self-play + GPU LoRA + Validation McNemar gate (--profile full|fast --baseline P --steps N --lr F --min-tps F --search-waves N --grow-rank R --confirm-baseline FILE --json)");
+    println!("  self-improve <dir> [opts]       Run Train self-play + GPU LoRA + Validation McNemar gate (--profile full|fast --baseline P --steps N --lr F --min-tps F --search-waves N --grow-rank R --gate-external SUITE=TSV --confirm-baseline FILE --json)");
     println!("  generate <dir> <prompt> [opts]  Run live KV-cached generation (--max-tokens N --think --temp F --top-p F --seed U --json)");
     println!("  config [--json]                 Print active Wave 0 trunk config and VRAM KV budget");
     println!("  bench-base                      Print Wave 0 KV/VRAM comparison (SmolLM3-3B vs Qwen3-1.7B)");
@@ -2296,6 +2296,7 @@ fn main() -> ExitCode {
             let mut search_waves = 0usize;
             let mut search_scale = 0.01f32;
             let mut grow_rank = 0usize;
+            let mut external_gates: Vec<(PathBuf, PathBuf)> = Vec::new();
             let mut train_math = 8usize;
             let mut train_reasoning = 0usize;
             let mut train_offset = 0usize;
@@ -2509,6 +2510,18 @@ fn main() -> ExitCode {
                         min_tps = Some(v);
                         i += 2;
                     }
+                    "--gate-external" => {
+                        let Some(raw) = args.get(i + 1) else {
+                            eprintln!("Error: missing value for '--gate-external'.\nWhy: expected SUITE.jsonl=BASELINE.tsv.\nFix: pass '--gate-external gsm8k.jsonl=gsm8k.tsv'.");
+                            return ExitCode::from(2);
+                        };
+                        let Some((suite, baseline)) = raw.split_once('=') else {
+                            eprintln!("Error: invalid '--gate-external' value '{raw}'.\nWhy: expected SUITE.jsonl=BASELINE.tsv.\nFix: pass '--gate-external gsm8k.jsonl=gsm8k.tsv'.");
+                            return ExitCode::from(2);
+                        };
+                        external_gates.push((PathBuf::from(suite), PathBuf::from(baseline)));
+                        i += 2;
+                    }
                     "--profile" => {
                         // Validated and applied in the prescan above.
                         i += 2;
@@ -2534,7 +2547,7 @@ fn main() -> ExitCode {
                         i += 1;
                     }
                     other => {
-                        eprintln!("Error: unrecognized or unexpected argument '{other}'.\nWhy: 'self-improve' rejects unknown flags and extra positional args.\nFix: valid flags are --cycles, --quant, --think, --no-think, --experts, --baseline, --suite, --load-traces, --save-traces, --save-candidate, --save-candidate-experts, --profile, --train-math, --train-reasoning, --train-offset, --train-code, --train-polyglot, --train-repo, --train-perturb, --train-exact, --train-context, --samples, --steps, --train-layers, --rank, --lr, --cpo-beta, --cpo-gamma, --sft-weight, --eval-math, --eval-reasoning, --eval-pairs, --eval-code, --eval-polyglot, --eval-repo, --eval-context, --eval-anvil, --max-tokens, --alpha, --comparisons, --promote-net-gain, --kl-budget, --min-tps, --search-waves N, --search-scale F, --grow-rank R, --confirm-baseline FILE, --json.");
+                        eprintln!("Error: unrecognized or unexpected argument '{other}'.\nWhy: 'self-improve' rejects unknown flags and extra positional args.\nFix: valid flags are --cycles, --quant, --think, --no-think, --experts, --baseline, --suite, --load-traces, --save-traces, --save-candidate, --save-candidate-experts, --profile, --train-math, --train-reasoning, --train-offset, --train-code, --train-polyglot, --train-repo, --train-perturb, --train-exact, --train-context, --samples, --steps, --train-layers, --rank, --lr, --cpo-beta, --cpo-gamma, --sft-weight, --eval-math, --eval-reasoning, --eval-pairs, --eval-code, --eval-polyglot, --eval-repo, --eval-context, --eval-anvil, --max-tokens, --alpha, --comparisons, --promote-net-gain, --kl-budget, --min-tps, --search-waves N, --search-scale F, --grow-rank R, --gate-external SUITE=TSV, --confirm-baseline FILE, --json.");
                         return ExitCode::from(2);
                     }
                 }
@@ -2621,6 +2634,7 @@ fn main() -> ExitCode {
                         promote_min_net_gain: promote_net_gain,
                         confirm_baseline,
                         search_scale,
+                        external_gates,
                         ..SelfImproveCycleOptions::default()
                     };
                     if search_waves > 0 {
@@ -2765,7 +2779,7 @@ fn main() -> ExitCode {
             {
                 let _ = (
                     dir_str, quant_str, experts_path, baseline_path, suite_path, load_traces_path,
-                    save_traces_path, save_cand_path, save_cand_experts, cycles, search_waves, search_scale, grow_rank, train_math, train_reasoning,
+                    save_traces_path, save_cand_path, save_cand_experts, cycles, search_waves, search_scale, grow_rank, external_gates, train_math, train_reasoning,
                     train_offset, train_code, train_polyglot, train_repo, train_perturb, train_exact, train_context, samples, steps,
                     train_layers, rank, lr, cpo_beta, cpo_gamma, sft_weight, eval_math,
                     eval_reasoning, eval_pairs, eval_code, eval_polyglot, eval_repo, eval_context, eval_anvil, max_tokens, alpha, comparisons, promote_net_gain, kl_budget, min_tps, confirm_baseline, think,
