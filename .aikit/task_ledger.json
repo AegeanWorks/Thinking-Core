@@ -1,37 +1,22 @@
 {
   "active_task": {
-    "active_phase": 5,
-    "completed_at": 1796741854.89045,
-    "completed_head": "753ec0a1cbfdc3deb47888e939b0cbe7298bef99",
-    "completed_tree": "997d3bd01fb294e4eb92edfc99c1c6bafc756b35",
+    "active_phase": 2,
     "continuations": [],
-    "last_phase": "verification",
-    "lease_until": 1796749054.09088,
+    "impact_assessment": {
+      "benefits": "External validity check for the adopted expert state and a fresh selection signal for future waves, with no new model code",
+      "mitigation": "Fixed first-200 subset (no cherry-picking), identical decoding flags, saved outcome TSVs, and a documented subset limitation",
+      "risks": "contract: uses the existing --suite loader only; dependency: none added to the crate (dataset is local); concurrency: GPU serial; state: no checkpoint changes",
+      "why": "The 241-task suite is internal and cannot support any external model-quality claim; a public, execution-free benchmark is the cheapest honest cross-check"
+    },
+    "last_phase": "planning",
+    "lease_until": 1796749220.65848,
     "owner": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
     "started_by": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
-    "status": "completed",
-    "task_id": "thinking-core-gsearch-2026-12-08",
-    "updated_at": 1796741854.09088
+    "status": "in_progress",
+    "task_id": "thinking-core-public-bench-2026-12-08",
+    "updated_at": 1796742020.65848
   },
   "checkpoints": [
-    {
-      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
-      "checklists": "passed",
-      "description": "[3/3] CONFIRMED GAIN: exact delta fusion of two rejected candidates (A: wave32 -4, B: 300-pool 0) at weights 0.4/0.6 scores Validation 123/241 (4 improve / 1 regress, net +3) and LockedTest 109/240 (7 improve / 2 regress, net +5) versus wave14 120/241 and 104/240. First confirmed improvement since wave 14; fused rank-32 checkpoint adopted as v4/wave33_experts.tc with baseline_123.tsv and baseline_109_locked.tsv. --save-candidate-experts + fuse-experts (rank concatenation, bit-exact weighted deltas) and rank-aware restore delivered; 147 tests, clippy clean, 6/6 gates",
-      "files_affected": [],
-      "handoff": {
-        "evidence": "v4/fuse_ab_0.4_0.6_241.tsv, fuse_best_240.tsv, docs/self_improve_plateau.md",
-        "next": "iterate fusion from wave33 (train new candidates from it and fuse) and try pre-14 wave deltas as the user suggested, watching the 64-rank ceiling",
-        "open": "rank ceiling 64 limits compounding fusions without an SVD compaction",
-        "state": "new best 123/241 / 109/240 confirmed"
-      },
-      "phase": "verification",
-      "phase_num": 4,
-      "status": "in_progress",
-      "task_id": "thinking-core-merge-2026-12-08",
-      "timestamp": 1796727810.671,
-      "timestamp_str": "2026-12-08 14:03:30"
-    },
     {
       "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
       "delivery": {
@@ -364,6 +349,24 @@
       "task_id": "thinking-core-gsearch-2026-12-08",
       "timestamp": 1796741854.89045,
       "timestamp_str": "2026-12-08 17:57:34"
+    },
+    {
+      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
+      "description": "[1/2] Public-benchmark signal: convert a fixed 200-problem GSM8K test subset into the external JSONL math suite and evaluate base, wave14 and wave33 under identical Q4 decoding. [2/2] Compare accuracy, report whether the internal gain transfers externally, and use the result to either confirm the plateau externally or select the next improvement direction",
+      "files_affected": [],
+      "impact_assessment": {
+        "benefits": "External validity check for the adopted expert state and a fresh selection signal for future waves, with no new model code",
+        "mitigation": "Fixed first-200 subset (no cherry-picking), identical decoding flags, saved outcome TSVs, and a documented subset limitation",
+        "risks": "contract: uses the existing --suite loader only; dependency: none added to the crate (dataset is local); concurrency: GPU serial; state: no checkpoint changes",
+        "why": "The 241-task suite is internal and cannot support any external model-quality claim; a public, execution-free benchmark is the cheapest honest cross-check"
+      },
+      "phase": "planning",
+      "phase_num": 2,
+      "plan_digest": "f952233de92e3b8afcf1b9fd1c9d1b8785fd28930f3ff2711cb8939a0702f0c8",
+      "status": "in_progress",
+      "task_id": "thinking-core-public-bench-2026-12-08",
+      "timestamp": 1796742020.65848,
+      "timestamp_str": "2026-12-08 18:00:20"
     }
   ],
   "version": 1
