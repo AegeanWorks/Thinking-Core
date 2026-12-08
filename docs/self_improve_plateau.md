@@ -46,6 +46,9 @@ from `wave14_experts.tc`, and differ only in the listed settings.
 | B | 12 steps, 4 layers, lr 6e-5 | 2.2614 -> 2.2033 | 0.0260 | 12 / 19 | -7 | 16/30 |
 | D | B + verifier-checked parity solutions for bare math targets | 2.4857 -> 2.4452 | 0.0225 | 8 / 17 | -9 | 16/30 |
 | E | B with all math traces removed from the batch | 2.3701 -> 2.3399 | 0.0233 | 8 / 16 | -8 | 18/30 |
+| F | 24 steps, 4 layers, lr 1e-5 | 2.2614 -> 2.2383 | 0.0101 | 6 / 12 | -6 | 21/30 |
+| G | 8 steps, 4 layers, lr 4e-5, stratified 300-trace pool from all 16 waves | 1.8774 -> 1.8188 | 0.0100 | 5 / 5 | 0 | 21/30 |
+| H | 6 steps, 1 layer, lr 5e-5, math-only batch (36 traces) | 2.5970 -> 2.5551 | 0.0051 | 4 / 9 | -5 | 20/30 |
 
 Findings:
 
@@ -59,6 +62,13 @@ Findings:
    total), i.e. the model sits on a brittle decision boundary and any LoRA step moves it.
 4. NLL on the training batch is therefore not aligned with task-level accuracy at this
    scale: the loop optimises what it measures, and what it measures is not the gate.
+5. The step budget is not the answer either. F uses a quarter of B's learning rate for twice
+   the steps and still nets -6, and G replays a stratified 300-trace pool from all sixteen
+   waves instead of one wave's 128 and nets exactly 0.
+6. Updates are **global, not category-local**. H trains only 36 math traces at the gentle
+   six-step, one-layer setting: math moves 21 -> 20 while *reasoning* loses 4 tasks and Rust
+   loses 2, with context and Anvil unchanged. Training a category does not target that
+   category, so a category-focused curriculum cannot localise the gain either.
 
 ## What the fix does
 
@@ -77,5 +87,6 @@ generated target is re-verified before it can enter the replay buffer.
    trains the router, so `spawn_zero_init_expert_slot_top_half` cannot add usable
    capacity; training a new slot plus its router bias would make growth additive.
 3. **Eval batched decode after training.** Self-improve evaluations frequently run at
-   b=2..19 after a 4-layer training call (wave 32 ran at b=32), roughly tripling eval
-   time; free-VRAM accounting after the trainer should be instrumented and fixed.
+   b=2..13 after training (wave 32 ran at b=32), roughly tripling eval time; free-VRAM
+   accounting after the trainer should be instrumented and fixed. This is now the highest
+   value loop change because it multiplies the number of gated trials per hour.
