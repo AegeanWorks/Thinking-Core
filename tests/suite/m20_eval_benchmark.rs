@@ -92,9 +92,17 @@ fn localization_grades_exact_near_and_miss() {
         matches!(nd, Some(d) if d > 0 && d <= 3),
         "adjacent line must grade near: {nd:?}"
     );
-    let far = lib.lines().next().unwrap();
+    let far = lib
+        .lines()
+        .find(|l| l.contains("fn uppercase(s: &str"))
+        .unwrap();
     let fd = localization_distance(&format!("OLD: {far}"), task);
-    assert!(fd.is_none_or(|d| d > 3), "header line must not grade near: {fd:?}");
+    assert!(fd.is_none_or(|d| d > 10), "other-function line must not grade near: {fd:?}");
+    assert_eq!(
+        localization_distance("OLD: let mut char_indices = word.char_indices().peekable();", task),
+        Some(18),
+        "re-indented quote must match by content"
+    );
     use thinking_core::verify::repo_patch_tasks::same_function;
     assert!(same_function(
         "OLD:         let mut char_indices = word.char_indices().peekable();",

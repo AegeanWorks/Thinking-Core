@@ -297,10 +297,19 @@ the mutated line zero-shot. A graded version was then measured with four outcome
 exact (mutated line), near (within 3 lines), band (4-10 lines) and same-function. All four
 were **0/40 for base, wave14 and wave33**. The inspection explains why: the model does quote
 real lines from the buggy function (`let mut char_indices = word.char_indices().peekable();`)
-but re-indents them (4 spaces instead of the source's 8), so even whitespace-sensitive matching
-at function scope fails. The next fix is whitespace-insensitive line matching; the capability
-gap itself is indentation and line identity, not just bug finding. `repo_localize` remains a
-measured zero and a separate signal for a stronger model or a localization-focused dataset.
+but re-indents them (4 spaces instead of the source's 8). Matching both sides whitespace-
+insensitively converts those quotes into signal:
+
+| state | exact | near <=3 | band 4-10 | same function |
+|---|---:|---:|---:|---:|
+| raw base | 0/40 | 3/40 | 0/40 | 6/40 |
+| wave14 | 0/40 | 0/40 | 0/40 | 0/40 |
+| wave33 | 0/40 | 0/40 | 0/40 | 0/40 |
+
+The raw model has a weak ability to name the right function, which the expert delta removes
+entirely; exact line selection is still zero everywhere. `repo_localize` is therefore a real,
+if small, signal for the base model and a warning that the current experts trade localization
+away.
 
 ## Fresh self-play sweep from wave33
 

@@ -108,7 +108,7 @@ pub fn buggy_index(bug: &str) -> Option<usize> {
 pub fn localization_distance(response: &str, task: &RepoPatchTask) -> Option<usize> {
     let want = buggy_index(task.bug)?;
     let quoted = crate::verify::unified_diff::extract_old_line(response)?;
-    let quoted = quoted.trim_end();
+    let quoted = quoted.trim();
     let files = heck_snapshot();
     let mut injected = files.clone();
     if !inject_bug(&mut injected, task.bug) {
@@ -117,7 +117,7 @@ pub fn localization_distance(response: &str, task: &RepoPatchTask) -> Option<usi
     let lib = injected.iter().find(|(p, _)| p == "src/lib.rs")?.1.clone();
     lib.lines()
         .enumerate()
-        .filter(|(_, line)| line.trim_end() == quoted)
+        .filter(|(_, line)| line.trim() == quoted)
         .map(|(i, _)| i.abs_diff(want))
         .min()
 }
@@ -131,7 +131,7 @@ pub fn same_function(response: &str, task: &RepoPatchTask) -> bool {
     let Some(quoted) = crate::verify::unified_diff::extract_old_line(response) else {
         return false;
     };
-    let quoted = quoted.trim_end();
+    let quoted = quoted.trim();
     let mut injected = heck_snapshot();
     if !inject_bug(&mut injected, task.bug) {
         return false;
@@ -152,7 +152,7 @@ pub fn same_function(response: &str, task: &RepoPatchTask) -> bool {
     lines
         .iter()
         .enumerate()
-        .any(|(i, l)| l.trim_end() == quoted && i >= start && i < end)
+        .any(|(i, l)| l.trim() == quoted && i >= start && i < end)
 }
 
 /// Exact localization: the quoted line is the mutated line.

@@ -54,10 +54,10 @@ External cross-checks: GSM8K-200 base 148 -> wave33 143; HumanEval-164 base 62 -
   Repo-patch remains at the floor: a narrower OLD/NEW line contract removed the diff-format
   failure, and all 40 tasks then failed at localization (the model quotes a real but wrong
   source line, or an unchanged pair). Localization is scored separately as `loc-*`
-  (`repo_localize`): 0/40 for base, wave14 and wave33, and four graded outcomes (exact,
-  within 3 lines, 4-10 lines, same function) are also 0/40 because the model re-indents the
-  lines it quotes. Both measures are kept as realistic baselines and targets for a stronger
-  model, with whitespace-insensitive matching as the next harness fix.
+  (`repo_localize`): exact 0/40 everywhere after whitespace-insensitive matching; the raw
+  base still reaches near-3 3/40 and same-function 6/40, while wave14 and wave33 are 0/40 on
+  every grade. The experts therefore trade the base model's weak localization away. Both
+  measures are kept as realistic baselines.
 - Legacy internal gains therefore do not imply general capability. Promotions require
   external and per-category checks, not internal Validation alone.
 
