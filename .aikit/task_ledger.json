@@ -1,58 +1,16 @@
 {
   "active_task": {
-    "active_phase": 2,
+    "active_phase": 3,
     "continuations": [],
-    "impact_assessment": {
-      "benefits": "Validates the promotion rule on a live candidate and either adopts a measured gain or documents a clean rejection.",
-      "mitigation": "Gate against wave33 baselines on both internal splits and GSM8K, save candidates separately, and only overwrite adopted baselines after all gates pass",
-      "risks": "contract: no public API change; dependency: none new; concurrency: GPU runs are serial; state: checkpoints are written to new files only, adopted wave33 stays untouched",
-      "why": "The objective is continuous improvement, and the previous task closed with the benchmark built but no new candidate screened by its own promotion rule; this task exercises the rule end to end."
-    },
-    "last_phase": "planning",
-    "lease_until": 1796761563.00895,
+    "last_phase": "implementation",
+    "lease_until": 1796763126.63123,
     "owner": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
     "started_by": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
     "status": "in_progress",
     "task_id": "thinking-core-wave34-2026-12-08",
-    "updated_at": 1796754363.00895
+    "updated_at": 1796755926.63123
   },
   "checkpoints": [
-    {
-      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
-      "description": "[1/2] Fresh self-play search from wave33: four independent candidates with distinct train-offsets (21k-24k), task mixes (math-heavy, code-heavy, context-heavy, mixed) and budgets (6-8 steps, lr 3e-5..5e-5), each evaluated on 241 Validation against baseline_123. The top two by improve-minus-regress are then fused 50/50 exactly and re-evaluated, and any state above 123 is LockedTest-confirmed against baseline_109_locked before adoption",
-      "files_affected": [],
-      "impact_assessment": {
-        "benefits": "Explores unvisited self-play distributions at bounded cost with the existing gate, and exact fusion can preserve complementary fixes",
-        "mitigation": "Distinct offsets and mixes, top-two selection on the fixed baseline, exact rank-64 fusion, Validation net-gain plus LockedTest confirmation, docs and 6/6 gates",
-        "risks": "contract: none (existing flags); dependency: none; concurrency: GPU serial; state: wave33 remains adopted unless a fused state is confirmed above it",
-        "why": "Every engineered direction from the 123 state failed; fresh on-policy data with different mixes is the remaining source of candidate diversity before declaring the state saturated"
-      },
-      "phase": "planning",
-      "phase_num": 2,
-      "plan_digest": "eddd29db3c564f955633acadb6b11908141c288615b732e79afff29da6b54ccd",
-      "status": "in_progress",
-      "task_id": "thinking-core-gsearch-2026-12-08",
-      "timestamp": 1796740345.10137,
-      "timestamp_str": "2026-12-08 17:32:25"
-    },
-    {
-      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
-      "checklists": "passed",
-      "description": "[2/2] Fresh self-play sweep complete with no adoption. Four on-policy candidates from wave33: math 2 improve / 11 regress (net -9, 74 traces), code 4/14 (-10, 70 traces), context 3/12 (-9, 84 traces) and mixed 3/12 (-9, 58 traces). The 50/50 exact fusion of the best two (mixed + context, rank 64) scored 114/241 with 15 losses against 123. Fresh on-policy data at these budgets is strongly negative and fusion cannot rescue it, so no state was adopted. 152 tests, 6/6 gates",
-      "files_affected": [],
-      "handoff": {
-        "evidence": "v4/g_math.log, g_code.log, g_context.log, g_mixed.log, g_fused_correct.log, docs/self_improve_plateau.md",
-        "next": "retain wave33 as the delivered best and publish an honest methods/negative-results report, or add public benchmarks before any model-quality claim",
-        "open": "no on-policy or fused direction from 123 improves it",
-        "state": "four fresh candidates and their fusion all below 123"
-      },
-      "phase": "verification",
-      "phase_num": 4,
-      "status": "in_progress",
-      "task_id": "thinking-core-gsearch-2026-12-08",
-      "timestamp": 1796741854.09088,
-      "timestamp_str": "2026-12-08 17:57:34"
-    },
     {
       "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
       "delivery": {
@@ -373,6 +331,42 @@
       "task_id": "thinking-core-wave34-2026-12-08",
       "timestamp": 1796754363.00895,
       "timestamp_str": "2026-12-08 21:26:03"
+    },
+    {
+      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
+      "checklists": "passed",
+      "description": "[2/4] M1 result: two accuracy-aligned search waves from wave33 were both rejected (wave 2 reached 98/241 at scale 0.08 after the adaptive doubling overshot), so no candidate checkpoint was persisted and wave33 remains adopted. This reproduces the documented 123/241 plateau and confirms the rule refuses a loss. Next: stop buying internal accuracy and instead remove the floor in the two v2 categories that produce no signal, starting with a one-shot output-contract example for test-author.",
+      "files_affected": [],
+      "handoff": {
+        "evidence": "v4/wave34.log, docs/self_improve_plateau.md plateau section",
+        "next": "test-author one-shot scaffold then re-measure",
+        "open": "test-author/repo-patch at floor",
+        "state": "wave34 rejected, wave33 adopted"
+      },
+      "phase": "implementation",
+      "phase_num": 3,
+      "status": "in_progress",
+      "task_id": "thinking-core-wave34-2026-12-08",
+      "timestamp": 1796755253.47391,
+      "timestamp_str": "2026-12-08 21:40:53"
+    },
+    {
+      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
+      "checklists": "passed",
+      "description": "[3/4] M2/M3 complete with a measured pivot. Search waves were rejected, so the loop shifted from buying internal accuracy to removing the v2 test-author floor. A one-shot output-contract example lifted the category from 0/20 to base 15/20, wave14 14/20, wave33 14/20 (168 tests, clippy clean). v2 totals are now base 73/160, wave14 74/160, wave33 75/160. The category gate was exercised on real outcomes: wave33 vs base shows no category below its baseline 95% CI (refactor +3, test-author -1, schema -1, net +2). Repo-patch remains at the floor on hallucinated diff context.",
+      "files_affected": [],
+      "handoff": {
+        "evidence": "v4/tsta2_*.tsv, base_v2.tsv, wave33_v2.tsv, docs/BENCHMARK_CARD.md",
+        "next": "scaffold repo-patch by accepting an exact old/new line pair and constructing the diff, then re-measure",
+        "open": "repo-patch floor, 3B headroom",
+        "state": "test-author fixed and documented, wave34 search rejected"
+      },
+      "phase": "implementation",
+      "phase_num": 3,
+      "status": "in_progress",
+      "task_id": "thinking-core-wave34-2026-12-08",
+      "timestamp": 1796755926.63123,
+      "timestamp_str": "2026-12-08 21:52:06"
     }
   ],
   "version": 1
