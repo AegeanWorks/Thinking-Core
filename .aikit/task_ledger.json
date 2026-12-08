@@ -1,34 +1,19 @@
 {
   "active_task": {
-    "active_phase": 4,
+    "active_phase": 5,
+    "completed_at": 1796735750.28932,
+    "completed_head": "ce206ca208a8e7bbb1e89a0581ae5b09110ed1c5",
+    "completed_tree": "4d1e6b23f63ed0bf337effb4c981ce94eb286092",
     "continuations": [],
     "last_phase": "verification",
     "lease_until": 1796742938.32202,
     "owner": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
     "started_by": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
-    "status": "in_progress",
+    "status": "completed",
     "task_id": "thinking-core-compact-2026-12-08",
     "updated_at": 1796735738.32202
   },
   "checkpoints": [
-    {
-      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
-      "description": "[1/3] Instrument and fix the post-training eval batch collapse: self-improve Validation decode drops from b=32 to b=2..13 after a 1-4 layer training call, tripling wave time; print free VRAM and per-slot bytes at batch selection, reproduce with tiny evals at 1 vs 4 layers, then release or reuse the retained allocation",
-      "files_affected": [],
-      "impact_assessment": {
-        "benefits": "Restoring b=32 after training should cut each 241-task Validation eval by roughly 2-3x with identical outcomes, multiplying trials without touching model quality",
-        "mitigation": "Instrument first and compare 1 vs 4 train layers on a reduced eval, keep the batch-sizing math pure if extracted, rerun the full 241 suite to prove identical outcomes, then 6/6 AIKit gates",
-        "risks": "contract: eval JSON and outcomes unchanged; dependency: none (existing DeviceBuf/GpuWorkspace); concurrency: GPU allocations stay serial; state: no checkpoint or trace format change, only allocation lifetime",
-        "why": "Every gated wave spends 2-7 minutes in eval instead of under 2, which directly limits how many self-improvement trials the loop can run per hour"
-      },
-      "phase": "planning",
-      "phase_num": 2,
-      "plan_digest": "d143091cdae5c945be36f9cd13d09e98ffa9a06cd8f2fd8f614f3c44a85a1350",
-      "status": "in_progress",
-      "task_id": "thinking-core-eval-vram-2026-12-08",
-      "timestamp": 1796721333.0635,
-      "timestamp_str": "2026-12-08 12:15:33"
-    },
     {
       "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
       "checklists": "passed",
@@ -362,6 +347,23 @@
       "task_id": "thinking-core-compact-2026-12-08",
       "timestamp": 1796735738.32202,
       "timestamp_str": "2026-12-08 16:15:38"
+    },
+    {
+      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
+      "delivery": {
+        "forced": false,
+        "roots": [
+          ""
+        ]
+      },
+      "description": "Task 'thinking-core-compact-2026-12-08' completed successfully.",
+      "head": "ce206ca208a8e7bbb1e89a0581ae5b09110ed1c5",
+      "phase": "completed",
+      "phase_num": 5,
+      "status": "completed",
+      "task_id": "thinking-core-compact-2026-12-08",
+      "timestamp": 1796735750.28932,
+      "timestamp_str": "2026-12-08 16:15:50"
     }
   ],
   "version": 1
