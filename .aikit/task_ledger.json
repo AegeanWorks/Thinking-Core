@@ -1,54 +1,22 @@
 {
   "active_task": {
-    "active_phase": 5,
-    "completed_at": 1796727814.50318,
-    "completed_head": "a4c23aac63e9e162b4bbfd073a0339c757e867a7",
-    "completed_tree": "be19e79d11f94bbb1a7e3607ba02fde30cee7ede",
+    "active_phase": 3,
     "continuations": [],
-    "last_phase": "verification",
-    "lease_until": 1796735010.671,
+    "impact_assessment": {
+      "benefits": "Search continues in the only region with a positive prior, with exact fusion and a strict gate before adoption",
+      "mitigation": "Distinct data pools, 1/3 and 0.25 weights, rank <=48, Validation net-gain plus LockedTest confirmation, docs and gates",
+      "risks": "contract: none; dependency: none; concurrency: GPU serial; state: wave33 stays the adopted best unless a new fusion is confirmed",
+      "why": "The only confirmed gain came from fusing two independent candidates trained from the 120 baseline; adding more independent deltas there is the measured-positive search direction, while refining the 123 point is measured-negative"
+    },
+    "last_phase": "implementation",
+    "lease_until": 1796738426.72605,
     "owner": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
     "started_by": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
-    "status": "completed",
-    "task_id": "thinking-core-merge-2026-12-08",
-    "updated_at": 1796727810.671
+    "status": "in_progress",
+    "task_id": "thinking-core-kfusion-2026-12-08",
+    "updated_at": 1796731226.72605
   },
   "checkpoints": [
-    {
-      "agent": "opencode",
-      "delivery": {
-        "forced": false,
-        "roots": [
-          ""
-        ]
-      },
-      "description": "Task 'thinking-core-v1' completed successfully.",
-      "head": "bd3b873a6756e97050432e10a2f1179723fef8ca",
-      "phase": "completed",
-      "phase_num": 5,
-      "status": "completed",
-      "task_id": "thinking-core-v1",
-      "timestamp": 1796717066.49501,
-      "timestamp_str": "2026-12-08 11:04:26"
-    },
-    {
-      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
-      "description": "[1/4] Diagnose the 16-wave no-promotion plateau (candidate-vs-baseline flips on the 241 Validation suite) and test whether the fixed 6-step/1-layer update budget is the bottleneck with a controlled stronger-training A/B",
-      "files_affected": [],
-      "impact_assessment": {
-        "benefits": "Evidence-based diagnosis plus an adaptive train-strength policy that escalates optimization only when a cycle is behaviorally inconclusive, so continuous waves stop burning GPU time on no-op candidates",
-        "mitigation": "Pure policy unit tests, failing-first, full CPU suite, 6/6 AIKit gates, then a measured wave against the frozen wave14 Validation baseline before delivery",
-        "risks": "contract: self-improve human summary and JSON gain additive strength fields; dependency: none (std only); concurrency: single-threaded GPU waves stay serial; state: per-run adaptive strength must never corrupt experts.tc or the replay buffer",
-        "why": "Waves 17-32 produced 16 consecutive non-promotions with candidate net gains of -11..+0, so the loop is stuck perturbing about 9 of 241 tasks with no accumulated improvement"
-      },
-      "phase": "planning",
-      "phase_num": 2,
-      "plan_digest": "1c907c5a05bbf00d03d5ac276b05f4b7aa4a5efa9198211531ada48d2d704d6d",
-      "status": "in_progress",
-      "task_id": "thinking-core-loop-2026-12-08",
-      "timestamp": 1796717956.10164,
-      "timestamp_str": "2026-12-08 11:19:16"
-    },
     {
       "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
       "description": "[1/4] Re-plan from measured diagnosis: waves 17-32 changed only 1-31/241 tasks with net -11..+0; 12-step training improved train NLL 2.2614->2.2033 and stayed in KL budget but regressed Validation math 21->16, while 34/95 pooled math traces teach a bare reference integer with no derivation. M2: add a verifier-checked worked parity solution and use it for unsolved Train math traces; M3: measure the fix in a gated A/B; M4: sync docs and deliver",
@@ -358,6 +326,41 @@
       "task_id": "thinking-core-merge-2026-12-08",
       "timestamp": 1796727814.50318,
       "timestamp_str": "2026-12-08 14:03:34"
+    },
+    {
+      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
+      "description": "[1/2] Best-of-K fusion from the adopted 123/241 state: train three fresh independent candidates from wave33_experts.tc on different trace pools (wave29, wave26, wave31) and depths (1-2 layers), save every delta, evaluate all three pairwise 50/50 fusions on the 241 Validation suite against baseline_123.tsv, and LockedTest-confirm (vs baseline_109_locked.tsv) any fusion that beats 123 before adopting it",
+      "files_affected": [],
+      "impact_assessment": {
+        "benefits": "Search over candidate pairs instead of refining one point; each fusion is exact and instantly evaluated, and only a confirmed improvement is adopted",
+        "mitigation": "Distinct data/seed/depth per candidate, fixed 50/50 rank-64 fusion, strict Validation net-gain and LockedTest confirmation, then docs and 6/6 gates",
+        "risks": "contract: none (reuses existing flags); dependency: none; concurrency: GPU serial; state: only a confirmed fusion replaces wave33, otherwise nothing changes",
+        "why": "One fusion pass produced the only confirmed gain; independent candidates around the new state may expose fresh complementarity that single-candidate refinement cannot"
+      },
+      "phase": "planning",
+      "phase_num": 2,
+      "plan_digest": "7a5423e045fb690725a30f082822081944b4fbdd76c466eed9ed32d5c54579e6",
+      "status": "in_progress",
+      "task_id": "thinking-core-kfusion-2026-12-08",
+      "timestamp": 1796730203.36931,
+      "timestamp_str": "2026-12-08 14:43:23"
+    },
+    {
+      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
+      "description": "[2/2] Best-of-K from the adopted 123 state is negative: three fresh candidates on wave29/wave26/wave31 traces regressed -7, -5 and -8; their pairwise 50/50 fusions scored 117, 116 and 114 versus 123. The productive region is around the original 120 baseline, so a second search is running: two fresh candidates from wave14 on merged 195-trace and wave27 pools, then three-way (A+B+D) fusions and an AB-best + 0.25*D mix, all evaluated against wave14_241 and LockedTest-confirmed if above 123",
+      "files_affected": [],
+      "impact_assessment": {
+        "benefits": "Search continues in the only region with a positive prior, with exact fusion and a strict gate before adoption",
+        "mitigation": "Distinct data pools, 1/3 and 0.25 weights, rank <=48, Validation net-gain plus LockedTest confirmation, docs and gates",
+        "risks": "contract: none; dependency: none; concurrency: GPU serial; state: wave33 stays the adopted best unless a new fusion is confirmed",
+        "why": "The only confirmed gain came from fusing two independent candidates trained from the 120 baseline; adding more independent deltas there is the measured-positive search direction, while refining the 123 point is measured-negative"
+      },
+      "phase": "implementation",
+      "phase_num": 3,
+      "status": "in_progress",
+      "task_id": "thinking-core-kfusion-2026-12-08",
+      "timestamp": 1796731226.72605,
+      "timestamp_str": "2026-12-08 15:00:26"
     }
   ],
   "version": 1

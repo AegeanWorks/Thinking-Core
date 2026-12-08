@@ -139,6 +139,19 @@ weight produced 116 and 113: the early deltas are near-orthogonal to the later o
 (cosine -0.1) but much weaker, so they dilute rather than complement. The pre-14 waves
 are therefore not a source of extra gains.
 
+### Best-of-K fusions
+
+From the adopted 123 state, three fresh candidates on different trace pools (wave29,
+wave26, wave31 at 1-2 layers) all regressed: net -7, -5 and -8. Their pairwise 50/50
+fusions scored 117 (c1+c2), 116 (c1+c3) and 114 (c2+c3) against 123. Refining the fused
+point therefore does not compound.
+
+Searching again around the original 120 baseline produced one near-neutral candidate
+(d1: 195-trace merged pool, 3 improve / 2 regress) and one negative (d2: wave27, 0/2).
+Three-way fusions diluted the winning pair: (A+B+d1)/3 scored 118, (A+B+d2)/3 scored 119,
+and AB-best + 0.25*d1 scored 121. The 123 optimum is narrow; adding a third independent
+delta costs more than it contributes.
+
 Iterative fusion from the new 123 state was tested too: a fresh candidate trained on the
 same 128 traces regressed 2 improve / 12 regress against `baseline_123` (`kl=0.0116`), and
 fusing it back at 0.40 and 0.55 weight scored 117 and 114. One fusion pass extracted the
