@@ -1,36 +1,22 @@
 {
   "active_task": {
-    "active_phase": 5,
-    "completed_at": 1796745308.0692,
-    "completed_head": "2544c3f80026f9cf6e721fe7e412ca857e0a79b4",
-    "completed_tree": "57af082bdf4a791ca180ed3aace466ffebea8363",
+    "active_phase": 2,
     "continuations": [],
-    "last_phase": "verification",
-    "lease_until": 1796752507.51763,
+    "impact_assessment": {
+      "benefits": "Adds a public code benchmark without new dependencies, reuses the existing sandbox, and tests whether the expert deltas hurt or help general coding",
+      "mitigation": "Parser test for the new kind, identical decoding across the three states, saved TSVs, and the existing 3s sandbox timeout",
+      "risks": "contract: external JSONL gains a python kind (additive), eval scoring gains a python arm; dependency: python3 already required by the polyglot verifier; concurrency: verification spawns are serial and timed out; state: none",
+      "why": "GSM8K showed no external transfer; HumanEval is the second independent public signal and the harness already has a Python sandbox"
+    },
+    "last_phase": "planning",
+    "lease_until": 1796752773.32744,
     "owner": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
     "started_by": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
-    "status": "completed",
-    "task_id": "thinking-core-public-bench-2026-12-08",
-    "updated_at": 1796745307.51763
+    "status": "in_progress",
+    "task_id": "thinking-core-humaneval-2026-12-08",
+    "updated_at": 1796745573.32744
   },
   "checkpoints": [
-    {
-      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
-      "description": "[2/2] Best-of-K from the adopted 123 state is negative: three fresh candidates on wave29/wave26/wave31 traces regressed -7, -5 and -8; their pairwise 50/50 fusions scored 117, 116 and 114 versus 123. The productive region is around the original 120 baseline, so a second search is running: two fresh candidates from wave14 on merged 195-trace and wave27 pools, then three-way (A+B+D) fusions and an AB-best + 0.25*D mix, all evaluated against wave14_241 and LockedTest-confirmed if above 123",
-      "files_affected": [],
-      "impact_assessment": {
-        "benefits": "Search continues in the only region with a positive prior, with exact fusion and a strict gate before adoption",
-        "mitigation": "Distinct data pools, 1/3 and 0.25 weights, rank <=48, Validation net-gain plus LockedTest confirmation, docs and gates",
-        "risks": "contract: none; dependency: none; concurrency: GPU serial; state: wave33 stays the adopted best unless a new fusion is confirmed",
-        "why": "The only confirmed gain came from fusing two independent candidates trained from the 120 baseline; adding more independent deltas there is the measured-positive search direction, while refining the 123 point is measured-negative"
-      },
-      "phase": "implementation",
-      "phase_num": 3,
-      "status": "in_progress",
-      "task_id": "thinking-core-kfusion-2026-12-08",
-      "timestamp": 1796731226.72605,
-      "timestamp_str": "2026-12-08 15:00:26"
-    },
     {
       "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
       "checklists": "passed",
@@ -364,6 +350,24 @@
       "task_id": "thinking-core-public-bench-2026-12-08",
       "timestamp": 1796745308.0692,
       "timestamp_str": "2026-12-08 18:55:08"
+    },
+    {
+      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
+      "description": "[1/2] Add a python external-suite kind that reuses the sandboxed polyglot Python verifier, convert the 164 HumanEval tasks (prompt plus test harness with the entry-point check), and evaluate base, wave14 and wave33 under identical Q4 decoding (512 tokens, same chat template). [2/2] Compare pass@1, document whether the external plateau is general or suite-specific, and decide the next loop direction",
+      "files_affected": [],
+      "impact_assessment": {
+        "benefits": "Adds a public code benchmark without new dependencies, reuses the existing sandbox, and tests whether the expert deltas hurt or help general coding",
+        "mitigation": "Parser test for the new kind, identical decoding across the three states, saved TSVs, and the existing 3s sandbox timeout",
+        "risks": "contract: external JSONL gains a python kind (additive), eval scoring gains a python arm; dependency: python3 already required by the polyglot verifier; concurrency: verification spawns are serial and timed out; state: none",
+        "why": "GSM8K showed no external transfer; HumanEval is the second independent public signal and the harness already has a Python sandbox"
+      },
+      "phase": "planning",
+      "phase_num": 2,
+      "plan_digest": "0c471336ed69ea640614512ca07a40cde765f4059a9d2428e1911fce0021eab3",
+      "status": "in_progress",
+      "task_id": "thinking-core-humaneval-2026-12-08",
+      "timestamp": 1796745573.32744,
+      "timestamp_str": "2026-12-08 18:59:33"
     }
   ],
   "version": 1
