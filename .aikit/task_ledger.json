@@ -1,57 +1,19 @@
 {
   "active_task": {
-    "active_phase": 2,
+    "active_phase": 5,
+    "completed_at": 1796746678.62792,
+    "completed_head": "56d433902080e7954e4dd4e2735c1f9506d107d5",
+    "completed_tree": "f62a98942492831bae9242c126cea77c97631f5f",
     "continuations": [],
-    "impact_assessment": {
-      "benefits": "Adds a public code benchmark without new dependencies, reuses the existing sandbox, and tests whether the expert deltas hurt or help general coding",
-      "mitigation": "Parser test for the new kind, identical decoding across the three states, saved TSVs, and the existing 3s sandbox timeout",
-      "risks": "contract: external JSONL gains a python kind (additive), eval scoring gains a python arm; dependency: python3 already required by the polyglot verifier; concurrency: verification spawns are serial and timed out; state: none",
-      "why": "GSM8K showed no external transfer; HumanEval is the second independent public signal and the harness already has a Python sandbox"
-    },
-    "last_phase": "planning",
-    "lease_until": 1796752773.32744,
+    "last_phase": "verification",
+    "lease_until": 1796753878.05205,
     "owner": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
     "started_by": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
-    "status": "in_progress",
+    "status": "completed",
     "task_id": "thinking-core-humaneval-2026-12-08",
-    "updated_at": 1796745573.32744
+    "updated_at": 1796746678.05205
   },
   "checkpoints": [
-    {
-      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
-      "checklists": "passed",
-      "description": "[2/2] Best-of-K fusion search complete with no further gain. From wave33 (123): candidates on wave29/wave26/wave31 net -7/-5/-8, pairwise fusions 117/116/114. From wave14 (120): d1 (195-trace pool) +1, d2 (wave27) -2, three-way (A+B+d1)/3 118, (A+B+d2)/3 119, AB-best+0.25*d1 121. Fine sweep around the winner: 0.35/0.65 121, 0.45/0.55 121, 0.30/0.70 120. The 0.40/0.60 fusion (123/241, 109/240 LockedTest) is a sharp single-point optimum and remains adopted; no new state beat it. 147 tests, 6/6 gates",
-      "files_affected": [],
-      "handoff": {
-        "evidence": "v4/k_*.log, v4/fus_*.log, v4/tri_*.log, v4/abfine_*.log, docs/self_improve_plateau.md",
-        "next": "capacity beyond rank 64 needs SVD compaction or router-aware growth",
-        "open": "fusion gains are single-point and do not compound",
-        "state": "best confirmed 123/241 / 109/240 unchanged"
-      },
-      "phase": "verification",
-      "phase_num": 4,
-      "status": "in_progress",
-      "task_id": "thinking-core-kfusion-2026-12-08",
-      "timestamp": 1796732805.31115,
-      "timestamp_str": "2026-12-08 15:26:45"
-    },
-    {
-      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
-      "delivery": {
-        "forced": false,
-        "roots": [
-          ""
-        ]
-      },
-      "description": "Task 'thinking-core-kfusion-2026-12-08' completed successfully.",
-      "head": "d25c4ba84d31646e8d89c5bc8eb1d95d50573226",
-      "phase": "completed",
-      "phase_num": 5,
-      "status": "completed",
-      "task_id": "thinking-core-kfusion-2026-12-08",
-      "timestamp": 1796732810.56717,
-      "timestamp_str": "2026-12-08 15:26:50"
-    },
     {
       "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
       "description": "[1/2] Rank compaction: truncated SVD via QR of A plus one-sided Jacobi on R*B, exposed as compact-experts --in --out --rank, with a low-rank preservation test. Compact the adopted rank-32 fusion back to rank 16, measure whether Validation 123 survives, then train a fresh candidate from the compacted state and fuse it under the 123/241 + 109/240 gate",
@@ -368,6 +330,41 @@
       "task_id": "thinking-core-humaneval-2026-12-08",
       "timestamp": 1796745573.32744,
       "timestamp_str": "2026-12-08 18:59:33"
+    },
+    {
+      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
+      "checklists": "passed",
+      "description": "[2/2] HumanEval cross-check complete. Added a python external-suite kind reusing the sandboxed polyglot verifier (parser test included), converted all 164 HumanEval tasks with their test harness and entry-point check, and evaluated base, wave14 and wave33 under identical Q4 decoding: base 62/164 (37.8%), wave14 57 (34.8%), wave33 54 (32.9%). Together with GSM8K (148/146/143) the external decline is consistent and general: the internal 92->123 gain costs 2-13 tasks across two public benchmarks. This is suite overfitting, not capability growth. 153 tests, clippy clean, 6/6 gates",
+      "files_affected": [],
+      "handoff": {
+        "evidence": "v4/he_base|wave14|wave33 logs and TSVs, docs/self_improve_plateau.md",
+        "next": "include GSM8K/HumanEval in the acceptance gate or train on external data so internal gains cannot trade general capability",
+        "open": "no external gain from the expert program",
+        "state": "external decline confirmed on two suites"
+      },
+      "phase": "verification",
+      "phase_num": 4,
+      "status": "in_progress",
+      "task_id": "thinking-core-humaneval-2026-12-08",
+      "timestamp": 1796746678.05205,
+      "timestamp_str": "2026-12-08 19:17:58"
+    },
+    {
+      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
+      "delivery": {
+        "forced": false,
+        "roots": [
+          ""
+        ]
+      },
+      "description": "Task 'thinking-core-humaneval-2026-12-08' completed successfully.",
+      "head": "56d433902080e7954e4dd4e2735c1f9506d107d5",
+      "phase": "completed",
+      "phase_num": 5,
+      "status": "completed",
+      "task_id": "thinking-core-humaneval-2026-12-08",
+      "timestamp": 1796746678.62792,
+      "timestamp_str": "2026-12-08 19:17:58"
     }
   ],
   "version": 1
