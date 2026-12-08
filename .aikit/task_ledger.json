@@ -3,31 +3,14 @@
     "active_phase": 3,
     "continuations": [],
     "last_phase": "implementation",
-    "lease_until": 1796758520.45478,
+    "lease_until": 1796761079.84259,
     "owner": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
     "started_by": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
     "status": "in_progress",
     "task_id": "thinking-core-bench-v2-2026-12-08",
-    "updated_at": 1796751320.45478
+    "updated_at": 1796753879.84259
   },
   "checkpoints": [
-    {
-      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
-      "delivery": {
-        "forced": false,
-        "roots": [
-          ""
-        ]
-      },
-      "description": "Task 'thinking-core-additive-growth-2026-12-08' completed successfully.",
-      "head": "d8ba6190e6a2e28d70cfd7ca7b54d532e1bc8596",
-      "phase": "completed",
-      "phase_num": 5,
-      "status": "completed",
-      "task_id": "thinking-core-additive-growth-2026-12-08",
-      "timestamp": 1796738582.73695,
-      "timestamp_str": "2026-12-08 17:03:02"
-    },
     {
       "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
       "description": "[1/2] Second gated growth search from the 2-slot additive wave33 state: deep12 (12 steps, lr 3e-5, mixed wave26+29 pool), slot3 (a 3-slot additive checkpoint, 6 steps, 2 layers, lr 4e-5, same mixed pool) and deepslow (12 steps, lr 2e-5, wave32 traces). Every run is evaluated on the 241 Validation suite against baseline_123.tsv and any state above 123 is LockedTest-confirmed against baseline_109_locked.tsv before adoption",
@@ -361,6 +344,24 @@
       "task_id": "thinking-core-bench-v2-2026-12-08",
       "timestamp": 1796751320.45478,
       "timestamp_str": "2026-12-08 20:35:20"
+    },
+    {
+      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
+      "checklists": "passed",
+      "description": "[6/6] M5 complete: 25 long-document tasks (five SHA-256-pinned license-safe documents, answer + verbatim citation span) and 25 schema tasks (five JSON schemas x five value sets, dependency-free parser, type/range/enum/prefix/email/URL/ISO checks), wired via --longdoc/--schema. Measured at 384 tokens: long-doc base 16/25, wave14 17/25, wave33 17/25; schema base 20/25, wave14 19/25, wave33 19/25. 165 tests, clippy clean, 6/6 gates",
+      "files_affected": [],
+      "handoff": {
+        "evidence": "v4/m5_base|wave14|wave33 TSVs, src/verify/long_doc.rs, src/verify/schema_tasks.rs, docs/self_improve_plateau.md",
+        "next": "M6 category-aware scorecard, promotion rule with new-category no-regression, BENCHMARK_CARD, re-baseline",
+        "open": "M6",
+        "state": "all six benchmark-v2 categories live and measured"
+      },
+      "phase": "implementation",
+      "phase_num": 3,
+      "status": "in_progress",
+      "task_id": "thinking-core-bench-v2-2026-12-08",
+      "timestamp": 1796753879.84259,
+      "timestamp_str": "2026-12-08 21:17:59"
     }
   ],
   "version": 1
