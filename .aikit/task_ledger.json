@@ -1,51 +1,19 @@
 {
   "active_task": {
-    "active_phase": 4,
+    "active_phase": 5,
+    "completed_at": 1796738582.73695,
+    "completed_head": "d8ba6190e6a2e28d70cfd7ca7b54d532e1bc8596",
+    "completed_tree": "84770c693237796ad4280daed679d16d2cdb5a82",
     "continuations": [],
     "last_phase": "verification",
-    "lease_until": 1796745089.50166,
+    "lease_until": 1796745782.16891,
     "owner": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
     "started_by": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
-    "status": "in_progress",
+    "status": "completed",
     "task_id": "thinking-core-additive-growth-2026-12-08",
-    "updated_at": 1796737889.50166
+    "updated_at": 1796738582.16891
   },
   "checkpoints": [
-    {
-      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
-      "description": "[2/4] Accuracy-aligned search implemented: --search-waves N evaluates the live Validation suite in-process, perturbs the active slot B with an antithetic Rademacher pair, accepts only a strict matched-accuracy gain inside the KL budget, confirms accepted waves on LockedTest via --confirm-baseline, and persists only confirmed state; --search-scale plus next_search_scale adapts the radius to KL headroom (first wave at 0.01 scored 120/241 on both sides with kl=0.0016, so the old halve-on-reject grew smaller). 145 tests, clippy clean; a 3-wave run at 0.04 is in flight",
-      "files_affected": [],
-      "impact_assessment": {
-        "benefits": "The loop can now hill-climb matched accuracy with in-process baselines, bit-exact restore, cumulative KL bounding and LockedTest confirmation instead of NLL",
-        "mitigation": "Pure next_search_scale tests, strict-gain test, cumulative KL from the original anchor, 145-test suite and clippy, then a measured 3-wave run before delivery",
-        "risks": "contract: additive --search-waves/--search-scale flags and mode=search JSON; dependency: none; concurrency: GPU evals serial; state: only confirmed accepted states persist through the checksummed checkpoint",
-        "why": "Gradient and objective variants all net negative, so acceptance must use the gate metric directly; the first search wave proved radius 0.01 is behaviorally inert"
-      },
-      "phase": "implementation",
-      "phase_num": 3,
-      "status": "in_progress",
-      "task_id": "thinking-core-accuracy-search-2026-12-08",
-      "timestamp": 1796723629.62733,
-      "timestamp_str": "2026-12-08 12:53:49"
-    },
-    {
-      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
-      "checklists": "passed",
-      "description": "[3/4] Accuracy search measured and closed: 3 waves starting at radius 0.04 took 1048s and accepted 0/3. Waves 1-2 tied exactly 120/241; the auto-grown 0.08 radius breached KL (0.3419, 92/241) and was rejected; final scale 0.02, nothing persisted. Implemented live in-process Validation baselines, strict matched-accuracy acceptance, cumulative-anchor KL, LockedTest confirmation, KL-headroom radius adaptation and radius persistence (1826930, df7676e). 145 tests, clippy clean, 6/6 gates. Conclusion: the active-slot B subspace is flat at KL-stable radii; the next lever is capacity growth (router-aware new slot), not more search",
-      "files_affected": [],
-      "handoff": {
-        "evidence": "v4/search_w1.log, search_w3.log, docs/self_improve_plateau.md",
-        "next": "implement router-aware expert capacity growth, or accept the documented plateau",
-        "open": "B subspace has no accuracy direction at <=0.04, 0.08 diverges",
-        "state": "search mode delivered but 0 promotions"
-      },
-      "phase": "verification",
-      "phase_num": 4,
-      "status": "in_progress",
-      "task_id": "thinking-core-accuracy-search-2026-12-08",
-      "timestamp": 1796724663.68788,
-      "timestamp_str": "2026-12-08 13:11:03"
-    },
     {
       "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
       "delivery": {
@@ -360,6 +328,41 @@
       "task_id": "thinking-core-additive-growth-2026-12-08",
       "timestamp": 1796737889.50166,
       "timestamp_str": "2026-12-08 16:51:29"
+    },
+    {
+      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
+      "checklists": "passed",
+      "description": "[4/4] Additive growth complete and measured but not adopted. Infrastructure: additive bank mode with bit-exact neutrality tests, checkpoint v2 with the persisted mode byte and v1 read compatibility, grow-experts zero-slot append, and a top-K trainer that trains the last slot of a multi-slot additive bank. Three in-context runs from wave33: 122/241 (6 steps, 1 layer), 121/241 (fresh pool, 8 steps, lr 3e-5) and 122/241 (wave29, 6 steps, 2 layers, lr 4e-5). No growth configuration beats the adopted wave33 at 123/241 Validation and 109/240 LockedTest, so no adoption. 152 tests, clippy clean, 6/6 gates",
+      "files_affected": [],
+      "handoff": {
+        "evidence": "v4/grown2.log, grown3.log, grown4.log, docs/self_improve_plateau.md",
+        "next": "growth is infrastructure-ready for a wider search over slot count, radius and data, or retain wave33 as the delivered best",
+        "open": "every update and growth direction from 123 lands at or below it",
+        "state": "no growth run above 123, adopted state unchanged"
+      },
+      "phase": "verification",
+      "phase_num": 4,
+      "status": "in_progress",
+      "task_id": "thinking-core-additive-growth-2026-12-08",
+      "timestamp": 1796738582.16891,
+      "timestamp_str": "2026-12-08 17:03:02"
+    },
+    {
+      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
+      "delivery": {
+        "forced": false,
+        "roots": [
+          ""
+        ]
+      },
+      "description": "Task 'thinking-core-additive-growth-2026-12-08' completed successfully.",
+      "head": "d8ba6190e6a2e28d70cfd7ca7b54d532e1bc8596",
+      "phase": "completed",
+      "phase_num": 5,
+      "status": "completed",
+      "task_id": "thinking-core-additive-growth-2026-12-08",
+      "timestamp": 1796738582.73695,
+      "timestamp_str": "2026-12-08 17:03:02"
     }
   ],
   "version": 1
