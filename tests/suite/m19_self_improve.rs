@@ -375,6 +375,45 @@ fn adaptive_scale_shrinks_on_reject_and_grows_on_accept() {
 }
 
 #[test]
+fn accuracy_search_radius_follows_kl_headroom() {
+    use thinking_core::engine::self_improve::next_search_scale;
+    // Far below budget: the trial was too small, grow.
+    assert_eq!(next_search_scale(0.01, false, 0.0016, 0.05, 1e-4, 0.08), 0.02);
+    // Near budget: too disruptive, shrink.
+    assert_eq!(next_search_scale(0.04, false, 0.03, 0.05, 1e-4, 0.08), 0.02);
+    // Accepted: grow, but respect the cap.
+    assert_eq!(next_search_scale(0.06, true, 0.01, 0.05, 1e-4, 0.08), 0.08);
+    // Degenerate inputs fall back to the floor.
+    assert_eq!(next_search_scale(f32::NAN, false, 0.0, 0.05, 1e-4, 0.08), 1e-4);
+    assert_eq!(next_search_scale(0.01, false, 0.0, 0.0, 1e-4, 0.08), 1e-4);
+}
+
+#[test]
+fn accuracy_search_requires_a_strict_matched_gain_and_kl_budget() {
+    use thinking_core::engine::self_improve::{
+        decide_wave_quality, MicroWavePolicy, WaveReason, WaveScore,
+    };
+    let policy = MicroWavePolicy {
+        min_improvement: 1e-4,
+        kl_budget: 0.05,
+    };
+    // The accuracy search scores with nll=0.0, so an equal matched count must never pass.
+    let base = WaveScore::new(0.0, 120, 241);
+    assert_eq!(
+        decide_wave_quality(base, WaveScore::new(0.0, 120, 241), 0.01, policy),
+        WaveReason::NoImprovement
+    );
+    assert_eq!(
+        decide_wave_quality(base, WaveScore::new(0.0, 121, 241), 0.01, policy),
+        WaveReason::Accepted
+    );
+    assert_eq!(
+        decide_wave_quality(base, WaveScore::new(0.0, 121, 241), 0.06, policy),
+        WaveReason::KlBreach
+    );
+}
+
+#[test]
 fn quality_gate_prefers_verified_answer_accuracy() {
     use thinking_core::engine::self_improve::{
         decide_wave_quality, MicroWavePolicy, WaveReason, WaveScore,

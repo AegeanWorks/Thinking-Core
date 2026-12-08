@@ -20,7 +20,10 @@ use crate::engine::lora_grad::{
     adamw_step_clipped, confirmation_baseline_warning, next_cycle_lr, should_confirm_locked_test,
     should_promote_net_gain,
 };
-use crate::engine::self_improve::kl_divergence_logits;
+use crate::engine::micro_trainer::{run_micro_wave, MicroWaveEvaluator};
+use crate::engine::self_improve::{
+    kl_divergence_logits, next_search_scale, MicroWavePolicy, WaveScore,
+};
 use crate::engine::trace_buffer::{TraceBuffer, VerifiedTrace};
 use crate::eval::benchmark::EvalSplit;
 use crate::eval::mcnemar::{mcnemar_by_task_id_adjusted, McNemarReport, McNemarVerdict};
@@ -894,6 +897,8 @@ pub struct SelfImproveCycleOptions {
     /// When `Some`, a dev-gate pass is confirmed on LockedTest against this baseline TSV
     /// before the checkpoint is persisted; a failed confirmation rolls back.
     pub confirm_baseline: Option<std::path::PathBuf>,
+    /// Initial Rademacher radius for `--search-waves` accuracy search.
+    pub search_scale: f32,
 }
 
 impl Default for SelfImproveCycleOptions {
@@ -919,6 +924,7 @@ impl Default for SelfImproveCycleOptions {
             min_tps: None,
             promote_min_net_gain: None,
             confirm_baseline: None,
+            search_scale: 0.01,
         }
     }
 }
@@ -1285,6 +1291,290 @@ pub fn run_self_improve_cycle(
         let _ = rollback(model, &snapshot_ab);
     }
     cycle_res
+}
+
+/// Outcome of one accuracy-aligned search run.
+#[derive(Debug, Clone)]
+pub struct AccuracySearchReport {
+    pub waves: usize,
+    pub accepted: usize,
+    pub baseline_matched: u32,
+    pub final_matched: u32,
+    pub total: u32,
+    pub scale: f32,
+    pub kl: f32,
+    pub confirmation: Option<McNemarReport>,
+    pub persisted: bool,
+    pub reason: String,
+}
+
+struct ValidationSearchEvaluator<'a> {
+    model: &'a mut GpuResidentModel,
+    gpu: &'a RocmBackend,
+    tok: &'a BpeTokenizer,
+    eval_opts: EvalOptions,
+    scale: f32,
+    pending: Option<Vec<Vec<f32>>>,
+    committed: Vec<Vec<f32>>,
+    previous: Option<(Vec<Vec<f32>>, Vec<f32>)>,
+    committed_anchor: Vec<f32>,
+    original_anchor: Vec<f32>,
+    last_anchor: Vec<f32>,
+    last_score: WaveScore,
+    last_kl: f32,
+}
+
+impl<'a> ValidationSearchEvaluator<'a> {
+    fn new(
+        model: &'a mut GpuResidentModel,
+        gpu: &'a RocmBackend,
+        tok: &'a BpeTokenizer,
+        eval_opts: EvalOptions,
+        scale: f32,
+        committed_anchor: Vec<f32>,
+    ) -> Self {
+        let committed = model.snapshot_active_slot_top_half_b();
+        Self {
+            model,
+            gpu,
+            tok,
+            eval_opts,
+            scale,
+            pending: None,
+            committed,
+            previous: None,
+            original_anchor: committed_anchor.clone(),
+            committed_anchor,
+            last_anchor: Vec::new(),
+            last_score: WaveScore::new(0.0, 0, 0),
+            last_kl: 0.0,
+        }
+    }
+
+    /// Restores the state that was committed before the latest accepted wave.
+    fn rollback_last_commit(&mut self) {
+        if let Some((snap, anchor)) = self.previous.take() {
+            self.model.restore_active_slot_top_half_b(&snap);
+            self.committed = snap;
+            self.committed_anchor = anchor;
+        }
+        self.pending = None;
+        self.last_anchor.clear();
+    }
+}
+
+impl MicroWaveEvaluator for ValidationSearchEvaluator<'_> {
+    fn evaluate(&mut self) -> Result<WaveScore, String> {
+        // Full Validation suite in the same process: the baseline and every trial share the
+        // exact same batch geometry, so a matched-count delta is a real weight effect.
+        let out = run_gpu_eval_on_loaded(self.model, self.gpu, self.tok, &self.eval_opts)?;
+        let total = out.outcomes.len() as u32;
+        let matched = out.outcomes.iter().filter(|(_, passed)| *passed).count() as u32;
+        // No token NLL is needed: equal accuracy must never pass, so 0.0 ties are rejected.
+        self.last_score = WaveScore::new(0.0, matched, total);
+        Ok(self.last_score)
+    }
+
+    fn kl_drift(&mut self) -> Result<f32, String> {
+        let anchor = anchor_logits_gpu(self.model, self.gpu, self.tok)?;
+        let step_kl = kl_divergence_logits(&self.committed_anchor, &anchor)?;
+        // Bound cumulative drift from the pre-search state, not only the last accepted step.
+        let cumulative_kl = kl_divergence_logits(&self.original_anchor, &anchor)?;
+        let kl = step_kl.max(cumulative_kl);
+        self.last_anchor = anchor;
+        self.last_kl = kl;
+        Ok(kl)
+    }
+
+    fn perturb(&mut self, seed: u64) -> Result<(), String> {
+        use crate::engine::self_improve::{direction_seed, direction_sign};
+        if self.pending.is_some() {
+            return Err("Cannot perturb while a trial is pending.".to_string());
+        }
+        let snap = self.model.snapshot_active_slot_top_half_b();
+        let stream_seed = direction_seed(seed);
+        let signed_scale = self.scale * direction_sign(seed);
+        let touched = self
+            .model
+            .perturb_active_slot_top_half(stream_seed, signed_scale);
+        if touched == 0 {
+            return Err("No active expert slot weights to perturb.".to_string());
+        }
+        self.pending = Some(snap);
+        Ok(())
+    }
+
+    fn restore(&mut self) {
+        if let Some(snap) = self.pending.take() {
+            self.model.restore_active_slot_top_half_b(&snap);
+        }
+        self.last_anchor.clear();
+    }
+
+    fn commit(&mut self) {
+        self.pending = None;
+        self.previous = Some((
+            std::mem::take(&mut self.committed),
+            std::mem::take(&mut self.committed_anchor),
+        ));
+        self.committed = self.model.snapshot_active_slot_top_half_b();
+        self.committed_anchor = std::mem::take(&mut self.last_anchor);
+    }
+}
+
+/// Runs accuracy-aligned antithetic expert search on the live Validation suite.
+///
+/// Unlike the LoRA cycles, acceptance is the same matched-accuracy signal the promotion
+/// gate uses: the committed state is evaluated live, each antithetic perturbation is
+/// scored inside the Wave-0 KL budget, and only a strict accuracy gain is committed.
+/// Rejected trials restore bit-exactly. With `confirm_baseline`, an accepted wave must
+/// also pass the LockedTest net-gain rule or it is rolled back.
+#[allow(clippy::too_many_arguments)]
+pub fn run_accuracy_search(
+    model: &mut GpuResidentModel,
+    gpu: &RocmBackend,
+    tok: &BpeTokenizer,
+    opts: &SelfImproveCycleOptions,
+    waves: usize,
+    confirm_baseline: Option<&Path>,
+    experts_path: Option<&Path>,
+    seed: u64,
+) -> Result<AccuracySearchReport, String> {
+    let eval_opts = eval_options_for_split(opts, EvalSplit::Validation);
+    let base_eval = run_gpu_eval_on_loaded(model, gpu, tok, &eval_opts)?;
+    let total = base_eval.outcomes.len() as u32;
+    let baseline_matched = base_eval
+        .outcomes
+        .iter()
+        .filter(|(_, passed)| *passed)
+        .count() as u32;
+    let mut baseline = WaveScore::new(0.0, baseline_matched, total);
+    let anchor = anchor_logits_gpu(model, gpu, tok)?;
+    let confirm_outcomes = match confirm_baseline {
+        Some(p) => Some(load_eval_outcomes(p)?),
+        None => None,
+    };
+    let mut ev = ValidationSearchEvaluator::new(
+        model,
+        gpu,
+        tok,
+        eval_opts,
+        opts.search_scale,
+        anchor,
+    );
+    let policy = MicroWavePolicy {
+        min_improvement: 1e-4,
+        kl_budget: opts.kl_budget,
+    };
+    let mut accepted = 0usize;
+    let mut confirmation = None;
+    let mut reason = String::new();
+    let mut persisted = false;
+    let mut last_kl = 0.0f32;
+    for wave in 0..waves {
+        let report = run_micro_wave(&mut ev, baseline, policy, seed.wrapping_add(wave as u64))?;
+        last_kl = report.kl;
+        if !report.accepted {
+            ev.scale = next_search_scale(
+                ev.scale,
+                false,
+                report.kl,
+                opts.kl_budget,
+                1e-4,
+                0.08,
+            );
+            reason = format!(
+                "wave {}/{} rejected: acc {}/{} -> {}/{} ({}), kl={:.5}, scale={:.5}",
+                wave + 1,
+                waves,
+                report.baseline_matched,
+                total,
+                report.candidate_matched,
+                total,
+                match report.reason {
+                    crate::engine::self_improve::WaveReason::KlBreach => "KL breach",
+                    _ => "no strict accuracy gain",
+                },
+                report.kl,
+                ev.scale
+            );
+            continue;
+        }
+        if let Some(base) = confirm_outcomes.as_deref() {
+            let cmc = confirm_on_locked_test(
+                ev.model,
+                gpu,
+                tok,
+                opts,
+                base,
+                opts.num_comparisons.max(1),
+            )?;
+            if !should_confirm_locked_test(
+                cmc.counts.improvements,
+                cmc.counts.regressions,
+                cmc.verdict == McNemarVerdict::SignificantRegression,
+                cmc.verdict == McNemarVerdict::SignificantImprovement,
+            ) {
+                ev.rollback_last_commit();
+                confirmation = Some(cmc);
+                reason = format!(
+                    "wave {}/{} reached {}/{} but LockedTest confirmation {} (impr={}, regr={}); rolled back",
+                    wave + 1,
+                    waves,
+                    report.candidate_matched,
+                    total,
+                    confirmation.as_ref().map_or("failed", |m| m.verdict.as_str()),
+                    confirmation.as_ref().map_or(0, |m| m.counts.improvements),
+                    confirmation.as_ref().map_or(0, |m| m.counts.regressions),
+                );
+                break;
+            }
+            confirmation = Some(cmc);
+        }
+        accepted += 1;
+        baseline = WaveScore::new(0.0, report.candidate_matched, total);
+        ev.scale = next_search_scale(ev.scale, true, report.kl, opts.kl_budget, 1e-4, 0.08);
+        reason = format!(
+            "wave {}/{} accepted: acc {}/{} -> {}/{} kl={:.5} scale={:.5}",
+            wave + 1,
+            waves,
+            report.baseline_matched,
+            total,
+            report.candidate_matched,
+            total,
+            report.kl,
+            ev.scale
+        );
+    }
+    let final_scale = ev.scale;
+    if accepted > 0 {
+        if let Some(p) = experts_path {
+            let ckpt = ev
+                .model
+                .export_top_half_expert_banks(waves as u64, accepted as u64);
+            save_expert_checkpoint(p, &ckpt)?;
+            persisted = true;
+        }
+        if reason.is_empty() {
+            reason = format!("accepted {accepted}/{waves} accuracy search wave(s).");
+        }
+    } else if reason.is_empty() {
+        reason = format!(
+            "no accuracy gain in {waves} search wave(s); baseline {baseline_matched}/{total}."
+        );
+    }
+    Ok(AccuracySearchReport {
+        waves,
+        accepted,
+        baseline_matched,
+        final_matched: baseline.matched,
+        total,
+        scale: final_scale,
+        kl: last_kl,
+        confirmation,
+        persisted,
+        reason,
+    })
 }
 
 /// Runs an unattended multi-cycle continuous self-improvement loop (`cycles >= 1`):

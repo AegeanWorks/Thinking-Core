@@ -79,6 +79,19 @@ it for that family. The A/B (B vs D) shows no aggregate accuracy change at 12 st
 value is that hard-example supervision no longer teaches "blurt a number", and every
 generated target is re-verified before it can enter the replay buffer.
 
+## Accuracy-aligned search (first result)
+
+`self-improve --search-waves N` evaluates the live Validation suite in-process, perturbs
+the active expert slot `B` with an antithetic Rademacher pair, and commits only a strict
+matched-accuracy gain inside the KL budget; `--confirm-baseline` adds the LockedTest
+net-gain check before persisting.
+
+The first wave (initial radius 0.01, 441 s) scored **120/241 on both sides** with
+`kl=0.00157`: at that radius the perturbation does not flip a single task, and the old
+"halve on rejection" rule would have shrunk an already-too-small step. The radius now
+follows KL headroom (`next_search_scale`): a rejection under half the budget doubles it,
+a rejection near the budget halves it, an acceptance grows it 1.5x.
+
 ## Open levers
 
 1. **Accuracy-aligned search.** Accept expert deltas by verified accuracy (the daemon

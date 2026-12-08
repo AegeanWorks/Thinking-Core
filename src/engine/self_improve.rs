@@ -318,6 +318,26 @@ impl AdaptivePerturbScale {
     }
 }
 
+/// Adaptive radius for accuracy-aligned search, driven by KL headroom rather than luck.
+///
+/// A rejected trial whose KL stayed far below budget was too *small* to move any task, so
+/// the radius doubles; a rejected trial that approached the budget was too disruptive and
+/// halves; an accepted trial grows (1.5x). The result always stays inside `[min, max]`.
+pub fn next_search_scale(current: f32, accepted: bool, kl: f32, budget: f32, min: f32, max: f32) -> f32 {
+    let (min, max) = if min <= max { (min, max) } else { (max, min) };
+    if !current.is_finite() || current <= 0.0 || !budget.is_finite() || budget <= 0.0 {
+        return min;
+    }
+    let next = if accepted {
+        current * 1.5
+    } else if kl.is_finite() && kl > budget * 0.5 {
+        current * 0.5
+    } else {
+        current * 2.0
+    };
+    next.clamp(min, max)
+}
+
 /// Bit 63 of a wave seed selects the antithetic (negative) trial direction.
 pub const DIRECTION_SIGN_BIT: u64 = 1 << 63;
 

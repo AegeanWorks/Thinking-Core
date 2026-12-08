@@ -236,7 +236,7 @@ fn print_help() {
     println!("  train [waves] [port]            Run verified-task expert micro-waves on a running daemon");
     println!("  inspect-model <dir> [--json]    Inspect downloaded HF safetensors model directory");
     println!("  eval <dir> [opts]               Run held-out math + Rust + KL + tok/s scorecard (--profile full|fast --quant q4|bf16 --experts P --think --json)");
-    println!("  self-improve <dir> [opts]       Run Train self-play + GPU LoRA + Validation McNemar gate (--profile full|fast --baseline P --steps N --lr F --min-tps F --confirm-baseline FILE --json)");
+    println!("  self-improve <dir> [opts]       Run Train self-play + GPU LoRA + Validation McNemar gate (--profile full|fast --baseline P --steps N --lr F --min-tps F --search-waves N --confirm-baseline FILE --json)");
     println!("  generate <dir> <prompt> [opts]  Run live KV-cached generation (--max-tokens N --think --temp F --top-p F --seed U --json)");
     println!("  config [--json]                 Print active Wave 0 trunk config and VRAM KV budget");
     println!("  bench-base                      Print Wave 0 KV/VRAM comparison (SmolLM3-3B vs Qwen3-1.7B)");
@@ -1997,6 +1997,8 @@ fn main() -> ExitCode {
             let mut save_cand_path: Option<PathBuf> = None;
             let mut confirm_baseline: Option<PathBuf> = None;
             let mut cycles = 1usize;
+            let mut search_waves = 0usize;
+            let mut search_scale = 0.01f32;
             let mut train_math = 8usize;
             let mut train_reasoning = 0usize;
             let mut train_offset = 0usize;
@@ -2120,9 +2122,10 @@ fn main() -> ExitCode {
                     | "--steps" | "--train-layers" | "--rank" | "--eval-math"
                     | "--eval-reasoning" | "--eval-pairs" | "--eval-code" | "--eval-polyglot"
                     | "--eval-repo" | "--eval-context" | "--eval-anvil" | "--max-tokens"
-                    | "--comparisons" | "--promote-net-gain" => {
+                    | "--comparisons" | "--promote-net-gain" | "--search-waves" => {
                         let min = match flag {
                             "--cycles" | "--samples" | "--steps" | "--train-layers" | "--rank"
+                            | "--search-waves"
                             | "--max-tokens" | "--comparisons" | "--promote-net-gain" => 1,
                             _ => 0,
                         };
@@ -2135,6 +2138,7 @@ fn main() -> ExitCode {
                         };
                         match flag {
                             "--cycles" => cycles = val,
+                            "--search-waves" => search_waves = val,
                             "--train-math" => train_math = val,
                             "--train-reasoning" => train_reasoning = val,
                             "--train-offset" => train_offset = val,
@@ -2163,7 +2167,8 @@ fn main() -> ExitCode {
                         }
                         i += 2;
                     }
-                    "--lr" | "--kl-budget" | "--cpo-beta" | "--cpo-gamma" | "--sft-weight" => {
+                    "--lr" | "--kl-budget" | "--cpo-beta" | "--cpo-gamma" | "--sft-weight"
+                    | "--search-scale" => {
                         let Some(raw) = args.get(i + 1) else {
                             eprintln!("Error: missing value for '{flag}'.\nWhy: expected a finite non-negative float.\nFix: pass e.g. '{flag} 0.5'.");
                             return ExitCode::from(2);
@@ -2183,6 +2188,7 @@ fn main() -> ExitCode {
                             "--cpo-beta" => cpo_beta = v,
                             "--cpo-gamma" => cpo_gamma = v,
                             "--sft-weight" => sft_weight = v,
+                            "--search-scale" => search_scale = v,
                             _ => {}
                         }
                         i += 2;
@@ -2228,7 +2234,7 @@ fn main() -> ExitCode {
                         i += 1;
                     }
                     other => {
-                        eprintln!("Error: unrecognized or unexpected argument '{other}'.\nWhy: 'self-improve' rejects unknown flags and extra positional args.\nFix: valid flags are --cycles, --quant, --think, --no-think, --experts, --baseline, --suite, --load-traces, --save-traces, --save-candidate, --profile, --train-math, --train-reasoning, --train-offset, --train-code, --train-polyglot, --train-repo, --train-perturb, --train-exact, --train-context, --samples, --steps, --train-layers, --rank, --lr, --cpo-beta, --cpo-gamma, --sft-weight, --eval-math, --eval-reasoning, --eval-pairs, --eval-code, --eval-polyglot, --eval-repo, --eval-context, --eval-anvil, --max-tokens, --alpha, --comparisons, --promote-net-gain, --kl-budget, --min-tps, --confirm-baseline FILE, --json.");
+                        eprintln!("Error: unrecognized or unexpected argument '{other}'.\nWhy: 'self-improve' rejects unknown flags and extra positional args.\nFix: valid flags are --cycles, --quant, --think, --no-think, --experts, --baseline, --suite, --load-traces, --save-traces, --save-candidate, --profile, --train-math, --train-reasoning, --train-offset, --train-code, --train-polyglot, --train-repo, --train-perturb, --train-exact, --train-context, --samples, --steps, --train-layers, --rank, --lr, --cpo-beta, --cpo-gamma, --sft-weight, --eval-math, --eval-reasoning, --eval-pairs, --eval-code, --eval-polyglot, --eval-repo, --eval-context, --eval-anvil, --max-tokens, --alpha, --comparisons, --promote-net-gain, --kl-budget, --min-tps, --search-waves N, --search-scale F, --confirm-baseline FILE, --json.");
                         return ExitCode::from(2);
                     }
                 }
@@ -2241,7 +2247,8 @@ fn main() -> ExitCode {
             {
                 use thinking_core::backend_rocm::RocmBackend;
                 use thinking_core::shell::gpu_lora_train::{
-                    run_continuous_self_improve, LoraTrainOptions, SelfImproveCycleOptions,
+                    run_accuracy_search, run_continuous_self_improve, LoraTrainOptions,
+                    SelfImproveCycleOptions,
                 };
                 use thinking_core::shell::gpu_train::restore_experts;
                 use thinking_core::shell::model_loader::{load_gpu_resident, GpuQuantMode};
@@ -2249,7 +2256,11 @@ fn main() -> ExitCode {
 
                 let dir = Path::new(&dir_str);
                 let quant = if quant_str == "bf16" { GpuQuantMode::Bf16 } else { GpuQuantMode::Q4 };
-                let run = (|| -> Result<_, String> {
+                enum SelfImproveOutcome {
+                    Cycles(thinking_core::shell::gpu_lora_train::ContinuousImproveReport),
+                    Search(thinking_core::shell::gpu_lora_train::AccuracySearchReport),
+                }
+                let run = (|| -> Result<SelfImproveOutcome, String> {
                     let t_load = std::time::Instant::now();
                     let tok = load_tokenizer_from_dir(dir)?;
                     let gpu = RocmBackend::new()?;
@@ -2303,8 +2314,24 @@ fn main() -> ExitCode {
                         min_tps,
                         promote_min_net_gain: promote_net_gain,
                         confirm_baseline,
+                        search_scale,
                         ..SelfImproveCycleOptions::default()
                     };
+                    if search_waves > 0 {
+                        // Accuracy-aligned mode: live Validation baseline, antithetic expert
+                        // search, LockedTest confirmation before persisting.
+                        let rep = run_accuracy_search(
+                            &mut model,
+                            &gpu,
+                            &tok,
+                            &opts,
+                            search_waves,
+                            opts.confirm_baseline.as_deref(),
+                            experts_path.as_deref(),
+                            0x5EA2C4,
+                        )?;
+                        return Ok(SelfImproveOutcome::Search(rep));
+                    }
                     run_continuous_self_improve(
                         &mut model,
                         &gpu,
@@ -2317,9 +2344,10 @@ fn main() -> ExitCode {
                         save_cand_path.as_deref(),
                         experts_path.as_deref(),
                     )
+                    .map(SelfImproveOutcome::Cycles)
                 })();
                 match run {
-                    Ok(cont) => {
+                    Ok(SelfImproveOutcome::Cycles(cont)) => {
                         let rep = &cont.last_cycle;
                         let (init_nll, fin_nll, ans_toks, layers_used, paired, init_m, fin_m) = rep
                             .train_report
@@ -2372,6 +2400,54 @@ fn main() -> ExitCode {
                         }
                         ExitCode::SUCCESS
                     }
+                    Ok(SelfImproveOutcome::Search(rep)) => {
+                        let confirm = rep.confirmation.as_ref().map_or_else(
+                            || "n/a".to_string(),
+                            |m| {
+                                format!(
+                                    "{}(+{} -{})",
+                                    m.verdict.as_str(),
+                                    m.counts.improvements,
+                                    m.counts.regressions
+                                )
+                            },
+                        );
+                        if json_mode {
+                            let confirm_json = rep.confirmation.as_ref().map_or_else(
+                                || "null".to_string(),
+                                |m| m.to_json(),
+                            );
+                            println!(
+                                "{{\"mode\":\"search\",\"waves\":{},\"accepted\":{},\"baseline_matched\":{},\"final_matched\":{},\"total\":{},\"scale\":{:.6},\"kl\":{:.6},\"persisted\":{},\"confirmation\":{},\"reason\":\"{}\"}}",
+                                rep.waves,
+                                rep.accepted,
+                                rep.baseline_matched,
+                                rep.final_matched,
+                                rep.total,
+                                rep.scale,
+                                rep.kl,
+                                rep.persisted,
+                                confirm_json,
+                                json_escape(&rep.reason)
+                            );
+                        } else {
+                            println!(
+                                "AccuracySearch waves={} accepted={} acc={}/{}->{}/{} scale={:.5} kl={:.6} persisted={} test_confirm={} reason={}",
+                                rep.waves,
+                                rep.accepted,
+                                rep.baseline_matched,
+                                rep.total,
+                                rep.final_matched,
+                                rep.total,
+                                rep.scale,
+                                rep.kl,
+                                rep.persisted,
+                                confirm,
+                                rep.reason
+                            );
+                        }
+                        ExitCode::SUCCESS
+                    }
                     Err(e) => {
                         eprintln!("Error: {e}");
                         ExitCode::from(1)
@@ -2382,7 +2458,7 @@ fn main() -> ExitCode {
             {
                 let _ = (
                     dir_str, quant_str, experts_path, baseline_path, suite_path, load_traces_path,
-                    save_traces_path, save_cand_path, cycles, train_math, train_reasoning,
+                    save_traces_path, save_cand_path, cycles, search_waves, search_scale, train_math, train_reasoning,
                     train_offset, train_code, train_polyglot, train_repo, train_perturb, train_exact, train_context, samples, steps,
                     train_layers, rank, lr, cpo_beta, cpo_gamma, sft_weight, eval_math,
                     eval_reasoning, eval_pairs, eval_code, eval_polyglot, eval_repo, eval_context, eval_anvil, max_tokens, alpha, comparisons, promote_net_gain, kl_budget, min_tps, confirm_baseline, think,
