@@ -17,82 +17,6 @@
     {
       "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
       "checklists": "passed",
-      "description": "[6/6] M5 complete: 25 long-document tasks (five SHA-256-pinned license-safe documents, answer + verbatim citation span) and 25 schema tasks (five JSON schemas x five value sets, dependency-free parser, type/range/enum/prefix/email/URL/ISO checks), wired via --longdoc/--schema. Measured at 384 tokens: long-doc base 16/25, wave14 17/25, wave33 17/25; schema base 20/25, wave14 19/25, wave33 19/25. 165 tests, clippy clean, 6/6 gates",
-      "files_affected": [],
-      "handoff": {
-        "evidence": "v4/m5_base|wave14|wave33 TSVs, src/verify/long_doc.rs, src/verify/schema_tasks.rs, docs/self_improve_plateau.md",
-        "next": "M6 category-aware scorecard, promotion rule with new-category no-regression, BENCHMARK_CARD, re-baseline",
-        "open": "M6",
-        "state": "all six benchmark-v2 categories live and measured"
-      },
-      "phase": "implementation",
-      "phase_num": 3,
-      "status": "in_progress",
-      "task_id": "thinking-core-bench-v2-2026-12-08",
-      "timestamp": 1796753879.84259,
-      "timestamp_str": "2026-12-08 21:17:59"
-    },
-    {
-      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
-      "checklists": "passed",
-      "description": "[M6 complete] Category-aware scorecard with per-category 95% Wilson intervals, new id classification (nl_math/refactor/test_author/repo_patch/long_doc/schema; repo-patch renamed patch-* to avoid the legacy repo-* collision), and an offline promotion gate --compare-categories BASE.tsv CAND.tsv that rejects any category below its baseline lower CI bound. Re-baselined all six v2 categories: base 58/160, wave14 60/160, wave33 61/160 (+3 net, inside noise). BENCHMARK_CARD.md records composition, provenance (heck 0.5.0 pinned MIT/Apache, authored AL-1.1 docs), splits, measured tables, limitations and the promotion rule. 168 tests, clippy clean, 6/6 gates. Plan marked complete.",
-      "files_affected": [],
-      "handoff": {
-        "evidence": "docs/BENCHMARK_CARD.md, v4/m2-m5 TSVs, src/eval/benchmark.rs",
-        "next": "use docs/BENCHMARK_CARD.md promotion rule for the next candidate",
-        "open": "test-author and repo-patch at floor for the 3B zero-shot setting, per-category n small"
-      },
-      "phase": "delivery",
-      "phase_num": 4,
-      "status": "in_progress",
-      "task_id": "thinking-core-bench-v2-2026-12-08",
-      "timestamp": 1796754235.04641,
-      "timestamp_str": "2026-12-08 21:23:55"
-    },
-    {
-      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
-      "delivery": {
-        "forced": false,
-        "roots": [
-          ""
-        ]
-      },
-      "description": "Task 'thinking-core-bench-v2-2026-12-08' completed successfully.",
-      "head": "97b3b8553195e6e55598829844c89156b2f7034b",
-      "phase": "completed",
-      "phase_num": 5,
-      "status": "completed",
-      "task_id": "thinking-core-bench-v2-2026-12-08",
-      "timestamp": 1796754246.91725,
-      "timestamp_str": "2026-12-08 21:24:06"
-    },
-    {
-      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
-      "description": "[1/4] Plan: advance the expert program past wave33 using the new benchmark-v2 promotion rule. M1 run two accuracy-aligned search waves from wave33 with LockedTest confirmation and a GSM8K no-regression gate against the wave33 baseline, saving every candidate checkpoint. M2 screen the best internal candidate on the six v2 categories plus HumanEval-164. M3 apply the category gate (--compare-categories vs wave33 outcomes) and adopt only if internal Validation improves, LockedTest confirms, no external regression, and no category drops beyond its baseline 95% CI. M4 record measured results, update plateau docs and checkpoint.",
-      "files_affected": [],
-      "handoff": {
-        "evidence": "v4/wave33_experts.tc, gsm8k200_wave33.tsv, baseline_109_locked.tsv",
-        "next": "run M1 search waves from wave33",
-        "open": "candidate quality unknown",
-        "state": "plan created"
-      },
-      "impact_assessment": {
-        "benefits": "Validates the promotion rule on a live candidate and either adopts a measured gain or documents a clean rejection.",
-        "mitigation": "Gate against wave33 baselines on both internal splits and GSM8K, save candidates separately, and only overwrite adopted baselines after all gates pass",
-        "risks": "contract: no public API change; dependency: none new; concurrency: GPU runs are serial; state: checkpoints are written to new files only, adopted wave33 stays untouched",
-        "why": "The objective is continuous improvement, and the previous task closed with the benchmark built but no new candidate screened by its own promotion rule; this task exercises the rule end to end."
-      },
-      "phase": "planning",
-      "phase_num": 2,
-      "plan_digest": "96d21242b6309c5dea1d172a09cec6425f26e310f5a98b453953755b6328d134",
-      "status": "in_progress",
-      "task_id": "thinking-core-wave34-2026-12-08",
-      "timestamp": 1796754363.00895,
-      "timestamp_str": "2026-12-08 21:26:03"
-    },
-    {
-      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
-      "checklists": "passed",
       "description": "[2/4] M1 result: two accuracy-aligned search waves from wave33 were both rejected (wave 2 reached 98/241 at scale 0.08 after the adaptive doubling overshot), so no candidate checkpoint was persisted and wave33 remains adopted. This reproduces the documented 123/241 plateau and confirms the rule refuses a loss. Next: stop buying internal accuracy and instead remove the floor in the two v2 categories that produce no signal, starting with a one-shot output-contract example for test-author.",
       "files_affected": [],
       "handoff": {
@@ -396,6 +320,54 @@
       "task_id": "thinking-core-localization-ws-2026-12-08",
       "timestamp": 1796759995.3063,
       "timestamp_str": "2026-12-08 22:59:55"
+    },
+    {
+      "agent": "reforge",
+      "description": "run started (start=3, step=3, stop=0)",
+      "files_affected": [],
+      "operator_task": "thinking-core-localization-ws-2026-12-08",
+      "phase": "reforge run",
+      "phase_num": 3,
+      "status": "in_progress",
+      "task_id": "reforge:run-1",
+      "timestamp": 1796760395.84494,
+      "timestamp_str": "2026-12-08 23:06:35"
+    },
+    {
+      "agent": "reforge",
+      "description": "Reforge stage 1: run-1 stage 1: window 3, 3 commit(s), 4 file(s) reviewed (unreviewed), 0 finding(s), 0 repaired, empty — nothing to commit",
+      "files_affected": [],
+      "operator_task": "thinking-core-localization-ws-2026-12-08",
+      "phase": "reforge stage 1",
+      "phase_num": 3,
+      "status": "in_progress",
+      "task_id": "reforge:run-1",
+      "timestamp": 1796760401.56589,
+      "timestamp_str": "2026-12-08 23:06:41"
+    },
+    {
+      "agent": "reforge",
+      "description": "Reforge stage 1: stage 1 host review reviewed; run active; coverage 7/7",
+      "files_affected": [],
+      "operator_task": "thinking-core-localization-ws-2026-12-08",
+      "phase": "reforge stage 1",
+      "phase_num": 3,
+      "status": "in_progress",
+      "task_id": "reforge:run-1",
+      "timestamp": 1796760761.65867,
+      "timestamp_str": "2026-12-08 23:12:41"
+    },
+    {
+      "agent": "reforge",
+      "description": "Reforge stage 1: stage 1 host review partial; run active; coverage 0/7",
+      "files_affected": [],
+      "operator_task": "thinking-core-localization-ws-2026-12-08",
+      "phase": "reforge stage 1",
+      "phase_num": 3,
+      "status": "in_progress",
+      "task_id": "reforge:run-1",
+      "timestamp": 1796760917.8145,
+      "timestamp_str": "2026-12-08 23:15:17"
     }
   ],
   "version": 1
