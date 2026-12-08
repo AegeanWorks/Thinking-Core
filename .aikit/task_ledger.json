@@ -1,36 +1,22 @@
 {
   "active_task": {
-    "active_phase": 5,
-    "completed_at": 1796732810.56717,
-    "completed_head": "d25c4ba84d31646e8d89c5bc8eb1d95d50573226",
-    "completed_tree": "d4fd6a42d28a816c4aa1dbdfdc93aeb30dd7b40e",
+    "active_phase": 2,
     "continuations": [],
-    "last_phase": "verification",
-    "lease_until": 1796740005.31115,
+    "impact_assessment": {
+      "benefits": "Exact best-rank-k approximation without external dependencies, rank headroom restored, and the adopted 123 state stays untouched unless a new state is confirmed",
+      "mitigation": "Rank-2 preservation and same-rank clone tests, full CPU suite, clippy, 6/6 gates, then a measured Validation and LockedTest gate before any adoption",
+      "risks": "contract: additive compact-experts command only; dependency: none (std only); concurrency: compaction is CPU-only and serial; state: output is a normal checksummed checkpoint, wave33 remains the adopted best",
+      "why": "Fusion gains are real but rank 32/64 hits the 64 ceiling after one step; compacting back to 16 lets another fusion stack and restarts the only measured-positive mechanism"
+    },
+    "last_phase": "planning",
+    "lease_until": 1796740246.1778,
     "owner": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
     "started_by": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
-    "status": "completed",
-    "task_id": "thinking-core-kfusion-2026-12-08",
-    "updated_at": 1796732805.31115
+    "status": "in_progress",
+    "task_id": "thinking-core-compact-2026-12-08",
+    "updated_at": 1796733046.1778
   },
   "checkpoints": [
-    {
-      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
-      "delivery": {
-        "forced": false,
-        "roots": [
-          ""
-        ]
-      },
-      "description": "Task 'thinking-core-loop-2026-12-08' completed successfully.",
-      "head": "378e6dfe4aa791edbdb34808e60cf97d3aee75a3",
-      "phase": "completed",
-      "phase_num": 5,
-      "status": "completed",
-      "task_id": "thinking-core-loop-2026-12-08",
-      "timestamp": 1796720281.85544,
-      "timestamp_str": "2026-12-08 11:58:01"
-    },
     {
       "agent": "opencode",
       "chore": true,
@@ -357,6 +343,24 @@
       "task_id": "thinking-core-kfusion-2026-12-08",
       "timestamp": 1796732810.56717,
       "timestamp_str": "2026-12-08 15:26:50"
+    },
+    {
+      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
+      "description": "[1/2] Rank compaction: truncated SVD via QR of A plus one-sided Jacobi on R*B, exposed as compact-experts --in --out --rank, with a low-rank preservation test. Compact the adopted rank-32 fusion back to rank 16, measure whether Validation 123 survives, then train a fresh candidate from the compacted state and fuse it under the 123/241 + 109/240 gate",
+      "files_affected": [],
+      "impact_assessment": {
+        "benefits": "Exact best-rank-k approximation without external dependencies, rank headroom restored, and the adopted 123 state stays untouched unless a new state is confirmed",
+        "mitigation": "Rank-2 preservation and same-rank clone tests, full CPU suite, clippy, 6/6 gates, then a measured Validation and LockedTest gate before any adoption",
+        "risks": "contract: additive compact-experts command only; dependency: none (std only); concurrency: compaction is CPU-only and serial; state: output is a normal checksummed checkpoint, wave33 remains the adopted best",
+        "why": "Fusion gains are real but rank 32/64 hits the 64 ceiling after one step; compacting back to 16 lets another fusion stack and restarts the only measured-positive mechanism"
+      },
+      "phase": "planning",
+      "phase_num": 2,
+      "plan_digest": "4c88a36837451e0b70818b7966a0fd0de6a84d1fc7e88a4ab05f5af8b74d5dd0",
+      "status": "in_progress",
+      "task_id": "thinking-core-compact-2026-12-08",
+      "timestamp": 1796733046.1778,
+      "timestamp_str": "2026-12-08 15:30:46"
     }
   ],
   "version": 1
