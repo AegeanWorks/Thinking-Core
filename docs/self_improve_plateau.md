@@ -137,8 +137,11 @@ the **last** slot of a multi-slot additive bank while older slots stay frozen (t
 falls back to the CPU delta bridge for multi-slot banks). A 6-step run from wave33 on the
 standard 128 traces scored **122/241** against 123 (1 improve / 2 regress: lost
 proc-math-50018 and proc-reason-250008, gained val-py-group-anagrams). The new slot trains
-safely but adds no gain at this budget; additive growth is now infrastructure-ready for a
-search over slots, radii and data rather than a missing capability.
+safely but adds no gain at this budget. Two more growth configurations were also below the
+best: grown3 (fresh 62-trace pool, 8 steps, lr 3e-5) 121/241 (1 improve / 3 regress) and
+grown4 (wave29 traces, 6 steps, 2 layers, lr 4e-5) 122/241 (1 improve / 2 regress).
+Additive growth is now infrastructure-ready for a search over slots, radii and data, but no
+tested growth configuration beats the adopted 123/241 / 109/240 state.
 
 ## Rank compaction
 
