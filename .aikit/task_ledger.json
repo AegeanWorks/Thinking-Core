@@ -1,39 +1,16 @@
 {
   "active_task": {
-    "active_phase": 2,
+    "active_phase": 4,
     "continuations": [],
-    "impact_assessment": {
-      "benefits": "Restoring b=32 after training should cut each 241-task Validation eval by roughly 2-3x with identical outcomes, multiplying trials without touching model quality",
-      "mitigation": "Instrument first and compare 1 vs 4 train layers on a reduced eval, keep the batch-sizing math pure if extracted, rerun the full 241 suite to prove identical outcomes, then 6/6 AIKit gates",
-      "risks": "contract: eval JSON and outcomes unchanged; dependency: none (existing DeviceBuf/GpuWorkspace); concurrency: GPU allocations stay serial; state: no checkpoint or trace format change, only allocation lifetime",
-      "why": "Every gated wave spends 2-7 minutes in eval instead of under 2, which directly limits how many self-improvement trials the loop can run per hour"
-    },
-    "last_phase": "planning",
-    "lease_until": 1796728533.0635,
+    "last_phase": "verification",
+    "lease_until": 1796729798.38135,
     "owner": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
     "started_by": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
     "status": "in_progress",
     "task_id": "thinking-core-eval-vram-2026-12-08",
-    "updated_at": 1796721333.0635
+    "updated_at": 1796722598.38135
   },
   "checkpoints": [
-    {
-      "agent": "antigravity",
-      "description": "[milestone 1/1] Audited kilo Waves 9-14, fixed 5 bugs (extern C, revision bump/mirror refresh, prior training state, routing_hits, clippy), completed Wave 14 Static HIP Graph with active GPU experts; 125/125 ROCm + 115/115 Windows + 5/5 AIKit gates + live RX 9060 XT verified.",
-      "files_affected": [],
-      "phase": "4",
-      "phase_num": 4,
-      "status": "in_progress",
-      "task_id": "thinking-core-v1",
-      "timestamp": 1796541338.24364,
-      "timestamp_str": "2026-12-06 10:15:38",
-      "workspaces": [
-        {
-          "name": "thinking-core",
-          "path": "projects/thinking-core"
-        }
-      ]
-    },
     {
       "agent": "antigravity",
       "description": "[1/6] Wave 15-16 plan approved: M1 P0 decode perf recovery, M2 TRAIN/GROW/ROLLBACK coherence + exact undo + checkpoint hardening, M3 GPU q_experts pre-RoPE + GpuDecodeGraph hardening, M4 streaming/spec_decode/daemon/CLI hardening, M5 rotating self-improvement + holdout governance, M6 multi-slot GPU experts + ByteLevel tokenizer parity.",
@@ -419,6 +396,24 @@
       "task_id": "thinking-core-eval-vram-2026-12-08",
       "timestamp": 1796721333.0635,
       "timestamp_str": "2026-12-08 12:15:33"
+    },
+    {
+      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
+      "checklists": "passed",
+      "description": "[3/3] Eval VRAM investigation complete: no trainer leak (free VRAM identical after 1 vs 4 train layers: 6479 vs 6461 MiB tiny eval, 4171 vs 4153 MiB full suite; model 1652 MiB); baseline sound (same expert file = 120/241 with rustc on PATH, 118 without because two Rust tasks failed to spawn rustc); batch geometry outcome-stable (b=23 vs b=32: 0/241 differences). Capped batched KV at max_tokens+768 (p90=706): b 25->32, 11->8 groups, 151s->146s, 0/241 outcome differences. 143 tests, clippy clean, 6/6 gates",
+      "files_affected": [],
+      "handoff": {
+        "evidence": "v4/before_old.log, after_path.log, before_cap.tsv/after_path.tsv, docs/self_improve_plateau.md",
+        "next": "rerun self-improve waves with the faster eval and pin batch geometry if future pressure returns",
+        "open": "wave-level promotions still 0 because the update direction, not eval throughput, is the limit",
+        "state": "cap committed, outcomes identical"
+      },
+      "phase": "verification",
+      "phase_num": 4,
+      "status": "in_progress",
+      "task_id": "thinking-core-eval-vram-2026-12-08",
+      "timestamp": 1796722598.38135,
+      "timestamp_str": "2026-12-08 12:36:38"
     }
   ],
   "version": 1
