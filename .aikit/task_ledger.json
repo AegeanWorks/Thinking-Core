@@ -1,37 +1,22 @@
 {
   "active_task": {
-    "active_phase": 5,
-    "completed_at": 1796757679.51895,
-    "completed_head": "b66e524c654710a973a7a5556d6fdf25426563c1",
-    "completed_tree": "3e313f1c77f3902c9d42c3c6339401f0764f033d",
+    "active_phase": 2,
     "continuations": [],
-    "last_phase": "delivery",
-    "lease_until": 1796764873.67383,
+    "impact_assessment": {
+      "benefits": "Produces a non-zero, deterministic localization measure from existing generations and isolates whether the model is close or lost.",
+      "mitigation": "Near requires the quoted line to exist verbatim (modulo trailing spaces) and lie within three physical lines of the mutated line; everything else stays a miss.",
+      "risks": "contract: outcomes gain locnear-* ids; dependency: none new; concurrency: GPU serial; state: new outcomes only",
+      "why": "Exact localization is 0/40 and gives no gradient; a three-line proximity grade turns near-miss quoting into a measurable signal while keeping exact selection separate."
+    },
+    "last_phase": "planning",
+    "lease_until": 1796764938.24433,
     "owner": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
     "started_by": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
-    "status": "completed",
-    "task_id": "thinking-core-localization-2026-12-08",
-    "updated_at": 1796757673.67383
+    "status": "in_progress",
+    "task_id": "thinking-core-localization-graded-2026-12-08",
+    "updated_at": 1796757738.24433
   },
   "checkpoints": [
-    {
-      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
-      "checklists": "passed",
-      "description": "[2/2] External-regression gate delivered and proven end to end. --gate-external SUITE.jsonl=BASELINE.tsv is repeatable and enforced after the Validation and LockedTest gates in both promotion paths; the pure rule first_failed_external_gate rejects regressions>improvements and is unit-tested. Run A (candidate from wave33, gate vs wave33 externals) failed internal Validation (5 improve / 11 regress), so the external gate was not reached. Run B (wave14 candidate vs base Validation) passed internally and was then rejected exactly as intended: gsm8k200.jsonl lost ground (14 regressions vs 11 improvements). 154 tests, clippy clean, 6/6 gates",
-      "files_affected": [],
-      "handoff": {
-        "evidence": "v4/gate_a.log, v4/gate_b.log, docs/benchmark_v2_plan.md",
-        "next": "implement benchmark v2 per docs/benchmark_v2_plan.md so future promotions are measured on real-work categories as well",
-        "open": "no candidate with external loss can be promoted now",
-        "state": "external gate live and proven, wave33 remains best"
-      },
-      "phase": "verification",
-      "phase_num": 4,
-      "status": "in_progress",
-      "task_id": "thinking-core-external-gate-2026-12-08",
-      "timestamp": 1796747685.03222,
-      "timestamp_str": "2026-12-08 19:34:45"
-    },
     {
       "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
       "delivery": {
@@ -382,6 +367,30 @@
       "task_id": "thinking-core-localization-2026-12-08",
       "timestamp": 1796757679.51895,
       "timestamp_str": "2026-12-08 22:21:19"
+    },
+    {
+      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
+      "description": "[1/3] Plan: grade repo-patch localization instead of a binary exact match. Record exact (loc-*), within three lines (locnear-*) and miss (neither), tolerating trailing whitespace but not indentation, and using the nearest matching line when a line repeats. Unit-test all grades, re-measure base/wave14/wave33, and run the category gate on the localization outcomes.",
+      "files_affected": [],
+      "handoff": {
+        "evidence": "v4/loc_*.log",
+        "next": "implement localization_grade and measure",
+        "open": "whether near-misses exist",
+        "state": "plan created"
+      },
+      "impact_assessment": {
+        "benefits": "Produces a non-zero, deterministic localization measure from existing generations and isolates whether the model is close or lost.",
+        "mitigation": "Near requires the quoted line to exist verbatim (modulo trailing spaces) and lie within three physical lines of the mutated line; everything else stays a miss.",
+        "risks": "contract: outcomes gain locnear-* ids; dependency: none new; concurrency: GPU serial; state: new outcomes only",
+        "why": "Exact localization is 0/40 and gives no gradient; a three-line proximity grade turns near-miss quoting into a measurable signal while keeping exact selection separate."
+      },
+      "phase": "planning",
+      "phase_num": 2,
+      "plan_digest": "a39f67962e60594cf455fa2bff431eb03e0213933b609ca5e16979f05f88adf6",
+      "status": "in_progress",
+      "task_id": "thinking-core-localization-graded-2026-12-08",
+      "timestamp": 1796757738.24433,
+      "timestamp_str": "2026-12-08 22:22:18"
     }
   ],
   "version": 1
