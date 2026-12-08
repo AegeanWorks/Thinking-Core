@@ -1,58 +1,19 @@
 {
   "active_task": {
-    "active_phase": 3,
+    "active_phase": 5,
+    "completed_at": 1796732810.56717,
+    "completed_head": "d25c4ba84d31646e8d89c5bc8eb1d95d50573226",
+    "completed_tree": "d4fd6a42d28a816c4aa1dbdfdc93aeb30dd7b40e",
     "continuations": [],
-    "impact_assessment": {
-      "benefits": "Search continues in the only region with a positive prior, with exact fusion and a strict gate before adoption",
-      "mitigation": "Distinct data pools, 1/3 and 0.25 weights, rank <=48, Validation net-gain plus LockedTest confirmation, docs and gates",
-      "risks": "contract: none; dependency: none; concurrency: GPU serial; state: wave33 stays the adopted best unless a new fusion is confirmed",
-      "why": "The only confirmed gain came from fusing two independent candidates trained from the 120 baseline; adding more independent deltas there is the measured-positive search direction, while refining the 123 point is measured-negative"
-    },
-    "last_phase": "implementation",
-    "lease_until": 1796738426.72605,
+    "last_phase": "verification",
+    "lease_until": 1796740005.31115,
     "owner": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
     "started_by": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
-    "status": "in_progress",
+    "status": "completed",
     "task_id": "thinking-core-kfusion-2026-12-08",
-    "updated_at": 1796731226.72605
+    "updated_at": 1796732805.31115
   },
   "checkpoints": [
-    {
-      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
-      "description": "[1/4] Re-plan from measured diagnosis: waves 17-32 changed only 1-31/241 tasks with net -11..+0; 12-step training improved train NLL 2.2614->2.2033 and stayed in KL budget but regressed Validation math 21->16, while 34/95 pooled math traces teach a bare reference integer with no derivation. M2: add a verifier-checked worked parity solution and use it for unsolved Train math traces; M3: measure the fix in a gated A/B; M4: sync docs and deliver",
-      "files_affected": [],
-      "impact_assessment": {
-        "benefits": "Process supervision gives the model a derivable chain for exactly the tasks it fails, while the solution text is locally re-verified against the exact answer so no unverified target can enter the replay buffer",
-        "mitigation": "Failing-first pure tests over hundreds of seeds plus a non-parity negative case, full CPU suite, 6/6 gates, and a measured pool-fixed A/B against the frozen wave14 baseline",
-        "risks": "contract: self-play trace winning_reply text changes, no CLI/JSON field change; dependency: none (existing math_logic); concurrency: trace generation stays on the existing single-threaded collection path; state: trace TSV format unchanged and older buffers still decode",
-        "why": "The loop is not data-starved but supervision-starved: hard math examples are taught as a bare answer, so stronger optimization memorizes answers and damages held-out math reasoning"
-      },
-      "phase": "planning",
-      "phase_num": 2,
-      "plan_digest": "5885f57c6c1a014531b6217beb66bab402bdbb752a4035420872937570977dde",
-      "status": "in_progress",
-      "task_id": "thinking-core-loop-2026-12-08",
-      "timestamp": 1796718771.19121,
-      "timestamp_str": "2026-12-08 11:32:51"
-    },
-    {
-      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
-      "checklists": "passed",
-      "description": "[3/4] Measured fix + diagnosis complete: waves 17-32 changed 1-31/241 tasks with net -11..0; controlled A/B/C showed 12-step 4-layer updates maximize train NLL (2.2614->2.2033, KL 0.026) but regress Validation net -7..-9, math 21->16 regardless of math supervision (D: -9, E without math traces: -8), and 40 steps diverge (KL 0.75). Added verifier-checked parity derivations for bare unsolved math traces (32/128 wave-32, 34/95 pooled) with a 300-seed test and ADR-002; documented the plateau and open levers. 142 tests, clippy clean, 6/6 AIKit gates",
-      "files_affected": [],
-      "handoff": {
-        "evidence": "docs/self_improve_plateau.md, exp_b/exp_d/exp_e logs and TSVs under ~/.thinking-core/v4",
-        "next": "implement accuracy-aligned expert search and trainable router growth, then instrument post-train free VRAM",
-        "open": "math accuracy is a brittle boundary at 12 steps",
-        "state": "fix and docs committed, no promotion"
-      },
-      "phase": "verification",
-      "phase_num": 4,
-      "status": "in_progress",
-      "task_id": "thinking-core-loop-2026-12-08",
-      "timestamp": 1796720251.31343,
-      "timestamp_str": "2026-12-08 11:57:31"
-    },
     {
       "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
       "delivery": {
@@ -361,6 +322,41 @@
       "task_id": "thinking-core-kfusion-2026-12-08",
       "timestamp": 1796731226.72605,
       "timestamp_str": "2026-12-08 15:00:26"
+    },
+    {
+      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
+      "checklists": "passed",
+      "description": "[2/2] Best-of-K fusion search complete with no further gain. From wave33 (123): candidates on wave29/wave26/wave31 net -7/-5/-8, pairwise fusions 117/116/114. From wave14 (120): d1 (195-trace pool) +1, d2 (wave27) -2, three-way (A+B+d1)/3 118, (A+B+d2)/3 119, AB-best+0.25*d1 121. Fine sweep around the winner: 0.35/0.65 121, 0.45/0.55 121, 0.30/0.70 120. The 0.40/0.60 fusion (123/241, 109/240 LockedTest) is a sharp single-point optimum and remains adopted; no new state beat it. 147 tests, 6/6 gates",
+      "files_affected": [],
+      "handoff": {
+        "evidence": "v4/k_*.log, v4/fus_*.log, v4/tri_*.log, v4/abfine_*.log, docs/self_improve_plateau.md",
+        "next": "capacity beyond rank 64 needs SVD compaction or router-aware growth",
+        "open": "fusion gains are single-point and do not compound",
+        "state": "best confirmed 123/241 / 109/240 unchanged"
+      },
+      "phase": "verification",
+      "phase_num": 4,
+      "status": "in_progress",
+      "task_id": "thinking-core-kfusion-2026-12-08",
+      "timestamp": 1796732805.31115,
+      "timestamp_str": "2026-12-08 15:26:45"
+    },
+    {
+      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
+      "delivery": {
+        "forced": false,
+        "roots": [
+          ""
+        ]
+      },
+      "description": "Task 'thinking-core-kfusion-2026-12-08' completed successfully.",
+      "head": "d25c4ba84d31646e8d89c5bc8eb1d95d50573226",
+      "phase": "completed",
+      "phase_num": 5,
+      "status": "completed",
+      "task_id": "thinking-core-kfusion-2026-12-08",
+      "timestamp": 1796732810.56717,
+      "timestamp_str": "2026-12-08 15:26:50"
     }
   ],
   "version": 1
