@@ -1,51 +1,19 @@
 {
   "active_task": {
-    "active_phase": 3,
+    "active_phase": 5,
+    "completed_at": 1796755976.61387,
+    "completed_head": "b2589a5ef2841805096aa7f5e1bbb21ea039c638",
+    "completed_tree": "f0e3b1b5537ccc33eddba17f1e86dcc4bbe4d0d0",
     "continuations": [],
-    "last_phase": "implementation",
-    "lease_until": 1796763126.63123,
+    "last_phase": "delivery",
+    "lease_until": 1796763169.69735,
     "owner": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
     "started_by": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
-    "status": "in_progress",
+    "status": "completed",
     "task_id": "thinking-core-wave34-2026-12-08",
-    "updated_at": 1796755926.63123
+    "updated_at": 1796755969.69735
   },
   "checkpoints": [
-    {
-      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
-      "delivery": {
-        "forced": false,
-        "roots": [
-          ""
-        ]
-      },
-      "description": "Task 'thinking-core-gsearch-2026-12-08' completed successfully.",
-      "head": "753ec0a1cbfdc3deb47888e939b0cbe7298bef99",
-      "phase": "completed",
-      "phase_num": 5,
-      "status": "completed",
-      "task_id": "thinking-core-gsearch-2026-12-08",
-      "timestamp": 1796741854.89045,
-      "timestamp_str": "2026-12-08 17:57:34"
-    },
-    {
-      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
-      "description": "[1/2] Public-benchmark signal: convert a fixed 200-problem GSM8K test subset into the external JSONL math suite and evaluate base, wave14 and wave33 under identical Q4 decoding. [2/2] Compare accuracy, report whether the internal gain transfers externally, and use the result to either confirm the plateau externally or select the next improvement direction",
-      "files_affected": [],
-      "impact_assessment": {
-        "benefits": "External validity check for the adopted expert state and a fresh selection signal for future waves, with no new model code",
-        "mitigation": "Fixed first-200 subset (no cherry-picking), identical decoding flags, saved outcome TSVs, and a documented subset limitation",
-        "risks": "contract: uses the existing --suite loader only; dependency: none added to the crate (dataset is local); concurrency: GPU serial; state: no checkpoint changes",
-        "why": "The 241-task suite is internal and cannot support any external model-quality claim; a public, execution-free benchmark is the cheapest honest cross-check"
-      },
-      "phase": "planning",
-      "phase_num": 2,
-      "plan_digest": "f952233de92e3b8afcf1b9fd1c9d1b8785fd28930f3ff2711cb8939a0702f0c8",
-      "status": "in_progress",
-      "task_id": "thinking-core-public-bench-2026-12-08",
-      "timestamp": 1796742020.65848,
-      "timestamp_str": "2026-12-08 18:00:20"
-    },
     {
       "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
       "checklists": "passed",
@@ -367,6 +335,41 @@
       "task_id": "thinking-core-wave34-2026-12-08",
       "timestamp": 1796755926.63123,
       "timestamp_str": "2026-12-08 21:52:06"
+    },
+    {
+      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
+      "checklists": "passed",
+      "description": "[4/4] Delivered: wave-34 candidate search rejected cleanly (123/241 kept), test-author lifted from 0/20 to 15/14/14 by a one-shot output contract, v2 totals re-baselined to 73/74/75 of 160, category gate exercised on real outcomes with no CI violation, 168 tests and 6/6 gates at HEAD.",
+      "files_affected": [],
+      "handoff": {
+        "evidence": "docs/BENCHMARK_CARD.md, v4/tsta2_*.tsv, v4/base_v2.tsv, v4/wave33_v2.tsv",
+        "next": "scaffold repo-patch with an exact old/new line pair and construct the diff",
+        "open": "repo-patch floor",
+        "state": "wave34 closed, wave33 adopted"
+      },
+      "phase": "delivery",
+      "phase_num": 4,
+      "status": "in_progress",
+      "task_id": "thinking-core-wave34-2026-12-08",
+      "timestamp": 1796755969.69735,
+      "timestamp_str": "2026-12-08 21:52:49"
+    },
+    {
+      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
+      "delivery": {
+        "forced": false,
+        "roots": [
+          ""
+        ]
+      },
+      "description": "Task 'thinking-core-wave34-2026-12-08' completed successfully.",
+      "head": "b2589a5ef2841805096aa7f5e1bbb21ea039c638",
+      "phase": "completed",
+      "phase_num": 5,
+      "status": "completed",
+      "task_id": "thinking-core-wave34-2026-12-08",
+      "timestamp": 1796755976.61387,
+      "timestamp_str": "2026-12-08 21:52:56"
     }
   ],
   "version": 1
