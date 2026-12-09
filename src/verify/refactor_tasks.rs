@@ -55,7 +55,8 @@ pub fn refactor_tasks() -> Vec<RefactorTask> {
                 "x * 3 + 2" => 14,
                 "x * x" => 16,
                 "-x" => -4,
-                _ => 104,
+                "x + 100" => 104,
+                other => unreachable!("unknown skeleton body: {other}"),
             };
             let v2 = v1 + skeleton.offset;
             let test_lib = format!(

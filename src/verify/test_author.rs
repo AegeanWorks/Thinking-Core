@@ -189,7 +189,7 @@ pub fn test_author_tasks() -> Vec<TestAuthorTask> {
             src,
             vec![
                 clamp_shift(s, 1),
-                "pub fn target(v: i64, lo: i64, hi: i64) -> i64 { v.clamp(lo, hi) }\n".to_string(),
+                "pub fn target(v: i64, lo: i64, hi: i64) -> i64 { (v - 1).clamp(lo, hi) }\n".to_string(),
                 format!("pub fn target(v: i64, lo: i64, hi: i64) -> i64 {{ (v + {s}).max(lo) }}\n"),
                 format!("pub fn target(v: i64, lo: i64, hi: i64) -> i64 {{ (v + {s}).min(hi) }}\n"),
             ],

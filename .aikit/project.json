@@ -13,7 +13,7 @@
   "schema": 1,
   "scratch_paths": [],
   "test_budget_ms": 1000,
-  "test_command": "cargo +stable-x86_64-pc-windows-gnu test",
+  "test_command": "cargo test",
   "topics": [
     "aikit",
     "aikit-integrated",
@@ -29,7 +29,7 @@
   ],
   "topics_reviewed_at": "2026-12-03",
   "topics_source": "manual",
-  "ui_checked_at": "2026-12-08",
+  "ui_checked_at": "2026-12-09",
   "ui_evidence": [],
   "ui_kind": "library",
   "ui_required": false,

@@ -254,5 +254,13 @@ fn is_iso_utc(s: &str) -> bool {
     }
     let digits_at = |idx: &[usize]| idx.iter().all(|&i| b[i].is_ascii_digit());
     let seps = b[4] == b'-' && b[7] == b'-' && b[10] == b'T' && b[13] == b':' && b[16] == b':' && b[19] == b'Z';
-    seps && digits_at(&[0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18])
+    if !(seps && digits_at(&[0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18])) {
+        return false;
+    }
+    let num = |from: usize, to: usize| s[from..to].parse::<u32>().unwrap_or(0);
+    (1..=12).contains(&num(5, 7))
+        && (1..=31).contains(&num(8, 10))
+        && num(11, 13) <= 23
+        && num(14, 16) <= 59
+        && num(17, 19) <= 60
 }

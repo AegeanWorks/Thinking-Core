@@ -104,7 +104,7 @@ pub fn buggy_index(bug: &str) -> Option<usize> {
 
 /// Distance between the quoted OLD line and the mutated line: `Some(0)` is exact, any
 /// `Some(d)` with `d <= NEAR_LINES` is near, and `None` is a miss. Trailing whitespace is
-/// ignored, indentation is not; a repeated line resolves to its nearest occurrence.
+/// ignored, including leading indentation; a repeated line resolves to its nearest occurrence.
 pub fn localization_distance(response: &str, task: &RepoPatchTask) -> Option<usize> {
     let want = buggy_index(task.bug)?;
     let quoted = crate::verify::unified_diff::extract_old_line(response)?;
@@ -142,13 +142,14 @@ pub fn same_function(response: &str, task: &RepoPatchTask) -> bool {
     if !inject_bug(&mut injected, task.bug) {
         return false;
     }
-    let lib = injected.iter().find(|(p, _)| p == "src/lib.rs").unwrap().1.clone();
+    let Some(lib) = injected.iter().find(|(p, _)| p == "src/lib.rs").map(|(_, c)| c.clone()) else {
+        return false;
+    };
     let lines: Vec<&str> = lib.lines().collect();
     let is_fn = |line: &str| line.starts_with("fn ") || line.starts_with("pub fn ");
     let start = lines[..=want]
         .iter()
         .rposition(|l| is_fn(l))
-        .map(|i| i + 1)
         .unwrap_or(0);
     let end = lines[want + 1..]
         .iter()

@@ -103,7 +103,9 @@ fn localization_grades_exact_near_and_miss() {
         Some(18),
         "re-indented quote must match by content"
     );
-    use thinking_core::verify::repo_patch_tasks::same_function;
+    use thinking_core::verify::repo_patch_tasks::{same_function, verify_localization};
+    assert_eq!(localization_distance("OLD:   ", task), None);
+    assert!(!verify_localization("OLD:   ", task));
     assert!(same_function(
         "OLD:     let mut char_indices = word.char_indices().peekable();",
         task
@@ -124,6 +126,7 @@ fn localization_scoring_requires_the_exact_buggy_line() {
     let near_miss = format!("OLD: {}x\nNEW: fixed", buggy);
     assert!(!verify_localization(&near_miss, task));
     assert!(!verify_localization("no pair here", task));
+    assert!(verify_localization(&format!("--- a/src/lib.rs\n-{buggy}\n"), task));
 }
 
 #[test]
@@ -338,6 +341,8 @@ fn external_python_tasks_require_a_harness() {
     let tasks = parse_external_suite_jsonl(ok).unwrap();
     assert_eq!(tasks[0].kind, ExternalTaskKind::Python);
     assert_eq!(tasks[0].harness.as_deref(), Some("check(f)"));
+    let blank = r#"{"id":"he-2","kind":"python","prompt":"def f(): ...","harness":"   "}"#;
+    assert!(parse_external_suite_jsonl(blank).is_err());
     let missing = r#"{"id":"he-1","kind":"python","prompt":"def f(): ..."}"#;
     assert!(parse_external_suite_jsonl(missing).is_err());
 }

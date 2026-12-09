@@ -376,7 +376,13 @@ pub fn verify_repo_patch_sandboxed(
         return fail(format!("unknown bug id {}", task.bug));
     }
     let diff_text = extract_diff_text(response);
-    let mut diffs = parse_unified_diff(&diff_text).unwrap_or_default();
+    let mut diffs = match parse_unified_diff(&diff_text) {
+        Ok(d) => d,
+        Err(e) if !response.contains("OLD:") && !response.contains("NEW:") => {
+            return fail(format!("diff parse failed: {e}"))
+        }
+        Err(_) => Vec::new(),
+    };
     if diffs.is_empty() {
         // Scaffold: accept an exact OLD/NEW line pair and construct the hunk here, so the
         // task measures finding the fix rather than reproducing diff context.
@@ -1453,7 +1459,7 @@ pub mod rocm_eval {
         let batched_ceiling = crate::eval::profile::batched_seq_ceiling(opts.max_tokens);
         let batched_floor = opts.max_tokens.saturating_add(32);
         let batched_max_seq = (max_batchable_prompt + opts.max_tokens + 16)
-            .clamp(batched_floor, batched_ceiling.max(batched_floor));
+            .clamp(batched_floor, batched_ceiling);
         let per_slot_bytes = model
             .config
             .num_hidden_layers
@@ -1483,7 +1489,10 @@ pub mod rocm_eval {
                         batched_caches = caches;
                         break;
                     }
-                    Err(_) => width /= 2,
+                    Err(_) => {
+                        eprintln!("batched kv cache alloc failed at width {}; halving", width);
+                        width /= 2;
+                    }
                 }
             }
         }
@@ -2140,6 +2149,11 @@ pub mod rocm_eval {
                     &d_batch_pos,
                 )?
             };
+            assert_eq!(
+                external_replies.len(),
+                external_tasks.len(),
+                "batched external decode must return one reply per prompt"
+            );
             for (task, (resp, n, s)) in external_tasks.iter().zip(external_replies) {
                 total_toks += n;
                 total_secs += s;

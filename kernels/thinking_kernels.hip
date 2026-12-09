@@ -1910,8 +1910,8 @@ __global__ void k_sample_top_p_rows_f32(
         return;
     }
 
-    __shared__ float cand_p[64];
-    __shared__ uint32_t cand_id[64];
+    __shared__ float cand_p[256];
+    __shared__ uint32_t cand_id[256];
     __shared__ int cand_cnt;
     if (tid == 0) cand_cnt = 0;
     __syncthreads();
@@ -1921,7 +1921,7 @@ __global__ void k_sample_top_p_rows_f32(
         float p = static_cast<float>(exp(static_cast<double>((row_ptr[i] - max_val) * inv_temp)) * inv_total);
         if (p >= 1e-3f) {
             int pos = atomicAdd(&cand_cnt, 1);
-            if (pos < 64) {
+            if (pos < 256) {
                 cand_p[pos] = p;
                 cand_id[pos] = static_cast<uint32_t>(i);
             }
@@ -1930,7 +1930,7 @@ __global__ void k_sample_top_p_rows_f32(
     __syncthreads();
 
     if (tid == 0) {
-        int n = cand_cnt < 64 ? cand_cnt : 64;
+        int n = cand_cnt < 256 ? cand_cnt : 256;
         if (n <= 0) {
             out_ids[row] = s_idx[0];
             return;

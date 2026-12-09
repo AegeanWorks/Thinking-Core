@@ -144,7 +144,7 @@ pub fn v2_category_record(id: &str) -> Option<&'static BenchmarkCategory> {
     BENCHMARK_V2_CATEGORIES.iter().find(|c| c.id == id)
 }
 
-/// Validates the v2 registry: unique ids, non-empty splits, and no id collision with v1.
+/// Validates the v2 registry: unique ids, non-empty splits, and the planned 230-task total.
 pub fn validate_v2_manifest() -> Result<(), String> {
     let mut seen = Vec::new();
     let mut train = 0usize;
@@ -242,6 +242,9 @@ pub fn benchmark_block(task_id: &str) -> Option<&'static str> {
     }
     if task_id.starts_with("val-html-") {
         return Some("html");
+    }
+    if task_id.starts_with("repo-proc-") {
+        return None;
     }
     if task_id.starts_with("repo-") {
         return Some("repo");

@@ -206,6 +206,10 @@ fn evaluate_pairs_metrics(
             ws,
             pool,
         )?;
+        let vocab = model.config.vocab_size;
+        if w_targets.iter().any(|&t| t as usize >= vocab) {
+            return Err(format!("Target token out of bounds for vocab={vocab}."));
+        }
         targets_buf.extend_from_slice(w_targets);
         let l_opt = if let Some(lose) = &pair.lose {
             let l_targets = &lose.full[lose.prompt_len..];
@@ -1055,6 +1059,13 @@ fn external_gate_counts(
         let cand = run_gpu_eval_on_loaded(model, gpu, tok, &eval_opts)?;
         let base = load_eval_outcomes(baseline)?;
         let mc = mcnemar_by_task_id_adjusted(&base, &cand.outcomes, opts.alpha, 1)?;
+        if mc.counts.improvements + mc.counts.regressions == 0 {
+            return Err(format!(
+                "external gate '{}' compared no tasks against {}",
+                suite.display(),
+                baseline.display()
+            ));
+        }
         out.push((
             suite.display().to_string(),
             mc.counts.improvements,
@@ -1073,6 +1084,9 @@ fn confirm_on_locked_test(
     baseline: &[(String, bool)],
     comparisons: usize,
 ) -> Result<McNemarReport, String> {
+    if baseline.is_empty() {
+        return Err("LockedTest confirmation baseline is empty; refusing to confirm.".to_string());
+    }
     if let Some(w) = confirmation_baseline_warning(baseline.len()) {
         eprintln!("[self-improve] warning: {w}");
     }
@@ -1082,6 +1096,13 @@ fn confirm_on_locked_test(
         tok,
         &eval_options_for_split(opts, EvalSplit::LockedTest),
     )?;
+    if eval.outcomes.len() != baseline.len() {
+        eprintln!(
+            "[self-improve] warning: LockedTest confirmation ran {} tasks against a {}-task baseline; only shared ids are compared.",
+            eval.outcomes.len(),
+            baseline.len()
+        );
+    }
     mcnemar_by_task_id_adjusted(baseline, &eval.outcomes, opts.alpha, comparisons)
 }
 
@@ -1305,6 +1326,10 @@ pub fn run_self_improve_cycle(
             // Mandatory external-regression gate: never trade public capability for internal tasks.
             let gates = external_gate_counts(model, gpu, tok, opts)?;
             if let Some((suite, imp, reg)) = first_failed_external_gate(&gates) {
+                if let Some(p) = experts_path {
+                    let ckpt = model.export_top_half_expert_banks(1, 1);
+                    save_expert_checkpoint(p, &ckpt)?;
+                }
                 rollback(model, &snapshot_ab)?;
                 return Ok(SelfImproveCycleReport {
                     traces_collected: traces.len(),
@@ -1801,6 +1826,7 @@ pub fn run_continuous_self_improve(
                 .max(opts.self_play.rust_tasks)
                 .max(opts.self_play.polyglot_tasks)
                 .max(opts.self_play.exact_code_tasks)
+                .max(opts.self_play.rust_tasks)
                 .max(opts.self_play.context_tasks)
                 .max(1);
             // Avoid mod-9 resonance when polyglot_tasks < 9 so Python/C++20/HTML all rotate.
@@ -1911,6 +1937,23 @@ pub fn run_continuous_self_improve(
                 let next_promos = promotions + 1;
                 if let Some(p) = save_candidate_tsv {
                     save_eval_outcomes(p, &cand_eval.outcomes)?;
+                }
+                if !should_promote_speed(cand_eval.scorecard.pure_no_pld_tok_per_sec, opts.min_tps) {
+                    rollback(model, &snapshot_ab)?;
+                    let floor = opts.min_tps.unwrap_or(0.0);
+                    let rep = SelfImproveCycleReport {
+                        traces_collected: replay_buffer.len(),
+                        train_report: Some(train_report),
+                        canary_kl,
+                        mcnemar: Some(mc),
+                        confirmation: None,
+                        promoted: false,
+                        reason: format!(
+                            "Rolled back: pure no-PLD {:.2} tok/s below floor {:.2} tok/s.",
+                            cand_eval.scorecard.pure_no_pld_tok_per_sec, floor
+                        ),
+                    };
+                    return Ok((rep, false, true, Some(cand_eval.outcomes)));
                 }
                 let confirmation = if let Some(base) = confirm_baseline.as_deref() {
                     let cmc = confirm_on_locked_test(

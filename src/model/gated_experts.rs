@@ -300,16 +300,11 @@ impl GatedExpertBank {
                 }
                 let exp = &mut self.experts[slot];
                 exp.meta.routing_hits = exp.meta.routing_hits.saturating_add(h.rows as u64);
+                let hidden = backend.matmul(h, &exp.a)?;
+                let contrib = backend.matmul(&hidden, &exp.b)?;
                 for tok in 0..h.rows {
-                    let token_row = Tensor2D::new(
-                        1,
-                        h.cols,
-                        h.data[tok * h.cols..(tok + 1) * h.cols].to_vec(),
-                    )?;
-                    let hidden = backend.matmul(&token_row, &exp.a)?;
-                    let contrib = backend.matmul(&hidden, &exp.b)?;
                     for c in 0..out_dim {
-                        delta.set(tok, c, delta.get(tok, c) + contrib.get(0, c));
+                        delta.set(tok, c, delta.get(tok, c) + contrib.get(tok, c));
                     }
                 }
             }

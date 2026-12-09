@@ -880,6 +880,7 @@ pub fn wilson_interval(passed: usize, total: usize) -> (f64, f64) {
 /// Category line with per-category 95% Wilson intervals, e.g. `math=12/20 (60.0%, CI 38.7-78.1%)`.
 pub fn format_category_breakdown_ci_line(cats: &[(&'static str, usize, usize)]) -> String {
     cats.iter()
+        .filter(|(_, _, t)| *t > 0)
         .map(|(name, p, t)| {
             let (lo, hi) = wilson_interval(*p, *t);
             format!(

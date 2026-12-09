@@ -339,7 +339,7 @@ pub fn next_search_scale(current: f32, accepted: bool, kl: f32, budget: f32, min
     }
     let next = if accepted {
         current * 1.5
-    } else if kl.is_finite() && kl > budget * 0.5 {
+    } else if !kl.is_finite() || kl > budget * 0.5 {
         current * 0.5
     } else {
         current * 2.0

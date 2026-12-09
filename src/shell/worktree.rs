@@ -25,7 +25,17 @@ fn resolve_safe_rel_path(root: &Path, rel_path: &str) -> Result<PathBuf, String>
             }
         }
     }
-    Ok(root.join(rel))
+    let joined = root.join(rel);
+    if let Some(parent) = joined.parent().filter(|p| p.exists()) {
+        let canon_root = root.canonicalize().map_err(|e| e.to_string())?;
+        let canon_parent = parent.canonicalize().map_err(|e| e.to_string())?;
+        if !canon_parent.starts_with(&canon_root) {
+            return Err(format!(
+                "Sandbox path rejected: symlink escape in '{rel_path}'."
+            ));
+        }
+    }
+    Ok(joined)
 }
 
 /// Isolated reusable sandbox directory that applies `MultiFilePatch` hunks on

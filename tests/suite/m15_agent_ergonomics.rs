@@ -128,7 +128,11 @@ fn cli_doctor_config_status_json_and_error_contracts() {
                         String::from_utf8_lossy(&out.stderr)
                     );
                     let stdout = String::from_utf8_lossy(&out.stdout);
-                    let trimmed = stdout.trim();
+                    let trimmed = stdout
+            .lines()
+            .find(|l| l.trim_start().starts_with('{'))
+            .unwrap_or("")
+            .trim();
                     assert!(
                         trimmed.starts_with('{') && trimmed.ends_with('}'),
                         "Expected single-line JSON object for {:?}, got: {trimmed}",

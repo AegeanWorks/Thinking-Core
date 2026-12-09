@@ -24,7 +24,7 @@ fn temp_path(path: &Path) -> PathBuf {
 }
 
 /// Atomically persists `bytes` to `path` with fsync + `.bak` preservation.
-/// Uses unique `(pid, seq)` temp files so concurrent threads never collide and cleans up on error.
+/// Uses unique `(pid, seq)` temp files so writers of *distinct* paths never collide. Writers of the *same* path still require external serialization: the `.bak` copy plus remove-then-rename replace is not atomic across threads.
 pub fn write_atomic_with_bak(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)

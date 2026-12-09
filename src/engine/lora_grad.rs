@@ -57,7 +57,7 @@ pub fn rms_norm_backward_add_into(
     let d = x.len();
     if d == 0 || d_y.len() != d || weight.len() != d || dst.len() != d {
         return Err(format!(
-            "rms_norm_backward_add_into length mismatch: d_y={}, x={}, w={}, dst={}.",
+            "rms_norm_backward length mismatch: d_y={}, x={}, w={}, dst={}.",
             d_y.len(),
             x.len(),
             weight.len(),

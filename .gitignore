@@ -22,3 +22,6 @@ target/
 *.pem
 *.key
 
+.aikit/reforge.testcache.json
+!/.aikit/project.json
+!/.aikit/media.json

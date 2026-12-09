@@ -54,7 +54,7 @@ pub fn nl_math_task(seed: u64) -> NlMathTask {
         2 => {
             // Percentage discount with an exact whole-dollar result.
             let price = 10 * (1 + next(&mut state) % 997);
-            let percent = [10, 20, 25, 50][(next(&mut state) % 4) as usize];
+            let percent = [10, 20, 50][(next(&mut state) % 3) as usize];
             let discount = price * percent / 100;
             (
                 format!(
@@ -65,7 +65,7 @@ pub fn nl_math_task(seed: u64) -> NlMathTask {
         }
         3 => {
             // Multi-step totals.
-            let start = 100 + next(&mut state) % 99_991;
+            let start = 2000 + next(&mut state) % 99_991;
             let sold = 5 + next(&mut state) % 991;
             let bought = 3 + next(&mut state) % 991;
             let gave = 1 + next(&mut state) % 991;

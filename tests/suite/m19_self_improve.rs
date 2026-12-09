@@ -422,6 +422,9 @@ fn grown_additive_bank_is_neutral_at_birth_and_roundtrips_the_mode() {
     let back = decode_expert_checkpoint(&encode_expert_checkpoint(&grown)).unwrap();
     assert!(back.banks[0].bank.additive, "v2 must persist the additive mode");
     assert_eq!(ckpt_delta(&back)[0], ckpt_delta(&ck)[0]);
+    let many = grow_expert_checkpoint(&ck, 2, true).unwrap();
+    assert_eq!(many.banks[0].bank.experts.len(), 3, "both extra slots must be appended");
+    assert_eq!(ckpt_delta(&many)[0], ckpt_delta(&ck)[0], "several zero-B slots must still be neutral");
 }
 
 #[test]
@@ -430,8 +433,10 @@ fn zero_checkpoint_has_exact_zero_delta_at_requested_rank() {
     let ck = tiny_ckpt(0.3, 18);
     let zero = zero_expert_checkpoint(&ck, 1).unwrap();
     assert_eq!(zero.banks[0].bank.rank, 1);
-    assert!(ckpt_delta(&zero)[0].iter().all(|v| *v == 0.0));
+    assert_eq!(zero.banks.len(), ck.banks.len());
+    assert!(ckpt_delta(&zero).iter().flatten().all(|v| *v == 0.0));
     assert!(zero_expert_checkpoint(&ck, 0).is_err());
+    assert!(zero_expert_checkpoint(&ck, 65).is_err());
 }
 
 #[test]
@@ -470,6 +475,7 @@ fn compaction_truncates_rank_and_preserves_low_rank_deltas() {
     let same = compact_expert_checkpoint(&ck, 4).unwrap();
     assert_eq!(ckpt_delta(&same)[0], before, "same-rank compaction is a clone");
     assert!(compact_expert_checkpoint(&ck, 0).is_err());
+    assert!(compact_expert_checkpoint(&ck, 65).is_err(), "target rank above 64 must be rejected");
 }
 
 #[test]
@@ -498,6 +504,7 @@ fn compaction_at_one_below_full_rank_is_a_close_approximation() {
     let after = ckpt_delta(&compact)[0].clone();
     let num: f32 = before.iter().zip(after.iter()).map(|(a, b)| (a - b) * (a - b)).sum();
     let den: f32 = before.iter().map(|a| a * a).sum();
+    assert!(den > 0.0, "pre-compaction delta must be non-zero to measure an approximation");
     let rel = (num / den.max(1e-12)).sqrt();
     assert!(rel < 0.5, "rank-3 approximation of a rank-4 delta should be close, got rel={rel}");
 }

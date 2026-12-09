@@ -28,7 +28,11 @@ pub fn execute_with_policy<E: ActionExecutor + ?Sized>(
     policy.validate(req)?;
     let mut obs = executor.execute(req)?;
     if obs.output.len() > policy.max_observation_bytes {
-        obs.output.truncate(policy.max_observation_bytes);
+        let mut end = policy.max_observation_bytes;
+        while !obs.output.is_char_boundary(end) {
+            end -= 1;
+        }
+        obs.output.truncate(end);
         obs.truncated = true;
     }
     if let Some(bin) = &mut obs.binary_payload {

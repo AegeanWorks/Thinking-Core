@@ -16,254 +16,6 @@
   "checkpoints": [
     {
       "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
-      "checklists": "passed",
-      "description": "[2/4] M1 result: two accuracy-aligned search waves from wave33 were both rejected (wave 2 reached 98/241 at scale 0.08 after the adaptive doubling overshot), so no candidate checkpoint was persisted and wave33 remains adopted. This reproduces the documented 123/241 plateau and confirms the rule refuses a loss. Next: stop buying internal accuracy and instead remove the floor in the two v2 categories that produce no signal, starting with a one-shot output-contract example for test-author.",
-      "files_affected": [],
-      "handoff": {
-        "evidence": "v4/wave34.log, docs/self_improve_plateau.md plateau section",
-        "next": "test-author one-shot scaffold then re-measure",
-        "open": "test-author/repo-patch at floor",
-        "state": "wave34 rejected, wave33 adopted"
-      },
-      "phase": "implementation",
-      "phase_num": 3,
-      "status": "in_progress",
-      "task_id": "thinking-core-wave34-2026-12-08",
-      "timestamp": 1796755253.47391,
-      "timestamp_str": "2026-12-08 21:40:53"
-    },
-    {
-      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
-      "checklists": "passed",
-      "description": "[3/4] M2/M3 complete with a measured pivot. Search waves were rejected, so the loop shifted from buying internal accuracy to removing the v2 test-author floor. A one-shot output-contract example lifted the category from 0/20 to base 15/20, wave14 14/20, wave33 14/20 (168 tests, clippy clean). v2 totals are now base 73/160, wave14 74/160, wave33 75/160. The category gate was exercised on real outcomes: wave33 vs base shows no category below its baseline 95% CI (refactor +3, test-author -1, schema -1, net +2). Repo-patch remains at the floor on hallucinated diff context.",
-      "files_affected": [],
-      "handoff": {
-        "evidence": "v4/tsta2_*.tsv, base_v2.tsv, wave33_v2.tsv, docs/BENCHMARK_CARD.md",
-        "next": "scaffold repo-patch by accepting an exact old/new line pair and constructing the diff, then re-measure",
-        "open": "repo-patch floor, 3B headroom",
-        "state": "test-author fixed and documented, wave34 search rejected"
-      },
-      "phase": "implementation",
-      "phase_num": 3,
-      "status": "in_progress",
-      "task_id": "thinking-core-wave34-2026-12-08",
-      "timestamp": 1796755926.63123,
-      "timestamp_str": "2026-12-08 21:52:06"
-    },
-    {
-      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
-      "checklists": "passed",
-      "description": "[4/4] Delivered: wave-34 candidate search rejected cleanly (123/241 kept), test-author lifted from 0/20 to 15/14/14 by a one-shot output contract, v2 totals re-baselined to 73/74/75 of 160, category gate exercised on real outcomes with no CI violation, 168 tests and 6/6 gates at HEAD.",
-      "files_affected": [],
-      "handoff": {
-        "evidence": "docs/BENCHMARK_CARD.md, v4/tsta2_*.tsv, v4/base_v2.tsv, v4/wave33_v2.tsv",
-        "next": "scaffold repo-patch with an exact old/new line pair and construct the diff",
-        "open": "repo-patch floor",
-        "state": "wave34 closed, wave33 adopted"
-      },
-      "phase": "delivery",
-      "phase_num": 4,
-      "status": "in_progress",
-      "task_id": "thinking-core-wave34-2026-12-08",
-      "timestamp": 1796755969.69735,
-      "timestamp_str": "2026-12-08 21:52:49"
-    },
-    {
-      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
-      "delivery": {
-        "forced": false,
-        "roots": [
-          ""
-        ]
-      },
-      "description": "Task 'thinking-core-wave34-2026-12-08' completed successfully.",
-      "head": "b2589a5ef2841805096aa7f5e1bbb21ea039c638",
-      "phase": "completed",
-      "phase_num": 5,
-      "status": "completed",
-      "task_id": "thinking-core-wave34-2026-12-08",
-      "timestamp": 1796755976.61387,
-      "timestamp_str": "2026-12-08 21:52:56"
-    },
-    {
-      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
-      "description": "[1/4] Plan: remove the repo-patch floor. The 3B model produces syntactically valid diffs with hallucinated context, so every task fails at apply time. M1 accept an exact OLD/NEW line pair as an alternative to a unified diff and construct the hunk verifier-side by locating the old line in src/lib.rs; reject ambiguous or missing lines. M2 unit and end-to-end tests for the line-pair path. M3 re-measure repo-patch on base/wave14/wave33 and run the category gate. M4 record results and adopt or reject the scaffold.",
-      "files_affected": [],
-      "handoff": {
-        "evidence": "v4/m4_*.log (all diff apply failures)",
-        "next": "implement OLD/NEW line-pair parsing in the repo-patch verifier",
-        "open": "whether the 3B can quote the buggy line",
-        "state": "plan created"
-      },
-      "impact_assessment": {
-        "benefits": "Turns repo-patch from 0/40 into a discriminating category without weakening the hidden test or the fix requirement.",
-        "mitigation": "The constructed hunk must match an exact unique old line and still pass the crate tests plus the hidden case; ambiguous matches are rejected.",
-        "risks": "contract: verifier output contract widens, task ids unchanged; dependency: none new; concurrency: GPU runs serial; state: only new scaffold code and outcome TSVs, adopted wave33 untouched",
-        "why": "repo-patch is the last zero-signal v2 category, and its failure is format fidelity rather than bug reasoning, so a narrower output contract should convert model capability into a measurable score."
-      },
-      "phase": "planning",
-      "phase_num": 2,
-      "plan_digest": "89cc7409852df36b98749f9b0e6531cc6c353676da97be80733609e506cd62d5",
-      "status": "in_progress",
-      "task_id": "thinking-core-repopatch-scaffold-2026-12-08",
-      "timestamp": 1796756008.66605,
-      "timestamp_str": "2026-12-08 21:53:28"
-    },
-    {
-      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
-      "checklists": "passed",
-      "description": "[4/4] Delivered and measured. Repo-patch now accepts an exact OLD/NEW line pair and builds the hunk verifier-side; the reference fix passes end to end (integration test compiles the crate plus hidden case). Full re-measure at 384 tokens: base 0/40, wave14 0/40, wave33 0/40, with every failure now at localization (31/39/37 wrong source line, 7/1/3 identical OLD/NEW), none reaching apply, compile or hidden test. The category is documented as a localization floor rather than a format artifact. 168 tests, clippy clean, 6/6 gates.",
-      "files_affected": [],
-      "handoff": {
-        "evidence": "v4/m4b_*.log, docs/BENCHMARK_CARD.md",
-        "next": "improve localization signal, e.g. restrict the search to the transform function or score line selection separately",
-        "open": "3B cannot localize the injected bug",
-        "state": "scaffold shipped, repo-patch still 0/40, v2 totals unchanged at 73/74/75"
-      },
-      "phase": "delivery",
-      "phase_num": 4,
-      "status": "in_progress",
-      "task_id": "thinking-core-repopatch-scaffold-2026-12-08",
-      "timestamp": 1796756915.03141,
-      "timestamp_str": "2026-12-08 22:08:35"
-    },
-    {
-      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
-      "delivery": {
-        "forced": false,
-        "roots": [
-          ""
-        ]
-      },
-      "description": "Task 'thinking-core-repopatch-scaffold-2026-12-08' completed successfully.",
-      "head": "52619a7452d6c1010f281eb85c9d53dfe62a8a3f",
-      "phase": "completed",
-      "phase_num": 5,
-      "status": "completed",
-      "task_id": "thinking-core-repopatch-scaffold-2026-12-08",
-      "timestamp": 1796756922.96703,
-      "timestamp_str": "2026-12-08 22:08:42"
-    },
-    {
-      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
-      "description": "[1/3] Plan: make repo-patch localization measurable. Add a loc-* outcome beside every patch-* task that passes when the model quotes the exact injected buggy line (OLD line or diff removed line), independently of whether the fix applies. Classify it as repo_localize, unit-test the exact/ambiguous/wrong cases, then re-measure base/wave14/wave33 and re-baseline the v2 card.",
-      "files_affected": [],
-      "handoff": {
-        "evidence": "v4/m4b_*.log",
-        "next": "implement buggy_line and verify_localization, then measure",
-        "open": "whether the model ever quotes the exact line",
-        "state": "plan created"
-      },
-      "impact_assessment": {
-        "benefits": "Produces a non-zero, deterministic capability measure from the same generations without weakening the full-fix gate.",
-        "mitigation": "Localization requires an exact unique match with the injected buggy line; near-misses stay failures, and the full-fix verifier is unchanged.",
-        "risks": "contract: eval outcomes gain loc-* ids; dependency: none new; concurrency: GPU runs serial; state: new outcomes only, adopted checkpoints untouched",
-        "why": "The full-fix category is at 0/40 because the model cannot localize the bug; scoring localization separately turns a binary floor into a graded signal that a trainer or scaffold can target."
-      },
-      "phase": "planning",
-      "phase_num": 2,
-      "plan_digest": "02753639ab9a8455e8279d415a0f4fb64698a8a71374308aba3d6031fa218fd9",
-      "status": "in_progress",
-      "task_id": "thinking-core-localization-2026-12-08",
-      "timestamp": 1796756956.66908,
-      "timestamp_str": "2026-12-08 22:09:16"
-    },
-    {
-      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
-      "checklists": "passed",
-      "description": "[3/3] Delivered and measured. Every repo-patch generation now also emits a loc-* outcome (repo_localize) that passes only when the quoted OLD line is the exact injected buggy line, with unit tests for exact, wrong and near-miss cases and an unchanged full-fix verifier. Re-measured 40 tasks per state at 384 tokens: localization 0/40 for base, wave14 and wave33, full fix 0/40. Misses are either the placeholder echoed back or a neighbouring real line quoted instead of the mutated line. The exact-match metric is kept even though it is zero, because it isolates localization from patch construction.",
-      "files_affected": [],
-      "handoff": {
-        "evidence": "v4/loc_*.tsv and logs, docs/BENCHMARK_CARD.md",
-        "next": "graded localization (exact vs within N lines) or a localization-focused training set",
-        "open": "3B cannot select the mutated line",
-        "state": "exact localization 0/40, repo-patch 0/40, v2 totals unchanged"
-      },
-      "phase": "delivery",
-      "phase_num": 4,
-      "status": "in_progress",
-      "task_id": "thinking-core-localization-2026-12-08",
-      "timestamp": 1796757673.67383,
-      "timestamp_str": "2026-12-08 22:21:13"
-    },
-    {
-      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
-      "delivery": {
-        "forced": false,
-        "roots": [
-          ""
-        ]
-      },
-      "description": "Task 'thinking-core-localization-2026-12-08' completed successfully.",
-      "head": "b66e524c654710a973a7a5556d6fdf25426563c1",
-      "phase": "completed",
-      "phase_num": 5,
-      "status": "completed",
-      "task_id": "thinking-core-localization-2026-12-08",
-      "timestamp": 1796757679.51895,
-      "timestamp_str": "2026-12-08 22:21:19"
-    },
-    {
-      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
-      "description": "[1/3] Plan: grade repo-patch localization instead of a binary exact match. Record exact (loc-*), within three lines (locnear-*) and miss (neither), tolerating trailing whitespace but not indentation, and using the nearest matching line when a line repeats. Unit-test all grades, re-measure base/wave14/wave33, and run the category gate on the localization outcomes.",
-      "files_affected": [],
-      "handoff": {
-        "evidence": "v4/loc_*.log",
-        "next": "implement localization_grade and measure",
-        "open": "whether near-misses exist",
-        "state": "plan created"
-      },
-      "impact_assessment": {
-        "benefits": "Produces a non-zero, deterministic localization measure from existing generations and isolates whether the model is close or lost.",
-        "mitigation": "Near requires the quoted line to exist verbatim (modulo trailing spaces) and lie within three physical lines of the mutated line; everything else stays a miss.",
-        "risks": "contract: outcomes gain locnear-* ids; dependency: none new; concurrency: GPU serial; state: new outcomes only",
-        "why": "Exact localization is 0/40 and gives no gradient; a three-line proximity grade turns near-miss quoting into a measurable signal while keeping exact selection separate."
-      },
-      "phase": "planning",
-      "phase_num": 2,
-      "plan_digest": "a39f67962e60594cf455fa2bff431eb03e0213933b609ca5e16979f05f88adf6",
-      "status": "in_progress",
-      "task_id": "thinking-core-localization-graded-2026-12-08",
-      "timestamp": 1796757738.24433,
-      "timestamp_str": "2026-12-08 22:22:18"
-    },
-    {
-      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
-      "checklists": "passed",
-      "description": "[3/3] Delivered and measured. Repo-patch now records exact (loc-*), within-3-lines (locnear-*), 4-10-lines (locband-*) and same-function (locfunc-*) grades per task, with tests for exact, near, far and function boundaries. Re-measured 40 tasks per state: every grade is 0/40 for base, wave14 and wave33. Inspection found the cause: the model quotes real lines from the correct function but re-indents them (4 spaces vs 8 in the source), so whitespace-sensitive matching fails at every grade. 170 tests, clippy clean, 6/6 gates.",
-      "files_affected": [],
-      "handoff": {
-        "evidence": "v4/fn_*.tsv and fn_base.log, docs/self_improve_plateau.md",
-        "next": "make localization matching whitespace-insensitive (trim both sides) and re-measure",
-        "open": "re-indentation defeats line identity",
-        "state": "four grades at 0/40, cause identified"
-      },
-      "phase": "delivery",
-      "phase_num": 4,
-      "status": "in_progress",
-      "task_id": "thinking-core-localization-graded-2026-12-08",
-      "timestamp": 1796759150.64002,
-      "timestamp_str": "2026-12-08 22:45:50"
-    },
-    {
-      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
-      "delivery": {
-        "forced": false,
-        "roots": [
-          ""
-        ]
-      },
-      "description": "Task 'thinking-core-localization-graded-2026-12-08' completed successfully.",
-      "head": "7a90d06a8998728cad23177ad5937015f4bf42c3",
-      "phase": "completed",
-      "phase_num": 5,
-      "status": "completed",
-      "task_id": "thinking-core-localization-graded-2026-12-08",
-      "timestamp": 1796759160.73473,
-      "timestamp_str": "2026-12-08 22:46:00"
-    },
-    {
-      "agent": "opencode:ses_dab4cd6caffeAJV9SNJH3eSjNX",
       "description": "[1/2] Plan: make localization matching whitespace-insensitive. Trim both sides in localization_distance and same_function so re-indented quotes match, add tests for the observed 4-space vs 8-space case and for a unique far line, then re-measure base/wave14/wave33 to record the same-function rate.",
       "files_affected": [],
       "handoff": {
@@ -323,51 +75,211 @@
     },
     {
       "agent": "reforge",
-      "description": "run started (start=3, step=3, stop=0)",
+      "description": "Reforge stage 43: run-2 stage 43: window 129, 3 commit(s), 13 file(s) reviewed (unreviewed), 0 finding(s), 0 repaired, empty — nothing to commit",
       "files_affected": [],
       "operator_task": "thinking-core-localization-ws-2026-12-08",
-      "phase": "reforge run",
+      "phase": "reforge stage 43",
       "phase_num": 3,
       "status": "in_progress",
-      "task_id": "reforge:run-1",
-      "timestamp": 1796760395.84494,
-      "timestamp_str": "2026-12-08 23:06:35"
+      "task_id": "reforge:run-2",
+      "timestamp": 1796813656.14589,
+      "timestamp_str": "2026-12-09 13:54:16"
     },
     {
       "agent": "reforge",
-      "description": "Reforge stage 1: run-1 stage 1: window 3, 3 commit(s), 4 file(s) reviewed (unreviewed), 0 finding(s), 0 repaired, empty — nothing to commit",
+      "description": "Reforge stage 43: stage 43 host review reviewed; run active; coverage 107/107",
+      "files_affected": [],
+      "operator_task": "thinking-core-localization-ws-2026-12-08",
+      "phase": "reforge stage 43",
+      "phase_num": 3,
+      "status": "in_progress",
+      "task_id": "reforge:run-2",
+      "timestamp": 1796814780.71262,
+      "timestamp_str": "2026-12-09 14:13:00"
+    },
+    {
+      "agent": "reforge",
+      "description": "Reforge stage 44: run-2 stage 44: window 132, 3 commit(s), 27 file(s) reviewed (unreviewed), 0 finding(s), 0 repaired, empty — nothing to commit",
+      "files_affected": [],
+      "operator_task": "thinking-core-localization-ws-2026-12-08",
+      "phase": "reforge stage 44",
+      "phase_num": 3,
+      "status": "in_progress",
+      "task_id": "reforge:run-2",
+      "timestamp": 1796814794.52874,
+      "timestamp_str": "2026-12-09 14:13:14"
+    },
+    {
+      "agent": "reforge",
+      "description": "Reforge stage 44: stage 44 host review reviewed; run active; coverage 94/94",
+      "files_affected": [],
+      "operator_task": "thinking-core-localization-ws-2026-12-08",
+      "phase": "reforge stage 44",
+      "phase_num": 3,
+      "status": "in_progress",
+      "task_id": "reforge:run-2",
+      "timestamp": 1796816413.97501,
+      "timestamp_str": "2026-12-09 14:40:13"
+    },
+    {
+      "agent": "reforge",
+      "description": "Reforge stage 45: run-2 stage 45: window 135, 3 commit(s), 33 file(s) reviewed (unreviewed), 0 finding(s), 0 repaired, empty — nothing to commit",
+      "files_affected": [],
+      "operator_task": "thinking-core-localization-ws-2026-12-08",
+      "phase": "reforge stage 45",
+      "phase_num": 3,
+      "status": "in_progress",
+      "task_id": "reforge:run-2",
+      "timestamp": 1796816432.12092,
+      "timestamp_str": "2026-12-09 14:40:32"
+    },
+    {
+      "agent": "reforge",
+      "description": "Reforge stage 45: stage 45 host review reviewed; run active; coverage 258/258",
+      "files_affected": [],
+      "operator_task": "thinking-core-localization-ws-2026-12-08",
+      "phase": "reforge stage 45",
+      "phase_num": 3,
+      "status": "in_progress",
+      "task_id": "reforge:run-2",
+      "timestamp": 1796818639.81585,
+      "timestamp_str": "2026-12-09 15:17:19"
+    },
+    {
+      "agent": "reforge",
+      "description": "Reforge stage 46: run-2 stage 46: window 138, 3 commit(s), 27 file(s) reviewed (unreviewed), 0 finding(s), 0 repaired, empty — nothing to commit",
+      "files_affected": [],
+      "operator_task": "thinking-core-localization-ws-2026-12-08",
+      "phase": "reforge stage 46",
+      "phase_num": 3,
+      "status": "in_progress",
+      "task_id": "reforge:run-2",
+      "timestamp": 1796818651.38827,
+      "timestamp_str": "2026-12-09 15:17:31"
+    },
+    {
+      "agent": "reforge",
+      "description": "Reforge stage 46: stage 46 host review reviewed; run active; coverage 75/75",
+      "files_affected": [],
+      "operator_task": "thinking-core-localization-ws-2026-12-08",
+      "phase": "reforge stage 46",
+      "phase_num": 3,
+      "status": "in_progress",
+      "task_id": "reforge:run-2",
+      "timestamp": 1796819757.82594,
+      "timestamp_str": "2026-12-09 15:35:57"
+    },
+    {
+      "agent": "reforge",
+      "description": "Reforge stage 47: run-2 stage 47: window 141, 3 commit(s), 29 file(s) reviewed (unreviewed), 0 finding(s), 0 repaired, empty — nothing to commit",
+      "files_affected": [],
+      "operator_task": "thinking-core-localization-ws-2026-12-08",
+      "phase": "reforge stage 47",
+      "phase_num": 3,
+      "status": "in_progress",
+      "task_id": "reforge:run-2",
+      "timestamp": 1796819764.6382,
+      "timestamp_str": "2026-12-09 15:36:04"
+    },
+    {
+      "agent": "reforge",
+      "description": "Reforge stage 47: stage 47 host review reviewed; run active; coverage 52/52",
+      "files_affected": [],
+      "operator_task": "thinking-core-localization-ws-2026-12-08",
+      "phase": "reforge stage 47",
+      "phase_num": 3,
+      "status": "in_progress",
+      "task_id": "reforge:run-2",
+      "timestamp": 1796820344.69062,
+      "timestamp_str": "2026-12-09 15:45:44"
+    },
+    {
+      "agent": "reforge",
+      "description": "Reforge stage 48: run-2 stage 48: window 144, 3 commit(s), 34 file(s) reviewed (unreviewed), 4 finding(s), 0 repaired, empty — nothing to commit (defect=4)",
+      "files_affected": [
+        "tests/suite/m3_kv_verify.rs"
+      ],
+      "operator_task": "thinking-core-localization-ws-2026-12-08",
+      "phase": "reforge stage 48",
+      "phase_num": 3,
+      "status": "in_progress",
+      "task_id": "reforge:run-2",
+      "timestamp": 1796820353.31267,
+      "timestamp_str": "2026-12-09 15:45:53"
+    },
+    {
+      "agent": "reforge",
+      "description": "Reforge stage 48: stage 48 host review reviewed; run active; coverage 83/83",
+      "files_affected": [],
+      "operator_task": "thinking-core-localization-ws-2026-12-08",
+      "phase": "reforge stage 48",
+      "phase_num": 3,
+      "status": "in_progress",
+      "task_id": "reforge:run-2",
+      "timestamp": 1796820849.51743,
+      "timestamp_str": "2026-12-09 15:54:09"
+    },
+    {
+      "agent": "reforge",
+      "description": "Reforge stage 49: run-2 stage 49: window 147, 3 commit(s), 51 file(s) reviewed (unreviewed), 4 finding(s), 0 repaired, empty — nothing to commit (defect=4)",
+      "files_affected": [
+        "tests/suite/m3_kv_verify.rs"
+      ],
+      "operator_task": "thinking-core-localization-ws-2026-12-08",
+      "phase": "reforge stage 49",
+      "phase_num": 3,
+      "status": "in_progress",
+      "task_id": "reforge:run-2",
+      "timestamp": 1796820860.9213,
+      "timestamp_str": "2026-12-09 15:54:20"
+    },
+    {
+      "agent": "reforge",
+      "description": "Reforge stage 49: run resumed",
+      "files_affected": [],
+      "operator_task": "thinking-core-localization-ws-2026-12-08",
+      "phase": "reforge stage 49",
+      "phase_num": 3,
+      "status": "in_progress",
+      "task_id": "reforge:run-2",
+      "timestamp": 1796821380.3399,
+      "timestamp_str": "2026-12-09 16:03:00"
+    },
+    {
+      "agent": "reforge",
+      "description": "Reforge stage 49: stage 49 host review reviewed; run completed; coverage 59/59",
+      "files_affected": [],
+      "operator_task": "thinking-core-localization-ws-2026-12-08",
+      "phase": "reforge stage 49",
+      "phase_num": 3,
+      "status": "completed",
+      "task_id": "reforge:run-2",
+      "timestamp": 1796821445.63606,
+      "timestamp_str": "2026-12-09 16:04:05"
+    },
+    {
+      "agent": "reforge",
+      "description": "Reforge stage 1: run-3 stage 1: window 3, 3 commit(s), 2 file(s) reviewed (unreviewed), 0 finding(s), 0 repaired, empty — nothing to commit",
       "files_affected": [],
       "operator_task": "thinking-core-localization-ws-2026-12-08",
       "phase": "reforge stage 1",
       "phase_num": 3,
       "status": "in_progress",
-      "task_id": "reforge:run-1",
-      "timestamp": 1796760401.56589,
-      "timestamp_str": "2026-12-08 23:06:41"
+      "task_id": "reforge:run-3",
+      "timestamp": 1796821491.31344,
+      "timestamp_str": "2026-12-09 16:04:51"
     },
     {
       "agent": "reforge",
-      "description": "Reforge stage 1: stage 1 host review reviewed; run active; coverage 7/7",
+      "description": "Reforge stage 1: run stopped at stage 1; resume it with `reforge resume`",
       "files_affected": [],
       "operator_task": "thinking-core-localization-ws-2026-12-08",
       "phase": "reforge stage 1",
       "phase_num": 3,
-      "status": "in_progress",
-      "task_id": "reforge:run-1",
-      "timestamp": 1796760761.65867,
-      "timestamp_str": "2026-12-08 23:12:41"
-    },
-    {
-      "agent": "reforge",
-      "description": "Reforge stage 1: stage 1 host review partial; run active; coverage 0/7",
-      "files_affected": [],
-      "operator_task": "thinking-core-localization-ws-2026-12-08",
-      "phase": "reforge stage 1",
-      "phase_num": 3,
-      "status": "in_progress",
-      "task_id": "reforge:run-1",
-      "timestamp": 1796760917.8145,
-      "timestamp_str": "2026-12-08 23:15:17"
+      "status": "suspended",
+      "task_id": "reforge:run-3",
+      "timestamp": 1796821509.08367,
+      "timestamp_str": "2026-12-09 16:05:09"
     }
   ],
   "version": 1

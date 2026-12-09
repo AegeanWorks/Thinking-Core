@@ -2781,8 +2781,7 @@ impl GpuResidentModel {
 
     /// Rank of the top-half expert banks (0 when no block/carrier exists).
     pub fn top_half_expert_rank(&self) -> usize {
-        let split = self.blocks.len() / 2;
-        self.blocks.get(split).map_or(0, |b| b.q_experts.rank)
+        self.blocks.iter().skip(self.blocks.len() / 2).map(|b| b.q_experts.rank).max().unwrap_or(0)
     }
 
     /// Expands every top-half expert bank to `new_rank`, preserving each output delta exactly.
@@ -2792,6 +2791,16 @@ impl GpuResidentModel {
     /// model output at birth is bit-identical while the extra directions become trainable.
     pub fn expand_top_half_expert_rank(&mut self, new_rank: usize) -> Result<usize, String> {
         let split = self.blocks.len() / 2;
+        for block in self.blocks.iter().skip(split) {
+            if block.q_experts.rank > new_rank
+                || block.o_experts.rank > new_rank
+                || block.mlp_experts.rank > new_rank
+            {
+                return Err(format!(
+                    "Cannot shrink a top-half expert bank to rank {new_rank}."
+                ));
+            }
+        }
         for block in self.blocks.iter_mut().skip(split) {
             let base = (block.layer_idx as u64 + 1) * 1009;
             block.q_experts.expand_rank(new_rank, base + 1)?;
@@ -3568,8 +3577,6 @@ impl GpuResidentModel {
         }
     }
 
-    /// Pre-dequantizes Q4 `(w_down, w_gate_up)` for trainable layers `start_layer + 1..L` ONCE
-    /// into BF16 VRAM buffers so multi-step LoRA backprop never re-dequantizes ~135 MiB/layer per trace.
     /// Pre-dequantizes all 4 Q4 linear weights (`w_qkv`, `w_o`, `w_down`, `w_gate_up`) for
     /// trainable layers `start_layer..blocks.len()` into BF16 VRAM once per training run
     /// (eliminates 100% of Q4 dequantization in both forward and backward of trainable layers).
@@ -5236,6 +5243,16 @@ impl GpuResidentModel {
             return Err("Top-K O-proj LoRA snapshot count mismatch.".to_string());
         }
         let start = self.blocks.len() - top_k;
+        for (block, (a, b)) in self.blocks[start..].iter().zip(snap.iter()) {
+            let exp = block
+                .o_experts
+                .experts
+                .last()
+                .ok_or_else(|| format!("Layer {} has no active o_experts slot.", block.layer_idx))?;
+            if exp.a.data.len() != a.len() || exp.b.data.len() != b.len() {
+                return Err(format!("Layer {} O-proj LoRA snapshot length mismatch.", block.layer_idx));
+            }
+        }
         for (block, (a, b)) in self.blocks[start..].iter_mut().zip(snap.iter()) {
             let exp = block
                 .o_experts
@@ -5533,6 +5550,11 @@ impl GpuResidentModel {
         let d_nll_guard = gpu.scratch_ce_nll.borrow();
         let d_nll = d_nll_guard.as_ref().unwrap();
 
+        for &t in targets {
+            if (t as usize) >= vocab {
+                return Err(format!("Target token {t} out of bounds for vocab={vocab}."));
+            }
+        }
         let d_targets_ptr: *const i32 = if let Some(d_tgt) = targets_gpu {
             if d_tgt.bytes < targets_bytes {
                 return Err("Cached targets GPU buffer too small.".to_string());
@@ -6571,6 +6593,9 @@ impl GpuTopKGradAccum {
         ab_mlp: &[(Vec<f32>, Vec<f32>)],
         ab_o: &[(Vec<f32>, Vec<f32>)],
     ) -> Result<(), String> {
+        if ab_mlp.len() != self.d_a_mlp.len() || ab_o.len() != self.d_a_o.len() {
+            return Err("GpuTopKGradAccum::begin_step LoRA snapshot count mismatch.".to_string());
+        }
         for (li, ((am, bm), (ao, bo))) in ab_mlp.iter().zip(ab_o.iter()).enumerate() {
             if !am.is_empty() {
                 self.d_a_mlp[li].upload_f32_slice(am)?;

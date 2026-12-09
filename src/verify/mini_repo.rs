@@ -86,10 +86,7 @@ fn is_safe_rel_filename(name: &str) -> bool {
 fn extract_fenced_code(raw: &str) -> Option<&str> {
     let start = raw.find("```")?;
     let after = &raw[start + 3..];
-    let after = after
-        .strip_prefix("python")
-        .or_else(|| after.strip_prefix("rust"))
-        .unwrap_or(after);
+    let after = after.split_once('\n').map_or(after, |(_, rest)| rest);
     let end = after.find("```").unwrap_or(after.len());
     let code = after[..end].trim();
     (!code.is_empty()).then_some(code)

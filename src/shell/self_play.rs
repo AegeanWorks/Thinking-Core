@@ -517,7 +517,7 @@ pub mod rocm_self_play {
         gpu.release_scratch();
         let mut caches = model.new_gpu_kv_caches(max_seq)?;
         let mut ws = GpuWorkspace::allocate(&model.config, 512)?;
-        let sample_mult = opts.samples_per_task.saturating_sub(1).max(1);
+        let sample_mult = opts.samples_per_task.max(1);
         let max_batch = [
             opts.math_tasks.saturating_add(opts.reasoning_tasks),
             opts.rust_tasks,

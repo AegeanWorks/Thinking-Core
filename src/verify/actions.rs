@@ -225,8 +225,12 @@ pub fn parse_action_tag(raw: &str) -> Result<ActionRequest, String> {
         });
     }
     if let Some(rest) = body.strip_prefix("search:") {
+        let query = rest.trim();
+        if query.is_empty() {
+            return Err("Empty search: action.".to_string());
+        }
         return Ok(ActionRequest::WebSearch {
-            query: rest.trim().to_string(),
+            query: query.to_string(),
             max_results: 5,
         });
     }

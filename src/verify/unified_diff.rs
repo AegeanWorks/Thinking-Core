@@ -36,6 +36,15 @@ pub fn extract_diff_text(response: &str) -> String {
                 continue;
             }
         }
+        if !(line.starts_with(' ')
+            || line.starts_with('+')
+            || line.starts_with('-')
+            || line.starts_with('@')
+            || line.starts_with("diff --git")
+            || line.starts_with("index "))
+        {
+            break;
+        }
         out.push_str(line);
         out.push('\n');
     }
@@ -134,6 +143,8 @@ pub fn extract_old_line(text: &str) -> Option<String> {
         if let Some(rest) = lead.strip_prefix("OLD:") {
             return Some(rest.strip_prefix(' ').unwrap_or(rest).to_string());
         }
+    }
+    for line in text.lines() {
         if !line.starts_with("--- ") {
             if let Some(rest) = line.strip_prefix('-') {
                 return Some(rest.to_string());

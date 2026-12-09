@@ -58,6 +58,11 @@ impl TransactionalSnapshot {
         if self.bank.experts.len() != candidate_bank.experts.len() {
             return Err("Cannot dampen across mismatched expert slot counts.".to_string());
         }
+        if self.bank.router_bias.len() != candidate_bank.router_bias.len()
+            || self.bank.router_weight.data.len() != candidate_bank.router_weight.data.len()
+        {
+            return Err("Cannot dampen across mismatched router shapes.".to_string());
+        }
         for (old_e, cand_e) in self.bank.experts.iter().zip(candidate_bank.experts.iter_mut()) {
             for (o, c) in old_e.a.data.iter().zip(cand_e.a.data.iter_mut()) {
                 *c = *o + alpha * (*c - *o);

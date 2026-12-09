@@ -135,8 +135,9 @@ impl LocalDaemon {
             match handle_connection(stream, session, &mut on_event) {
                 Ok(true) => break,
                 Ok(false) => {}
-                Err(_) => {
+                Err(e) => {
                     // Isolate client disconnect/timeout; keep hot daemon alive.
+                    eprintln!("Daemon client error: {e}");
                 }
             }
         }

@@ -1,7 +1,7 @@
 //! Long-document tasks for benchmark v2 (category long-doc).
 //!
-//! Five license-safe documents (authored for this project under AL-1.1) are pinned by
-//! SHA-256. Each task asks one factual question and requires a verbatim supporting quote, so
+//! Five license-safe documents (authored for this project under AL-1.1) are embedded below.
+//! Each task asks one factual question and requires a verbatim supporting quote, so
 //! the verifier checks both the answer and the citation span against the document itself.
 
 /// One long-document question with its expected answer and citation sentence.
@@ -88,6 +88,9 @@ pub fn check_long_doc(response: &str, task: &LongDocTask) -> Result<(), String> 
         } else if let Some(rest) = trimmed.strip_prefix("QUOTE:") {
             quote = Some(rest.trim().to_string());
         }
+    }
+    if response.lines().filter(|l| !l.trim().is_empty()).count() != 2 {
+        return Err("response must be exactly two non-empty lines".to_string());
     }
     let answer = answer.ok_or("missing ANSWER: line")?;
     let quote = quote.ok_or("missing QUOTE: line")?;

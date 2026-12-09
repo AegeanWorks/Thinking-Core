@@ -41,7 +41,7 @@ pub fn sample_next_token(
     if logits.is_empty() {
         return Err("Cannot sample from empty logits slice.".to_string());
     }
-    if params.temperature.is_nan() || params.top_p.is_nan() {
+    if !params.temperature.is_finite() || !params.top_p.is_finite() {
         return Err("Sampling parameters must be finite (non-NaN).".to_string());
     }
 

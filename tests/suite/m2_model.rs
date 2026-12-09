@@ -55,6 +55,15 @@ fn additive_mode_is_bit_identical_for_one_slot_and_neutral_for_zero_birth() {
         live.data.iter().zip(before.iter()).any(|(a, b)| a != b),
         "the grown slot must contribute once its B is non-zero"
     );
+    let mut only_new = add.clone();
+    only_new.masked_slot = Some(0);
+    let (new_delta, _) = only_new.forward(&b, &x).unwrap();
+    for i in 0..live.data.len() {
+        assert!(
+            (live.data[i] - before[i] - new_delta.data[i]).abs() < 1e-5,
+            "additive mode must sum every unmasked slot with weight 1"
+        );
+    }
 }
 
 #[test]
@@ -92,6 +101,7 @@ fn expert_rank_expansion_preserves_delta_and_seeds_new_directions() {
         bank.expand_rank(2, 1).is_err(),
         "rank expansion must never shrink a bank"
     );
+    assert!(bank.expand_rank(65, 1).is_err(), "rank above 64 must be rejected");
     bank.expand_rank(8, 1).unwrap();
     assert_eq!(bank.rank, 8, "idempotent at the same rank");
 }

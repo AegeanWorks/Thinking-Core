@@ -37,6 +37,9 @@ pub fn fuse_expert_checkpoints(
         return Err("Fusion weights must be finite.".to_string());
     }
     let weight_base = 1.0 - weight_a - weight_b;
+    if !weight_base.is_finite() {
+        return Err("Fusion weights must be finite.".to_string());
+    }
     if base.banks.len() != a.banks.len() || base.banks.len() != b.banks.len() {
         return Err(format!(
             "Fusion bank count mismatch: base={}, a={}, b={}.",
@@ -164,7 +167,7 @@ pub fn grow_expert_checkpoint(
             let seed = (record.layer_idx as u64 + 1) * 7919 + slot as u64;
             bank.spawn_zero_init(format!("growth-{slot}"), seed);
         }
-        bank.set_additive(additive);
+        bank.set_additive(additive || record.bank.additive);
         banks.push(TopHalfExpertBank {
             layer_idx: record.layer_idx,
             kind: record.kind,
@@ -247,6 +250,13 @@ pub fn compact_expert_checkpoint(
         if bank.experts.len() != 1 {
             return Err(format!(
                 "Compaction requires exactly one active slot per bank at layer {}.",
+                record.layer_idx
+            ));
+        }
+        if target_rank > bank.experts[0].a.cols {
+            return Err(format!(
+                "Compaction target rank {target_rank} exceeds the rank {} of the bank at layer {}.",
+                bank.experts[0].a.cols,
                 record.layer_idx
             ));
         }

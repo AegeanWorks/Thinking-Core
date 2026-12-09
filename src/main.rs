@@ -292,7 +292,7 @@ fn main() -> ExitCode {
                         info.total_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
                         info.free_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
                     ),
-                    Err(e) => (true, "rocm-unavailable", e, 0.0, 0.0),
+                    Err(e) => (false, "rocm-unavailable", e, 0.0, 0.0),
                 };
 
             #[cfg(not(feature = "rocm"))]
@@ -1049,12 +1049,12 @@ fn main() -> ExitCode {
                 let ck = load_expert_checkpoint(&input)?.ok_or_else(|| format!("No expert checkpoint at '{}'.", input.display()))?;
                 let grown = grow_expert_checkpoint(&ck, slots, additive)?;
                 save_expert_checkpoint(&out, &grown)?;
-                Ok(grown.banks[0].bank.experts.len())
+                Ok(grown.banks.first().map(|b| b.bank.experts.len()).unwrap_or(0))
             })();
             match run {
                 Ok(total) => {
                     if json_mode {
-                        println!("{{\"out\":\"{}\",\"slots\":{},\"additive\":{}}}", json_escape(&out.display().to_string()), total, additive);
+                        println!("{{\"out\":\"{}\",\"experts\":{},\"added\":{},\"additive\":{}}}", json_escape(&out.display().to_string()), total, slots, additive);
                     } else {
                         println!("GrowExperts out={} slots={} additive={}", out.display(), total, additive);
                     }
@@ -2542,7 +2542,7 @@ fn main() -> ExitCode {
                         match flag {
                             "--cycles" => cycles = val,
                             "--search-waves" => search_waves = val,
-                            "--grow-rank" => grow_rank = val.clamp(1, 64),
+                            "--grow-rank" => grow_rank = val,
                             "--train-math" => train_math = val,
                             "--train-reasoning" => train_reasoning = val,
                             "--train-offset" => train_offset = val,

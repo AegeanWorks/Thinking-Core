@@ -149,7 +149,7 @@ pub fn procedural_reference_solution(puzzle: &ProceduralPuzzle) -> Option<String
 
 /// Verifies an integer answer extracted from the final line of a model response.
 pub fn verify_integer_answer(response: &str, expected: i64) -> VerificationResult {
-    let trimmed = response.trim();
+    let trimmed = response.trim().lines().last().unwrap_or("").trim();
     let parsed = trimmed
         .split_whitespace()
         .rev()

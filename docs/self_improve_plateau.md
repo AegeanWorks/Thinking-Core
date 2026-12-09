@@ -32,7 +32,7 @@ positive enough to promote:
 | 24 | 13 | -5 | 32 | 6 | 0 |
 
 The 6-step, 1-layer default is behaviorally tiny; the 8-step, 4-layer wave 19 improved
-train NLL 2.0615 -> 1.9193 yet still netted 0 on Validation.
+train NLL 2.0615 -> 1.9193 yet still netted -1 on Validation.
 
 ## Controlled experiments
 
@@ -62,7 +62,7 @@ Findings:
    total), i.e. the model sits on a brittle decision boundary and any LoRA step moves it.
 4. NLL on the training batch is therefore not aligned with task-level accuracy at this
    scale: the loop optimises what it measures, and what it measures is not the gate.
-5. The step budget is not the answer either. F uses a quarter of B's learning rate for twice
+5. The step budget is not the answer either. F uses a sixth of B's learning rate for twice
    the steps and still nets -6, and G replays a stratified 300-trace pool from all sixteen
    waves instead of one wave's 128 and nets exactly 0.
 6. Updates are **global, not category-local**. H trains only 36 math traces at the gentle
@@ -94,7 +94,7 @@ a rejection near the budget halves it, an acceptance grows it 1.5x.
 
 A three-wave run starting at 0.04 (1048 s) accepted **0/3**: waves 1-2 tied 120/241,
 the auto-grown 0.08 radius breached KL (`kl=0.3419`, 92/241), the radius halved back to
-0.02, and no state was persisted. Combined with the gradient results, the active-slot
+0.04, and no state was persisted. Combined with the gradient results, the active-slot
 `B` subspace has no accuracy direction the loop can find: small radii are inert and the
 KL-stable radius is flat. The search mode remains useful infrastructure (in-process
 baseline, strict accuracy acceptance, cumulative KL, LockedTest confirmation), but it
@@ -154,7 +154,7 @@ zero-shot under the same decoded settings (512 tokens):
 | wave14 experts | 57/164 = 34.8% |
 | adopted wave33 fused | 54/164 = 32.9% |
 
-Combined with GSM8K (148 -> 146 -> 143), the external picture is consistent and general:
+Combined with GSM8K (148 base -> 146 wave14 -> 143 wave33), the external picture is consistent and general:
 the internal 92 -> 123 gain costs **2-13 tasks across two independent public benchmarks**,
 monotonically from base to wave14 to wave33. The loop's acceptance metric rewards the custom
 procedural families and selects against general math and coding. This is suite overfitting,
@@ -347,8 +347,7 @@ proc-math-50018 and proc-reason-250008, gained val-py-group-anagrams). The new s
 safely but adds no gain at this budget. Two more growth configurations were also below the
 best: grown3 (fresh 62-trace pool, 8 steps, lr 3e-5) 121/241 (1 improve / 3 regress) and
 grown4 (wave29 traces, 6 steps, 2 layers, lr 4e-5) 122/241 (1 improve / 2 regress).
-Additive growth is now infrastructure-ready for a search over slots, radii and data, but no
-tested growth configuration beats the adopted 123/241 / 109/240 state. A second sweep with
+Additive growth is now infrastructure-ready for a search over slots, radii and data. A second sweep with
 larger budgets and more slots continued the pattern: deep12 (2 slots, 12 steps, lr 3e-5,
 mixed wave26+29 pool of 243 traces) 122/241 (1 improve / 2 regress), slot3 (3 additive
 slots, 6 steps, 2 layers, lr 4e-5, same pool) 120/241 (1 improve / 4 regress), and deepslow
@@ -387,7 +386,7 @@ five distinct deltas:
 | V | 14-19 | 0.3793 | 120 |
 
 Within each group the B cosine is 1.00, so replaying those waves was evaluating the same
-checkpoint. Mixing the best early state (W4) into the fused 123 state at 0.2 and 0.35
+checkpoint. Mixing the early state-III delta (W4, itself 110/241) into the fused 123 state at 0.2 and 0.35
 weight produced 116 and 113: the early deltas are near-orthogonal to the later ones
 (cosine -0.1) but much weaker, so they dilute rather than complement. The pre-14 waves
 are therefore not a source of extra gains.
@@ -401,7 +400,7 @@ point therefore does not compound.
 
 Searching again around the original 120 baseline produced one near-neutral candidate
 (d1: 195-trace merged pool, 3 improve / 2 regress) and one negative (d2: wave27, 0/2).
-Three-way fusions diluted the winning pair: (A+B+d1)/3 scored 118, (A+B+d2)/3 scored 119,
+Three-way fusions diluted the winning pair (A and B are the two candidates fused into the 123 state): (A+B+d1)/3 scored 118, (A+B+d2)/3 scored 119,
 and AB-best + 0.25*d1 scored 121. The 123 optimum is narrow; adding a third independent
 delta costs more than it contributes. A fine sweep around the winning weights confirms it:
 0.35/0.65 -> 121, 0.45/0.55 -> 121, 0.30/0.70 -> 120, versus 123 at 0.40/0.60. The peak is

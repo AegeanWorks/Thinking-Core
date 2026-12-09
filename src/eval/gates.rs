@@ -61,7 +61,7 @@ impl Tier1KlGate {
         candidate: &mut ThinkingCoreModel,
     ) -> Result<f32, String> {
         if self.anchors.is_empty() {
-            return Ok(0.0);
+            return Err("Tier1KlGate has no cached anchors; refusing to report a vacuous KL drift.".to_string());
         }
         let mut total_kl = 0.0f32;
         let mut total_tokens = 0usize;
@@ -167,7 +167,7 @@ pub enum SprtDecision {
 
 /// Evaluates cumulative pass/fail observations against baseline rate `p0` vs target `p1`.
 pub fn sprt_evaluate(passes: usize, total: usize, p0: f32, p1: f32) -> SprtDecision {
-    if total == 0 || p0 <= 0.0 || p1 >= 1.0 || p1 <= p0 {
+    if total == 0 || p0 <= 0.0 || p0 >= 1.0 || p1 >= 1.0 || p1 <= p0 {
         return SprtDecision::Continue;
     }
     let fails = total.saturating_sub(passes);
