@@ -8,8 +8,6 @@
 
 Pure weight-level, infinitely expandable, 128K-context recursive thinking core in Rust + ROCm for fast thinking, coding, and multi-file editing.
 
-> **Archived**: Retired by operator request on 2026-12-11. (archived 2026-12-11). This project is read-only; its GitHub repository is archived.
-
 ## ⚡ 30-Second Cold-Start Quick Reference
 
 - **Runtime Prerequisites**: Rust `1.85+` / Cargo (Windows & WSL2); optional WSL2 Ubuntu 24.04 + ROCm 7.2.1+ (`librocdxg`) for live AMD RX 9060 XT 16 GB execution.
