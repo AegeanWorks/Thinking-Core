@@ -2,7 +2,7 @@
   "archive_description": "[ARCHIVED] Pure weight-level, infinitely expandable, 128K-context recursive thinking core in Rust + ROCm for fast thinking, coding, and multi-file editing.",
   "archive_origin": "projects/thinking-core",
   "archive_reason": "Retired by operator request on 2026-12-11.",
-  "archive_repo": "AegeanWorks/Thinking-Core",
+  "archive_repo": "https://github.com/AegeanWorks/Thinking-Core.git",
   "archived": true,
   "archived_at": "2026-12-11",
   "created": "2026-12-03",
